@@ -487,6 +487,14 @@ enum hs_tokenizer_state
 #define hud_message_text_definition_get(index) ((struct hud_message_text_definition *)tag_get(hud_message_text_group_tag, (index)))
 #undef HS_TYPE_IS_OBJECT
 #undef HS_TYPE_IS_OBJECT_NAME
+#ifdef HALO_N3DS
+/* port: (the 3DS) a made Halo 2 level's scripts, loaded as a Halo PC map's are: one that asks for what Halo has not is
+left out alone (docs/HALO2-LEVELS.md) */
+extern int n3ds_engine_map_is_halo2(void);
+#define N3DS_HALO2_SCRIPTS() n3ds_engine_map_is_halo2()
+#else
+#define N3DS_HALO2_SCRIPTS() FALSE
+#endif
 #define HS_TYPE_IS_OBJECT(type) ((type)>=first_hs_object_type && (type)<=first_hs_object_type+NUMBER_OF_HS_OBJECT_TYPES-1)
 #define HS_TYPE_IS_OBJECT_NAME(type) ((type)>=first_hs_object_name_type && (type)<=first_hs_object_name_type+NUMBER_OF_HS_OBJECT_TYPES-1)
 
@@ -1839,7 +1847,7 @@ static boolean hs_parse_object_name(
 		HALO2({ extern unsigned char h2_scripts_level(void); extern void platform_log(char const *format, ...); if (object_name->runtime_object_type == NONE && h2_scripts_level()) { platform_log("h2 scripts: object name %.31s names no object of the level's: its script reference makes nothing", object_name->name); expression->short_value = object_name_index; return TRUE; } })
 		/* port: a Halo PC map's name whose placement was cleared is none,
 		as a literal none below: never shift by NONE */
-		if (object_name->runtime_object_type == NONE && CACHE_FILE_TAGS_ARE_CE())
+		if (object_name->runtime_object_type == NONE && (CACHE_FILE_TAGS_ARE_CE() || N3DS_HALO2_SCRIPTS()))
 		{
 			expression->data = NONE;
 			return TRUE;
@@ -2874,7 +2882,7 @@ boolean hs_compile_postprocess(
 	/* (and Stubbs the Zombie's, in Stubbs mode: port/common/modes/stubbs/game/stubbs_mode.c;
 	port: and the Shadowrun prototype's, in its mode, whose scripts call its
 	own functions: port/common/modes/shadowrun/game/shadowrun_mode.c) */
-	boolean drop_failed = cache_file_tags_are_ce() || stubbs_mode_active() || shadowrun_mode_active();
+	boolean drop_failed = cache_file_tags_are_ce() || stubbs_mode_active() || shadowrun_mode_active() || N3DS_HALO2_SCRIPTS();
 	long failed_count = 0;
 
 	/* port: Stubbs the Zombie's value types in Halo's numbering, in Stubbs

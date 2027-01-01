@@ -633,8 +633,19 @@ void platform_log(const char *format, ...);
 #define HALO2_DRAW_LABEL(pass, shader)
 #define HALO2_HOOK_SPECULAR_LIGHTMAP(shader, bitmap_index, dynamic_triangles, first_triangle, count, vertices)
 #define HALO2_DRAW_LABEL_MODEL(model_index, lighting, flags, first_person)
+#ifdef HALO_N3DS
+/* (port: 3DS) a made Halo 2 level (docs/HALO2-LEVELS.md) is played without the mode: its weapons' own arms are told by
+their flag alone, which no Halo 1 map sets */
+#define HALO2_FP_OWN_ARMS_SKIP(weapon_definition, first_person_weapon) \
+	(!TEST_FLAG((weapon_definition)->weapon.flags, _weapon_first_person_model_has_hands_bit) || \
+	((first_person_weapon)->hands_node_remapping_table_valid = FALSE)) &&
+#define HALO2_FP_OWN_ARMS(weapon_definition, first_person_weapon) \
+	|| ((first_person_weapon)->weapon_node_remapping_table_valid && \
+	TEST_FLAG((weapon_definition)->weapon.flags, _weapon_first_person_model_has_hands_bit))
+#else
 #define HALO2_FP_OWN_ARMS_SKIP(weapon_definition, first_person_weapon)
 #define HALO2_FP_OWN_ARMS(weapon_definition, first_person_weapon)
+#endif
 #define HALO2_HOOK_SCENERY_PLACE(object_index, scenario_scenery)
 #define HALO2_HOOK_OBJECT_STATIC_BEGIN(object_index, lighting)
 #define HALO2_WATER_DEPTH_WRITE(flags)

@@ -4,6 +4,9 @@
 
 /* Disk pointers stay as Xbox virtual addresses until resolved explicitly.
  * Never hand these unrelocated structures to simulation or rendering code. */
+/* an Xbox map's tags, at most: the Xbox's own maps end at 0x1600000; a made Halo 2 level (docs/HALO2-LEVELS.md) can
+ * need some more, which a New 3DS has */
+#define N3DS_TAG_DATA_MAXIMUM 0x1a00000
 struct n3ds_cache_view {
     struct cache_file_header header;
     byte *tags;

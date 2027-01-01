@@ -3088,6 +3088,69 @@ static void site_pictures_mark(
 #endif
 
 #ifdef HALO_N3DS
+/* port: (the 3DS) the Halo 2 levels on the SD card (docs/HALO2-LEVELS.md):
+h2_<level>.map, Xbox maps read by the Xbox's loader, after the others, named
+as Halo 2 names them; a picture beside one (h2_<level>.bmp) is its row's */
+static void n3ds_halo2_rows(
+	struct found_files *found)
+{
+	static struct { char const *file; wchar_t const *name; } const names[] =
+	{
+		{ "ascension", L"Ascension" }, { "backwash", L"Backwash" }, { "beavercreek", L"Beaver Creek" },
+		{ "burial_mounds", L"Burial Mounds" }, { "coagulation", L"Coagulation" }, { "colossus", L"Colossus" },
+		{ "containment", L"Containment" }, { "cyclotron", L"Ivory Tower" }, { "deltatap", L"Sanctuary" },
+		{ "derelict", L"Desolation" }, { "dune", L"Relic" }, { "elongation", L"Elongation" },
+		{ "foundation", L"Foundation" }, { "gemini", L"Gemini" }, { "headlong", L"Headlong" },
+		{ "highplains", L"Tombstone" }, { "lockout", L"Lockout" }, { "midship", L"Midship" },
+		{ "needle", L"Uplift" }, { "street_sweeper", L"District" }, { "triplicate", L"Terminal" },
+		{ "turf", L"Turf" }, { "warlock", L"Warlock" }, { "waterworks", L"Waterworks" }, { "zanzibar", L"Zanzibar" },
+	};
+	extern boolean n3ds_engine_map_installed(char const *name);
+	extern long n3ds_engine_halo2_levels(char (*names)[MAP_NAME_LENGTH], long maximum);
+	long index, known;
+
+	found->count = n3ds_engine_halo2_levels(found->names, MAXIMUM_MAP_LIST);
+	qsort(found->names, found->count, MAP_NAME_LENGTH, (int (*)(void const *, void const *))_stricmp);
+	for (index = 0; index < found->count; index++)
+	{
+		char const *level = found->names[index];
+		char map_name[MAP_NAME_LENGTH + 32];
+		wchar_t name[DISPLAY_NAME_LENGTH];
+		wchar_t display_name[DISPLAY_NAME_LENGTH];
+		struct ui_map_entry *entry;
+
+		if (!n3ds_engine_map_installed(level))
+			continue;
+		name[0] = 0;
+		for (known = 0; known < (long)NUMBEROF(names); known++)
+		{
+			if (!_stricmp(level + 3, names[known].file))
+				wide_copy(name, DISPLAY_NAME_LENGTH, names[known].name);
+		}
+		if (!name[0])
+			ce_map_tidy_name(level + 3, name, DISPLAY_NAME_LENGTH - 12);
+		wide_copy(display_name, DISPLAY_NAME_LENGTH, name);
+		wide_append(display_name, DISPLAY_NAME_LENGTH, L"\r\n[HALO 2]");
+		wide_append(name, DISPLAY_NAME_LENGTH, L" [HALO 2]");
+		snprintf(map_name, sizeof(map_name), "levels\\test\\%s\\%s", level, level);
+		if (strlen(map_name) >= MAP_NAME_LENGTH)
+			continue;
+		entry = entry_add(FALSE, map_name, display_name, name, L"A Halo 2 level", NONE, 9);
+#if defined(HALO_CUSTOM_EDITION) && !defined(HALO_BROWSER)
+		if (entry)
+		{
+			snprintf(entry->path, sizeof(entry->path), "sdmc:/halo-source/%s.map", level);
+			if (beside_picture_present(entry->path))
+				entry->picture_index = (short)(UI_MAP_LIST_ROW_PICTURE_BASE + ui_map_list_count_value - 1);
+		}
+#else
+		(void)entry;
+#endif
+	}
+}
+#endif
+
+#ifdef HALO_N3DS
 /* port: (the 3DS) the refresh timed: it opens each of the SD card's maps,
 and a large card's file calls are slow; a slow one is logged */
 static void ui_map_list_refresh_timed(char *const *xbox_maps);
@@ -3284,6 +3347,9 @@ void ui_map_list_refresh(
 			add_pack_entry(found.names[file], NONE);
 	}
 	counts[_map_family_pack] = found.count; UI_MAP_LIST_HALO2_ROWS(&found);
+#ifdef HALO_N3DS
+	n3ds_halo2_rows(&found);
+#endif
 	(void)family;
 	ui_map_list_found_multiplayer = ui_map_list_count_value;
 	site_pictures_mark();

@@ -1,3 +1,5 @@
+#include <dirent.h>
+#include <strings.h>
 #include "cseries.h"
 #include "cache_reader.h"
 #include "cache_build_compatibility.h"
@@ -301,7 +303,7 @@ boolean n3ds_engine_map_installed(const char *name)
      * change while the game runs, and each answer opens two files, which a
      * large SD card makes slow (the menus' map list asks for all 13 each
      * time it opens). A Halo PC map's is asked each time: downloads add them */
-    enum { KEPT=32 };
+    enum { KEPT=64 };
     static struct { char name[64]; boolean installed; } kept[KEPT];
     static unsigned int kept_count;
     unsigned int i;
@@ -316,6 +318,29 @@ boolean n3ds_engine_map_installed(const char *name)
     installed=xbox_map_installed(name);
     if(kept_count<KEPT) {snprintf(kept[kept_count].name,sizeof(kept[0].name),"%s",name);kept[kept_count++].installed=installed;}
     return installed;
+}
+/* port: whether the map loaded is a made Halo 2 level (docs/HALO2-LEVELS.md), by its name */
+int n3ds_engine_map_is_halo2(void)
+{
+    return native_tags.tags && !strncasecmp(native_name,"h2_",3);
+}
+
+/* port: the Halo 2 levels on the SD card (docs/HALO2-LEVELS.md), h2_<level>.map: their names, for the map list;
+ * none on an original model, which has not the memory */
+long n3ds_engine_halo2_levels(char (*names)[64], long maximum)
+{
+    extern int n3ds_input_platform_original_model(void);
+    DIR *folder=n3ds_input_platform_original_model()?NULL:opendir("sdmc:/halo-source");
+    struct dirent *file;
+    long count=0;
+    if(!folder) return 0;
+    while(count<maximum && (file=readdir(folder))!=NULL) {
+        size_t length=strlen(file->d_name);
+        if(length>7 && length<32+4 && !strncasecmp(file->d_name,"h2_",3) && !_stricmp(file->d_name+length-4,".map"))
+            snprintf(names[count++],sizeof(names[0]),"%.*s",(int)(length-4),file->d_name);
+    }
+    closedir(folder);
+    return count;
 }
 static boolean xbox_map_installed(const char *name)
 {
@@ -334,7 +359,7 @@ static boolean xbox_map_installed(const char *name)
     if(!read || header.header_signature!='head' || header.footer_signature!='foot' || header.version!=5 ||
        !memchr(header.name,0,32) || !memchr(header.build,0,32) || _stricmp(header.name,base) ||
        !cache_build_is_supported(header.build,1) || header.file_length<2048 || header.file_length>0x11600000 ||
-       size<header.file_length || header.tag_data_offset<2048 || header.tag_data_size<36 || header.tag_data_size>0x1600000 ||
+       size<header.file_length || header.tag_data_offset<2048 || header.tag_data_size<36 || header.tag_data_size>N3DS_TAG_DATA_MAXIMUM ||
        header.tag_data_offset>header.file_length-header.tag_data_size) return FALSE;
     snprintf(path,sizeof(path),"sdmc:/halo-source/%s.nrl",base);
     file=fopen(path,"rb");if(!file) return FALSE;

@@ -161,6 +161,9 @@ static C3D_AttrInfo environment_attributes[2];
  * Alpha threshold and material color remain independent dynamic state. */
 enum { ENVIRONMENT_BASE_RECIPES=8, ENVIRONMENT_BUMP_RECIPE=ENVIRONMENT_BASE_RECIPES, ENVIRONMENT_EMISSION_RECIPE=ENVIRONMENT_BASE_RECIPES+1 };
 static C3D_TexEnv environment_recipes[ENVIRONMENT_BASE_RECIPES+2][6];
+/* port: a made Halo 2 level's lightmaps hold half its light (docs/HALO2-LEVELS.md): the lit surface is drawn twice as
+ * bright, by the output scale of a combiner stage each recipe has (the level loaded, looked at once a frame) */
+static int environment_half_light;
 static void environment_recipes_initialize(void)
 {
     for(int variant=0;variant<2;++variant) {
@@ -867,8 +870,10 @@ int n3ds_gpu_renderer_initialize(void)
 }
 int n3ds_gpu_frame_begin(void)
 {
+    extern int n3ds_engine_map_is_halo2(void);
     frame_wait_ticks=0;
     if (!target || frame_active) return 0;
+    environment_half_light=n3ds_engine_map_is_halo2();
     if(!aptMainLoop()) {
         /* Close can arrive at this inner frame boundary as well as the loop. */
         n3ds_log("EXIT: HOME requested close at GPU frame boundary");exit(0);
@@ -1737,6 +1742,7 @@ int n3ds_gpu_environment_bump_draw(const struct native_render_vertex *vertices,
         C3D_SetAttrInfo(&environment_attributes[1]);
         n3ds_gpu_model_stencil_apply();native_light_env_bind(&bump_light_env);
         for(int i=0;i<6;++i) C3D_SetTexEnv(i,&environment_recipes[ENVIRONMENT_BUMP_RECIPE][i]);
+        if(environment_half_light) C3D_TexEnvScale(C3D_GetTexEnv(3),C3D_RGB,GPU_TEVSCALE_2);
         flashlight_environment_combine(0);
         C3D_TexEnvBufUpdate(C3D_RGB,1);C3D_TexEnvBufColor(0);
     }
@@ -1857,6 +1863,7 @@ int n3ds_gpu_environment_draw(const struct native_render_vertex *vertices,const 
             C3D_TexEnvSrc(tint,C3D_RGB,GPU_PREVIOUS,GPU_CONSTANT,GPU_CONSTANT);
             C3D_TexEnvFunc(tint,C3D_RGB,GPU_MODULATE);C3D_TexEnvColor(tint,material);
         }
+        if(environment_half_light && lightmap) C3D_TexEnvScale(tint,C3D_RGB,GPU_TEVSCALE_2);
         environment_material=material;
     }
     if(!environment_state_valid || ((key^environment_key)&8)) C3D_AlphaTest(alpha_test,GPU_GREATER,127);
@@ -1899,6 +1906,7 @@ int n3ds_gpu_environment_emission_draw(const struct native_render_vertex *vertic
         for(int i=0;i<6;++i) C3D_SetTexEnv(i,&environment_recipes[ENVIRONMENT_EMISSION_RECIPE][i]);
         native_light_env_bind(flashlight_power?&flashlight_env:NULL);flashlight_environment_combine(1);
         if(!lightmap) C3D_TexEnvSrc(C3D_GetTexEnv(3),C3D_RGB,GPU_PRIMARY_COLOR,GPU_CONSTANT,GPU_PRIMARY_COLOR);
+        else if(environment_half_light) C3D_TexEnvScale(C3D_GetTexEnv(3),C3D_RGB,GPU_TEVSCALE_2);
         /* Stage2 emission becomes available to stage4 after one intervening
          * stage. The original light+emission sum saturates before base multiply. */
         C3D_TexEnvBufUpdate(C3D_RGB,1<<2);C3D_TexEnvBufColor(0);
@@ -2038,6 +2046,7 @@ int n3ds_gpu_environment_plasma_draw(const struct native_render_vertex *vertices
         C3D_TexEnvFunc(stage,C3D_RGB,GPU_MULTIPLY_ADD);
         stage=C3D_GetTexEnv(5);C3D_TexEnvSrc(stage,C3D_RGB,GPU_TEXTURE0,GPU_PREVIOUS,GPU_CONSTANT);
         C3D_TexEnvFunc(stage,C3D_RGB,GPU_MODULATE);
+        if(environment_half_light && lightmap) C3D_TexEnvScale(stage,C3D_RGB,GPU_TEVSCALE_2);
     }
     for(int i=0;i<4;++i) {
         unsigned int color=(i<3?emission->color[i]:material)|0xff000000u;

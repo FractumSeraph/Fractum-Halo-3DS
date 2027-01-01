@@ -420,6 +420,13 @@ static wchar_t const *pregame_machine_name(
 	return count == 1 ? pregame_player_name(found, name, buffer, PREGAME_MACHINE_NAME_SHOWN) : name;
 }
 
+#ifdef HALO_N3DS
+/* port: (the 3DS) a Halo 2 level on the SD card, named and shown by the map list (docs/HALO2-LEVELS.md) */
+#define N3DS_HALO2_LEVEL(name) (!strncmp((name), "levels\\test\\h2_", 15))
+#else
+#define N3DS_HALO2_LEVEL(name) FALSE
+#endif
+
 /* ---------- constants */
 
 enum
@@ -1425,7 +1432,7 @@ static void server_list_menu_update(
 				shows it, as the pregame screen does */
 				if (map_bitmap->animation.current_frame_index == 13 &&
 					(strchr(map_name, '@') || main_get_solo_level_from_name(map_name) != NONE ||
-					!strncmp(map_name, "mcc_maps\\", 9)))
+					!strncmp(map_name, "mcc_maps\\", 9) || N3DS_HALO2_LEVEL(map_name)))
 				{
 					/* (a campaign level by the list's name for it: a host
 					says "levels\test\a10\a10" where the list has
@@ -2896,7 +2903,7 @@ static void multiplayer_game_set_text_box_for_map_name(
 	(a network co-op game's campaign level too) */
 	if (strchr(map_name, '@') || main_get_solo_level_from_name(map_name) != NONE ||
 		/* (an MCC map, mcc_maps\<package>\<map>: its own picture) */
-		!strncmp(map_name, "mcc_maps\\", 9))
+		!strncmp(map_name, "mcc_maps\\", 9) || N3DS_HALO2_LEVEL(map_name))
 	{
 		long row = ui_map_list_lookup(map_name);
 
@@ -3198,7 +3205,7 @@ static void multiplayer_game_set_bitmap_for_map(
 	(a network co-op game's campaign level too) */
 	if (strchr(map_name, '@') || main_get_solo_level_from_name(map_name) != NONE ||
 		/* (an MCC map, mcc_maps\<package>\<map>: its own picture) */
-		!strncmp(map_name, "mcc_maps\\", 9))
+		!strncmp(map_name, "mcc_maps\\", 9) || N3DS_HALO2_LEVEL(map_name))
 	{
 		long row = ui_map_list_lookup(map_name);
 

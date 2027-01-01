@@ -6,6 +6,8 @@ if (args.Length > 0)
     // Developer integration runner uses the exact core called by the WinUI app.
     string command = args[0];
     if (command == "texture-pack") { Textures.Generate(args[1],args[2]); Data.Require(Textures.Current(args[1],args[2]),"Archive verification failed"); Console.WriteLine("PASS native texture archive generated and verified"); }
+    // A level made elsewhere (tools/title_level.py): its relocations and textures, as the setup makes an Xbox map's.
+    else if (command == "map") { Relocation.Generate(args[1],args[2],args[3]);string packed=Path.Combine(args[2],args[3]+".ntx");Textures.Generate(args[1],packed);Data.Require(Textures.Current(args[1],packed),"Archive verification failed");Console.WriteLine("PASS "+args[3]+" "+new FileInfo(packed).Length); }
     else if (command == "texture-all") {
         Directory.CreateDirectory(args[2]);
         foreach (string name in Data.Catalog.Keys) {

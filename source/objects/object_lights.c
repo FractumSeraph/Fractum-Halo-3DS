@@ -675,6 +675,19 @@ void sample_lightmap(
 	pixel32_to_real_rgb_color(
 		bitmap_2d_get_pixel(bitmap, &texcoord, 1.0f),
 		color); HALO2({ void halo3_lightmap_sample_at(real u, real v); halo3_lightmap_sample_at(texcoord.x, texcoord.y); })
+#ifdef HALO_N3DS
+	{
+		extern int n3ds_engine_map_is_halo2(void);
+
+		/* port: a made Halo 2 level's lightmaps hold half its light (docs/HALO2-LEVELS.md) */
+		if (n3ds_engine_map_is_halo2())
+		{
+			color->red = MIN(2.0f * color->red, 1.0f);
+			color->green = MIN(2.0f * color->green, 1.0f);
+			color->blue = MIN(2.0f * color->blue, 1.0f);
+		}
+	}
+#endif
 
 	return;
 }

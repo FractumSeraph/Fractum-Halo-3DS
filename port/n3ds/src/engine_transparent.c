@@ -174,8 +174,14 @@ static void effect_flush(void)
 {
     if(!pending_count) return;
     if(!rasterizer_set_texture_bitmap_data(0,pending_bitmap)) {pending_count=pending_index_count=0;return;} /* port: (a texture not had: a full cache on a large map, or a format not taken) not drawn, not a stop */
-    assert(n3ds_gpu_effect_packed_indexed_draw(effect_packed,pending_count,packed_indices,pending_index_count,pending_blend,
-        pending_shader,pending_sampler,pending_geometry,(pending_geometry&(1u<<5))?pending_rows:NULL));
+    /* port: a made Halo 2 level's particles (docs/HALO2-LEVELS.md) carry flags past the Xbox's three, for the PC's
+     * shaders: left out; a batch that still cannot be drawn is not, and is logged, rather than a stopped game */
+    if(!n3ds_gpu_effect_packed_indexed_draw(effect_packed,pending_count,packed_indices,pending_index_count,pending_blend,
+        pending_shader&7u,pending_sampler&7u,pending_geometry,(pending_geometry&(1u<<5))?pending_rows:NULL)) {
+        static unsigned int refused;
+        if(refused++<4) n3ds_log("NATIVE EFFECT: a particle batch could not be drawn and is left out");
+        pending_count=pending_index_count=0;return;
+    }
     ++effect_batches;pending_count=pending_index_count=0;primary_state_active=1;
 }
 static void effect_close(void)
@@ -346,8 +352,8 @@ static void effect_draw(const struct transparent_geometry_group *group)
                 }
                 layer[i].uv[2][0]=coordinates[3];layer[i].uv[2][1]=0;
             }
-            assert(n3ds_gpu_effect_layer_draw(layer,count,shader->framebuffer_blend_function,shader->primary_map_flags,shader->secondary_map_flags,group->geometry_flags));
-        } else assert(n3ds_gpu_effect_draw(output,count,shader->framebuffer_blend_function,shader->flags,shader->primary_map_flags,group->geometry_flags));
+            assert(n3ds_gpu_effect_layer_draw(layer,count,shader->framebuffer_blend_function,shader->primary_map_flags&7,shader->secondary_map_flags&7,group->geometry_flags));
+        } else assert(n3ds_gpu_effect_draw(output,count,shader->framebuffer_blend_function,shader->flags&7,shader->primary_map_flags&7,group->geometry_flags));
         ++effect_batches;effect_triangles+=count/3;triangle+=count/3;
     }
     n3ds_gpu_world_state_restore();

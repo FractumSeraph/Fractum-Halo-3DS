@@ -10542,6 +10542,10 @@ boolean game_engine_ce_vehicle_placement_allowed(
 }
 #endif
 
+#ifdef HALO_N3DS
+extern int n3ds_engine_map_is_halo2(void);
+#endif
+
 boolean game_engine_vehicle_placement_allowed(
 	struct scenario_object_datum const *placement,
 	struct tag_block *palette)
@@ -10554,6 +10558,11 @@ boolean game_engine_vehicle_placement_allowed(
 		return TRUE;
 	side = global_variant.universal_variant.teams ? game_engine_nearest_team(&placement->position) : 0;
 	set = options->vehicle_set[side];
+#ifdef HALO_N3DS
+	/* port: (the 3DS) a made Halo 2 level's own vehicles, which the globals' sets do not name: all, or none */
+	if (n3ds_engine_map_is_halo2())
+		return set != _game_engine_vehicles_none;
+#endif
 	if (set == VARIANT_VEHICLE_SET_PC)
 		return TRUE;
 	type = game_engine_variant_vehicle_type(TAG_BLOCK_GET_ELEMENT(palette, placement->palette_entry_index,
@@ -10675,6 +10684,14 @@ long game_engine_remap_vehicle(
 	and its scripts may make any vehicle (game_engine_ce_vehicles_by_placement) */
 	if (game_engine_ce_vehicles_by_placement())
 		return result;
+#endif
+#ifdef HALO_N3DS
+	/* port: (the 3DS) a made Halo 2 level's own (game_engine_vehicle_placement_allowed) */
+	if (game_engine && n3ds_engine_map_is_halo2() &&
+		global_variant.universal_variant.vehicle_set != _game_engine_vehicles_none)
+	{
+		return result;
+	}
 #endif
 	/* port: and the PC vehicle set's are every one the map places
 	(game_engine_vehicle_placement_allowed) */

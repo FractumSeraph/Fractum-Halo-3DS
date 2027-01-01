@@ -180,7 +180,7 @@ public static class Relocation
         using var file = File.OpenRead(map);
         byte[] header = new byte[2048]; file.ReadExactly(header);
         uint length = Data.U32(header, 8), offset = Data.U32(header, 16), size = Data.U32(header, 20);
-        Data.Require(offset >= 2048 && size <= 0x1600000 && (long)offset + size <= length && length == file.Length, "Invalid map region.");
+        Data.Require(offset >= 2048 && size <= 0x1a00000 && (long)offset + size <= length && length == file.Length, "Invalid map region.");
         file.Position = offset;
         byte[] data = new byte[size]; file.ReadExactly(data);
         var region = new Region(data, 0x803a6000, ct);

@@ -67,12 +67,19 @@ static boolean menu_cache(void)
     const struct n3ds_cache_view *view=n3ds_engine_cache_view(0);
     return view && view->tags && !strcmp(view->header.name,"ui");
 }
+static unsigned int texture_allowance(void)
+{
+    extern int n3ds_engine_map_is_halo2(void),n3ds_input_platform_original_model(void);
+    /* port: a made Halo 2 level's sharper lightmaps want the menus' allowance, which a New 3DS has to spare */
+    return menu_cache() || (n3ds_engine_map_is_halo2() && !n3ds_input_platform_original_model())?
+        NATIVE_MENU_TEXTURE_BUDGET:NATIVE_TEXTURE_BUDGET;
+}
 static unsigned int texture_budget(void)
 {
     /* The original frontend retains several pages of artwork until ui.map
      * unloads. Give those pages a separate bounded allowance; gameplay keeps
      * its existing texture budget and resolution. No in-flight eviction. */
-    unsigned int total=menu_cache()?NATIVE_MENU_TEXTURE_BUDGET:NATIVE_TEXTURE_BUDGET;
+    unsigned int total=texture_allowance();
     unsigned int variants=n3ds_gpu_texture_variant_bytes();
     return variants<total?total-variants:0;
 }
@@ -583,6 +590,12 @@ static void *load_bitmap_now(struct bitmap_data *bitmap, boolean block, boolean 
             display_resolution=display_texture_resolution(tag->name,n3ds_input_platform_original_model());
         resolution=MAX(resolution,display_resolution);
 #endif
+        /* port: a made Halo 2 level's whole light is in a few 1024x1024 pages,
+         * where a Halo level has many small ones: kept sharper on a New 3DS */
+        if(lightmap) {
+            extern int n3ds_engine_map_is_halo2(void),n3ds_input_platform_original_model(void);
+            if(n3ds_engine_map_is_halo2()) resolution=MAX(resolution,n3ds_input_platform_original_model()?128:256);
+        }
         /* HUD requests are deferred to the next frame, outside HUD begin/end.
          * The original asset namespace identifies those atlases persistently. */
         /* World reductions must not shrink menu labels, buttons or pause UI. */
@@ -776,7 +789,7 @@ int n3ds_engine_bitmap_bind_plasma(unsigned int stage,const struct bitmap_data *
 {
     if(stage!=2 || !bitmap || (flags&~15u)) return 0;
     void *source=texture_cache_bitmap_load((struct bitmap_data *)bitmap);if(!source) return 0;
-    unsigned int total=menu_cache()?NATIVE_MENU_TEXTURE_BUDGET:NATIVE_TEXTURE_BUDGET;
+    unsigned int total=texture_allowance();
     if(texture_bytes>total) return 0;
     void *variant=n3ds_gpu_texture_plasma(source,total-texture_bytes);
     return variant && n3ds_gpu_texture_bind_sampler(stage,variant,flags);

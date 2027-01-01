@@ -18284,6 +18284,14 @@ boolean hs_scenario_postprocess(
 		if (halo2_mode_active())
 			priority = _error_silent;
 #endif
+#ifdef HALO_N3DS
+		{
+			extern int n3ds_engine_map_is_halo2(void);
+
+			if (n3ds_engine_map_is_halo2())
+				priority = _error_silent;
+		}
+#endif
 #else
 		short priority = _error_immediate;
 #endif

@@ -115,7 +115,7 @@ int n3ds_cache_open(struct n3ds_cache_view *view, const char *path, int allow_re
     if (fseek(stream, 0, SEEK_END) || (file_bytes = ftell(stream)) < 0 ||
         view->header.file_length < 2048 || view->header.file_length > 0x11600000 ||
         view->header.file_length > file_bytes || view->header.tag_data_offset < 2048 ||
-        view->header.tag_data_size < 36 || view->header.tag_data_size > 0x1600000 ||
+        view->header.tag_data_size < 36 || view->header.tag_data_size > N3DS_TAG_DATA_MAXIMUM ||
         view->header.tag_data_offset > view->header.file_length - view->header.tag_data_size) goto fail;
     view->tag_bytes = (unsigned long)view->header.tag_data_size;
     view->xbox_base = 0x803a6000;

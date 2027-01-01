@@ -1912,6 +1912,13 @@ boolean object_get_function_value(
 	}
 	else
 	{
+#ifdef HALO_N3DS
+		/* port: (the 3DS) a made Halo 2 level's vehicles ask for more functions than an
+		object has: off, as below */
+		extern int n3ds_engine_map_is_halo2(void);
+
+		if (!n3ds_engine_map_is_halo2())
+#endif
 		match_assert("c:\\halo\\SOURCE\\objects\\objects.c", 1654, function_index>=0 && function_index<NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS);
 
 		/* port: a function the object can have (a map's index, from an
@@ -4113,6 +4120,12 @@ static long object_new_internal(
 			object->object.owner_object_index = data->owner_object_index;
 			object->object.variant_number = data->variant_number;
 			object->object.forced_shader_permutation_index = object_definition->object.forced_shader_permutation_index;
+#ifdef HALO_N3DS
+			/* port: (the 3DS) a made Halo 2 level's scenery has NONE for "any", where the
+			renderer has no picture of that number: the shader's own */
+			if (object->object.forced_shader_permutation_index < 0)
+				object->object.forced_shader_permutation_index = 0;
+#endif
 
 			if (object_definition->object.model.index==NONE)
 			{
