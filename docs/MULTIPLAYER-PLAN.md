@@ -680,6 +680,20 @@ The first runs on a New 3DS (124 MB for the game; `CE MAPS: playable`):
     wrong one first). Render and simulation take no longer than in 1.4.0.
   - *Not here*: the fork's Halo 2 and Halo 3 modes (64-bit desktops, the
     browser and 64-bit Android), and voice chat.
+- **A title for the HOME menu, and Halo 2's levels (2027-01-01, release
+  1.6.0).**
+  - `build.py --makerom` also packs `Halo3DS.cia` (`port/n3ds/cia.rsf`: title
+    ID 000400000FC0E600, 124 MB on a New 3DS; its banner is made by
+    `port/n3ds/art/make_banner.py`). Installed so, the game updates itself
+    with the release's `Halo3DS.cia` through the console's installer
+    (`engine_update.c`).
+  - An original 3DS gives the title 96 MB (`SystemMode`), as the `.3dsx` has:
+    with 64 MB Blood Gulch had no ground.
+  - Fixed: Capture the Flag stopped the game when a flag came into view, in
+    1.5.0 as well (`engine_models.c`, `models_nested`: a flag's cloth begins
+    its models while the object list's are open).
+  - Halo 2's 25 multiplayer levels, made on a computer by the fork's Halo 2
+    mode, play on a New 3DS: [Halo 2's levels](HALO2-LEVELS.md).
 - **A test of the socket service as the console has it.** With
   `halo-source/soc-serial.txt` present, every socket call is made under one
   lock (`engine_soc_serial.c`, wrapped at link time: `port/n3ds/build.py`).

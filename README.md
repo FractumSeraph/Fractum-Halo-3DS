@@ -35,6 +35,11 @@ setup instructions follow.
 5. Safely eject the card, put it back in your console, and launch **Fractum Halo**
    from the Homebrew Launcher. The first load may take a while.
 
+**On the HOME menu**: `Halo3DS.cia`, beside `Halo3DS.3dsx` in the release,
+installs Fractum Halo as a title of its own (with FBI, for example). It has no
+game files in it: prepare the SD card as above first. Both use the same
+`halo-source` folder, so you can have either or both.
+
 Use the English North American retail Xbox release. If you're using a maps
 folder, keep its matching `default.xbe` in the parent folder. If setup can't
 find it, select it under **Additional options > HUD compatibility file**.
@@ -79,6 +84,11 @@ versions 11 to 46):
   them from a Halo PC install). A few of their shader effects are not
   drawn yet; [the plan](docs/MULTIPLAYER-PLAN.md) says what is left.
 
+- **Halo 2's multiplayer levels** play on a **New 3DS**, with Halo 2's
+  weapons and vehicles by this engine's rules. They are made on a computer
+  from the Master Chief Collection's files and do not come with the game:
+  [Halo 2's levels](docs/HALO2-LEVELS.md) says how, and what is missing.
+
 The console needs its Wi-Fi on. Settings are in `halo-source/config.toml` on
 the SD card, written with every setting and its description the first time
 the game runs; under `[network]`:
@@ -111,7 +121,8 @@ buttons: **Update**, **Not now**, or **Never** (no more checks;
 `update.auto = true` in `halo-source/config.toml` turns them back on).
 Update downloads the new `Halo3DS.3dsx` and `map_torrents.txt`, checks each
 file's SHA-256 against the one GitHub lists for the release, and only then
-replaces the old files. The bottom screen shows the progress, then "restart
+replaces the old files. The title installed from `Halo3DS.cia` installs the
+release's `Halo3DS.cia` in the same way. The bottom screen shows the progress, then "restart
 Fractum Halo": the new version runs from the next start. A download that
 fails its check leaves the installed game as it was.
 
