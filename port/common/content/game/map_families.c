@@ -365,6 +365,11 @@ char const *map_family_kind(
 	return family >= _map_family_xbox && family < NUMBER_OF_MAP_FAMILIES ? map_families[family].kind : "unknown";
 }
 
+#ifdef HALO_N3DS
+boolean n3ds_halo2_wire_name(char const *map, char *wire, long size);
+boolean n3ds_halo2_from_wire_name(char const *wire, char *map, long size);
+#endif
+
 void map_family_wire_name(
 	char const *map,
 	char *wire,
@@ -375,6 +380,11 @@ void map_family_wire_name(
 
 	if (size <= 0)
 		return;
+#ifdef HALO_N3DS
+	/* (a Halo 2 level, h2_<level> here: as Halo 2 mode's <level>@halo2 goes, port/n3ds/src/engine_halo2.c) */
+	if (n3ds_halo2_wire_name(map, wire, size))
+		return;
+#endif
 	if (family == _map_family_xbox)
 		snprintf(wire, (size_t)size, "%s", map);
 	else if (family == _map_family_pack)
@@ -396,6 +406,10 @@ short map_family_from_wire_name(
 {
 	short family;
 
+#ifdef HALO_N3DS
+	if (n3ds_halo2_from_wire_name(wire, map, size))
+		return _map_family_xbox;
+#endif
 	for (family = _map_family_custom_edition; family < NUMBER_OF_MAP_FAMILIES; family++)
 	{
 		char const *folder = map_family_wire_names[family].folder;

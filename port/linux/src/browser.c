@@ -3810,7 +3810,7 @@ static int parse_game(char *line, struct browser_game *game)
 			}
 		}
 		title = titles_of_listing(title, game->engine, game->capabilities);
-		game->version = (unsigned short)titles_version_for(game->version, title, title_current());
+		game->version = (unsigned short)titles_version_for(game->version, title, TITLE_OWN_FOR(title));
 	}
 	/* (then an Xbox map pack's map's name and its pack's, printable ASCII:
 	the menus draw them as they are) */
@@ -6244,8 +6244,11 @@ static int add_direct(struct browser_game *games, int count, int maximum_count, 
 			continue;
 		/* (its version as this copy's title reads it: another title's
 		closed, so never shown; its own title's open, titles.h) */
-		version = titles_version_for(listing->version,
-			titles_of_listing(titles_said_title(listing->title), listing->engine_type, 0), title_current());
+		{
+			int title = titles_of_listing(titles_said_title(listing->title), listing->engine_type, 0);
+
+			version = titles_version_for(listing->version, title, TITLE_OWN_FOR(title));
+		}
 		if (strlen(code) != BROWSER_INVITE_LENGTH || !browser_version_shown((int)version) ||
 			!SDL_strncasecmp(code, own, 2 * P2P_KEY_HASH_SIZE) || listing_on_list(listing, code, games, listed))
 		{

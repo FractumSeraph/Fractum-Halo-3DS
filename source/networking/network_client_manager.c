@@ -997,6 +997,10 @@ int delta_peer_advertised_host_wire(unsigned char const *reserved, int size);
 title its host says, else what it says of itself; a closed game of a host
 of our own code that says none (0.9.3's Halo 2 and Halo 3 hosts) by its
 map, in the builds that play those titles alone */
+#ifdef HALO_N3DS
+void n3ds_halo2_note_joining(int title);
+void n3ds_halo2_note_map(char *map_name, long size, unsigned long version);
+#endif
 static int network_game_client_advertised_title(
 	long engine,
 	byte const *reserved,
@@ -1659,6 +1663,10 @@ boolean network_game_client_game_settings_updated(
 				csmemcpy(map_name, message_packet->map.name, sizeof(map_name));
 #endif
 			map_family_from_wire_name(message_packet->map.name, map_name, sizeof(map_name));
+#ifdef HALO_N3DS
+			/* (which game's it is, for everything that asks from here: port/n3ds/src/engine_halo2.c) */
+			n3ds_halo2_note_map(map_name, sizeof(map_name), (unsigned long)message_packet->map.version);
+#endif
 			csmemcpy(message_packet->map.name, map_name, sizeof(map_name));
 		}
 		/* port: the lobby after a network co-op round: its map, the
@@ -3340,11 +3348,13 @@ static boolean add_advertised_game(
 			/* (port: its own title's host's number without the closed bit it
 			sets for the other titles, and another title's closed:
 			titles.h) */
-			network_game_client_advertised_versions[game_index].version = (word)titles_version_for(
-				network_game_client_advertised_versions[game_index].version,
-				network_game_client_advertised_title((long)advertisement->engine_type, advertisement->__unknown5A,
-					advertisement->map.name),
-				title_current());
+			{
+				int title = network_game_client_advertised_title((long)advertisement->engine_type,
+					advertisement->__unknown5A, advertisement->map.name);
+
+				network_game_client_advertised_versions[game_index].version = (word)titles_version_for(
+					network_game_client_advertised_versions[game_index].version, title, TITLE_OWN_FOR(title));
+			}
 			network_game_client_advertised_versions[game_index].flags =
 				advertisement->__unknown5A[HALO_PORT_ADVERTISED_FLAGS_OFFSET];
 			csmemcpy(network_game_client_advertised_versions[game_index].reserved,
@@ -4417,7 +4427,10 @@ boolean network_game_client_advertised_game_compatible(
 				network_game_client_advertised_versions[title_index].reserved, game->map.name) :
 			titles_of_listing(TITLE_UNKNOWN, (int)game->engine_type, 0);
 
-		if (title != title_current())
+#ifdef HALO_N3DS
+		n3ds_halo2_note_joining(title);
+#endif
+		if (title != TITLE_OWN_FOR(title))
 		{
 			char reason[96];
 
@@ -4643,11 +4656,14 @@ boolean network_game_client_advertised_game_own_title(
 	struct network_advertised_game const *game)
 {
 	long game_index = client ? game - client->available_games : NONE;
+	int title;
 
 	if (game_index < 0 || game_index >= MAXIMUM_NETWORK_ADVERTISED_GAMES)
 		return FALSE;
-	return network_game_client_advertised_title((long)game->engine_type,
-		network_game_client_advertised_versions[game_index].reserved, game->map.name) == title_current();
+	title = network_game_client_advertised_title((long)game->engine_type,
+		network_game_client_advertised_versions[game_index].reserved, game->map.name);
+
+	return title == TITLE_OWN_FOR(title);
 }
 
 boolean network_game_client_join_first_available_game(

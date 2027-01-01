@@ -98,6 +98,8 @@ def main():
     defines.append('-DHALO_CUSTOM_EDITION')
     # (the menus' map list of every family, as the fork's Custom Edition builds: tools/linux_build.py)
     defines.append('-DHALO_MAP_LIST')
+    # (Halo 2 mode's engine hooks, port/linux/include/halo2_hooks.h: a Halo 2 level plays by Halo 2's rules, as on a computer)
+    defines.append('-DHALO_HALO2')
     if args.diagnostics: defines.append('-DHALO_N3DS_RENDERER_TESTS=1')
     if args.original_memory: defines.append('-DHALO_N3DS_LOW_MEMORY_TEST=1')
     native = [str(gcc),*COMMON,'-D__3DS__','-I',str(args.libctru/'include'),'-I',str(args.citro3d/'include')]
@@ -151,7 +153,8 @@ def main():
             sdk=entry.get('sdk',True)
             command+=['-include',str(PORT/'include'/('engine_prefix.h' if sdk else 'platform.h')),'-I',str(PORT/'compat/include')]
             if sdk: command+=['-include',str(semantics),'-idirafter',str(overlay)]
-        if entry['source'].startswith('source/'):
+        if entry.get('halo2'): command+=['-include',str(ROOT/'port/linux/game/titles/h2_port.h')]
+        if entry.get('halo2') or entry['source'].startswith('source/'):
             # (the FractumSeraph/OpenCE fork's engine, as its other builds take it:
             # its pointer type mismatches are warnings there, same-layout types)
             command+=['-Wno-error=incompatible-pointer-types','-Wno-error=incompatible-function-pointer-types']
@@ -197,7 +200,8 @@ def main():
     undefined=subprocess.check_output([str(nm),'-u',str(elf)],text=True)
     allowed={'__aeabi_unwind_cpp_pr0','__aeabi_unwind_cpp_pr1','__aeabi_unwind_cpp_pr2','__sync_init','__sync_fini',
              '__deregister_frame_info','__register_frame_info','userAppExit','userAppInit'}
-    if any(line.split()[-1] not in allowed for line in undefined.splitlines()): raise RuntimeError('Unresolved runtime symbols:\n'+undefined)
+    # (Halo 3 mode's, which the engine asks for before it calls them)
+    if any(line.split()[-1] not in allowed and not line.split()[-1].startswith('h3_gameplay_') for line in undefined.splitlines()): raise RuntimeError('Unresolved runtime symbols:\n'+undefined)
     # The Homebrew Launcher's title, description, author and icon (the fork's
     # name: Fractum Halo, by FractumSeraph; its icon, port/n3ds/art/icon-48.png,
     # the Fractum Halo logo, port/n3ds/art/logo-512.png, at 48 pixels), made by

@@ -2744,7 +2744,11 @@ static char const *ce_map_blocker(
 
 	/* (and in Halo 2 or Halo 3 mode, its own title's game on a map of its
 	own files) */
+#ifdef HALO_N3DS
+	if (halo2_mode_title_of_map(game->map) == TITLE_HALO2)
+#else
 	if (title_current() != TITLE_HALO1 && halo2_mode_title_of_map(game->map) == title_current())
+#endif
 		return NULL;
 	/* (OpenCE's bare name of a map that may be either kind: said so, and
 	joined to find out) */

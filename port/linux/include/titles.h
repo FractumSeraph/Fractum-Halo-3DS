@@ -223,6 +223,17 @@ static inline unsigned int titles_version_for(unsigned int version, int game_tit
 /* titles.c's: this copy's title, and the network version it advertises as
 a host by it */
 int title_current(void);
+
+/* the title this copy reads a game of a title as: its own. The 3DS plays a
+Halo 2 level's game as Halo 2's and every other as Halo 1's, whatever map
+its menus stand on, so to it each of both is its own title's
+(port/n3ds/src/engine_halo2.c) */
+#ifdef HALO_N3DS
+int n3ds_title_own_for(int title);
+#define TITLE_OWN_FOR(title) n3ds_title_own_for(title)
+#else
+#define TITLE_OWN_FOR(title) title_current()
+#endif
 unsigned int title_advertised_version(unsigned int version);
 /* ... and the title of an advertised game (a LAN advertisement, or one
 through the internet tunnel) by its engine, its reserved bytes (the title

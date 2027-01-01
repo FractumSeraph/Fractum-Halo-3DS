@@ -1466,6 +1466,18 @@ unsigned long h2_tag_map_digest(void)
 	h2_tag_map.digest = ((unsigned long)digest[0] << 16 | (unsigned long)digest[1] << 8 | digest[2]) & 0xFFFFFF;
 	if (!h2_tag_map.digest)
 		h2_tag_map.digest = 1;
+#ifdef HALO_N3DS
+	/* (the 3DS's level, with no more weapons than it places: what a computer finds for it) */
+	{
+		unsigned long n3ds_halo2_play_digest(void), whole = n3ds_halo2_play_digest();
+
+		if (whole)
+		{
+			platform_log("halo2: the whole level's play digest %06lx, this one's %06lx", whole, h2_tag_map.digest);
+			h2_tag_map.digest = whole;
+		}
+	}
+#endif
 	h2_tag_map.digest_generation = halo_map_generation;
 	h2_tag_map_dump_objects();
 	if (halo2_mode_game() == 3)

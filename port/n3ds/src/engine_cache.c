@@ -386,9 +386,14 @@ long n3ds_engine_tags_load(const char *name)
 {
     struct n3ds_cache_view candidate={0};
     char path[128],base[32];
+    extern void halo2_mode_level_loaded(char const *map_name,long scenario_tag_index);
 #ifdef HALO_CUSTOM_EDITION
     /* port: a Halo PC map: engine_ce_cache.inl */
-    if(!native_tags.tags && name && map_family_parse(name,NULL,0)!=_map_family_xbox) return ce_tags_load(name);
+    if(!native_tags.tags && name && map_family_parse(name,NULL,0)!=_map_family_xbox) {
+        long scenario=ce_tags_load(name);
+        if(scenario!=NONE) halo2_mode_level_loaded("",scenario);
+        return scenario;
+    }
 #endif
     if(native_tags.tags || load_tag_candidate(name,&candidate,path,base)) return NONE;
     native_tags = candidate;
@@ -398,6 +403,8 @@ long n3ds_engine_tags_load(const char *name)
     assert(!native_read_stream);
     native_stream_opens=native_stream_reads=native_stream_bytes=0;
     cache_files_bind_native(&native_tags.header, native_tags.tag_header);
+    /* (which game's it is, and a Halo 2 level's state: engine_halo2.c) */
+    halo2_mode_level_loaded(native_name,native_tags.tag_header->scenario_tag_index);
     return native_tags.tag_header->scenario_tag_index;
 }
 
@@ -460,10 +467,12 @@ void n3ds_engine_bsp_unload(struct scenario_structure_bsp_reference *reference)
 __attribute__((weak)) void n3ds_engine_mission_batches_release(void) {}
 void n3ds_engine_tags_unload(void)
 {
+    extern void halo2_mode_level_unloaded(void);
     extern void n3ds_model_decode_cache_flush(void);
     extern void rasterizer_text_cache_flush(void);
     extern void n3ds_engine_sounds_unload(void);
     /* Glyph-cache entries retain pointers into these map-owned font records. */
+    halo2_mode_level_unloaded();
     rasterizer_text_cache_flush();
     n3ds_engine_sounds_unload();
     n3ds_model_decode_cache_flush();

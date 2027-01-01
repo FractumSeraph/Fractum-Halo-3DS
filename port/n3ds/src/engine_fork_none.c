@@ -1108,30 +1108,6 @@ int discord_activity_subscribe_json(char *json, int size, unsigned long nonce, c
 	return -1;
 }
 
-/* port/linux/game/halo2_mode.c */
-boolean halo2_mode_active(void)
-{
-	return FALSE;
-}
-
-/* port/linux/game/halo2_mode.c */
-int halo2_mode_game(void)
-{
-	return 0;
-}
-
-/* port/linux/game/halo2_mode.c */
-int halo2_mode_title_of_map(char const *map_name)
-{
-	return 0;
-}
-
-/* port/linux/game/halo2_mode.c */
-boolean halo3odst_mode_active(void)
-{
-	return FALSE;
-}
-
 /* port/linux/src/map_repo.c */
 int map_repo_blocked(const unsigned char *sha256, const unsigned char *map_hash, long long now, char *reason, int reason_size)
 {

@@ -38,6 +38,24 @@ void h2_make_state_register(void *block, unsigned long size, char const *name);
 		h2_make_state_register((void *)&(object).first, \
 			(unsigned long)((char const *)(&(object).last + 1) - (char const *)&(object).first), #object "." #first ".." #last); \
 	}
+/* What a loaded level's readers (halo2_mode_level_loaded's h2_*_map_loaded)
+take from the player's map file itself, kept beside the level's tags: the
+desktop builds write it with a level they make for a console that has not
+that file (HALO_H2_STATE_EXPORT, titles/h2_load_state.c), and the console puts
+it back as it loads the level. A block is plain data, as a made one's is, of
+one size and layout in both (no count of players in it). */
+void h2_load_state_register(void *block, unsigned long size, char const *name);
+#define H2_LOAD_STATE_FIELDS(object, first, last) \
+	__attribute__((constructor)) static void H2_MAKE_STATE_JOIN(h2_load_state_at_, __COUNTER__)(void) \
+	{ \
+		h2_load_state_register((void *)&(object).first, \
+			(unsigned long)((char const *)(&(object).last + 1) - (char const *)&(object).first), #object "." #first); \
+	}
+#define H2_LOAD_STATE(block) \
+	__attribute__((constructor)) static void H2_MAKE_STATE_JOIN(h2_load_state_at_, __COUNTER__)(void) \
+	{ \
+		h2_load_state_register((void *)&(block), (unsigned long)sizeof(block), #block); \
+	}
 #define H2_MAKE_STATE_SIZE(block, size) \
 	__attribute__((constructor)) static void H2_MAKE_STATE_JOIN(h2_make_state_at_, __COUNTER__)(void) \
 	{ \

@@ -614,8 +614,11 @@ static int listing_read(const unsigned char *bytes, int size, struct listing *li
 	to this copy, and its own title's open, by that, else by the engine it
 	says, never by its map: titles.h) */
 	listing->title = titles_said_title(bytes[offset + STAMP_TITLE]);
-	listing->version = (int)titles_version_for((unsigned int)listing->version,
-		titles_of_listing(listing->title, listing->engine_type, 0), title_current());
+	{
+		int title = titles_of_listing(listing->title, listing->engine_type, 0);
+
+		listing->version = (int)titles_version_for((unsigned int)listing->version, title, TITLE_OWN_FOR(title));
+	}
 	offset += STAMP_SIZE;
 	if (offset + P2P_SIGNATURE_SIZE != size)
 		return 0;

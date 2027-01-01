@@ -3800,6 +3800,445 @@
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1"
       ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_biped.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_vehicle_physics.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_vehicle_boost.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_vehicle_damage.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_vehicle_wrecks.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_spec_play.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_rules.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_damage.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_sword.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_dual_wield.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_burst.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_range.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_projectiles.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_recoil.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_player_physics.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_item_physics.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_collision_damage.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_phantoms.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_board_net.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_assault.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_territories.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_aim.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_betrayal.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_machine_riders.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_play_distance.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_bugfix1.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_object_sleep.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/halo2/h2_lighting.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_net_kinds.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_net_stamp.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_tag_map.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_match_loadout.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_engine_stubs.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/title_rules.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/n3ds/src/engine_modes_off.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_N3DS_FRONTEND=1",
+        "HALO2_PROTOTYPES_H=1"
+      ]
+    },
+    {
+      "source": "port/n3ds/src/engine_halo2.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_N3DS_FRONTEND=1"
+      ],
+      "include_dirs": [
+        "port/linux/game/halo2",
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
+      "source": "port/linux/game/titles/h2_load_state.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
     }
   ],
   "runtime": [
@@ -4030,6 +4469,9 @@
     "port/third_party/monocypher",
     "port/third_party/qrcodegen",
     "port/third_party/zlib",
-    "port/third_party/stb"
+    "port/third_party/stb",
+    "port/linux/game/titles",
+    "port/linux/game/halo2",
+    "port/linux/game/halo3"
   ]
 }
