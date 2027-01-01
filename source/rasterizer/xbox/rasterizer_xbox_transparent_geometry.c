@@ -172,6 +172,10 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_water.h"
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 
+#include "needler_lighting.h" /* port: port/linux/game/needler_lighting.c */
+#include "stubbs_mode.h" /* port: port/common/modes/stubbs/game/stubbs_mode.c */
+#include "stubbs_looks.h" /* port: port/common/modes/stubbs/game/stubbs_looks.c */
+
 /* ---------- constants */
 
 enum
@@ -196,6 +200,16 @@ enum
 	NUMBER_OF_RASTERIZER_GEOMETRY_FLAGS
 };
 
+#ifdef HALO_HALO2
+boolean h2_rules_sky_layer_fog_at(void const *shader, float maximum_density, float const atmospheric[3], float *density,
+	float colour[3]);   /* (port/linux/game/halo2/h2_rules.c) */
+boolean halo2_glass_pass_set(void const *glass, float fade);   /* (port/linux/game/halo2/h2_bugfix1.c) */
+long halo2_glass_pass_illumination_map(void const *glass);
+void halo2_glass_pass_clear(void);
+boolean halo2_glass_pass_one_sided(void const *glass);
+long halo2_glass_detail_map(void const *glass, long detail_map);
+#endif
+
 enum
 {
 	_shader_type_screen = 0,
@@ -216,6 +230,8 @@ enum
 {
 	_shader_effect_uses_nonlinear_tint_bit = 1,
 	_shader_effect_flags_dont_overdraw_first_person_weapon_bit,
+	_shader_effect_halo3_particle_bit = 10,   /* port: (a Halo 3 level's made particles) */
+	_shader_effect_halo3_soft_add_bit = 11,   /* port: (Halo 3 mode's made particles alone) */
 };
 
 enum
@@ -302,7 +318,20 @@ enum
 	_shader_transparent_map_flag_unfiltered_bit = 0,
 	_shader_transparent_map_flag_u_clamped_bit,
 	_shader_transparent_map_flag_v_clamped_bit,
+	/* port: Stubbs's own: the map is a TV's video, the view the video
+	camera's (stubbs_looks.c) */
+	_shader_transparent_map_flag_stubbs_video_bit,
 };
+
+/* port: whether a transparent generic shader's map shows a Stubbs TV's
+video: in Stubbs mode, with the video camera on */
+static boolean shader_transparent_generic_map_is_video(
+	word flags)
+{
+	return TEST_FLAG(flags, _shader_transparent_map_flag_stubbs_video_bit) &&
+		stubbs_mode_active() &&
+		stubbs_looks_video_enabled();
+}
 
 enum
 {
@@ -892,7 +921,10 @@ void rasterizer_transparent_geometry_dispose_aux_buffer(
 
 /* ---------- private code */
 
+#include "mcc_chicago.inl" /* port: MCC-only authored blending compatibility. */
+
 /* port: mesh and material checks run only when model tags load. */
+#include "rasterizer/rasterizer_vertex_byte_order.h"
 #include "rasterizer/rasterizer_transparent_enclosure.h"
 
 boolean rasterizer_transparent_geometry_is_enclosure(
@@ -1096,11 +1128,116 @@ real_vector4d *offset_vector4d(
 	return result;
 }
 
+/* port: a camouflaged object's model parts (its active camouflage) and its
+other parts (groups2: a weapon's ammo counter, a display, a glow) belong to
+one view: the first-person weapon's (its own projection and depth range,
+drawn after the world) or the world's. The other parts follow the last of
+the model parts of their object in their view, drawn once: a first-person
+weapon's after the arms' and the weapon's camouflage, a body's in the world
+after the body's. Drawn after an earlier run of its model parts (a run split
+by another object's group sorted between), a counter was drawn in the
+world's projection, and the next run's copy of the screen
+(rasterizer_active_camouflage_cache_primary_render_target) held it, so the
+camouflage showed it again, moved: a double counter. From OpenH1 (erin.cena) */
+/* port: whether the group is drawn as active camouflage
+(rasterizer_transparent_geometry.c's rasterizer_first_person_camouflaged, OpenH1 #875) */
+boolean rasterizer_transparent_geometry_group_camouflaged(
+	struct transparent_geometry_group const *group)
+{
+	return group->effect_type == _render_model_effect_type_active_camouflage;
+}
+
+static boolean active_camouflage_same_view(
+	struct transparent_geometry_group const *group,
+	long source_object_index,
+	unsigned long geometry_flags)
+{
+	return group->effect_type == _render_model_effect_type_active_camouflage &&
+		group->source_object_index == source_object_index &&
+		TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ==
+			TEST_FLAG(geometry_flags, _rasterizer_geometry_first_person_bit);
+}
+
+/* port: whether the group is the last of its object's camouflaged model parts
+in its view still to be drawn (one sorted after it and not drawn yet, or
+drawn with it as its presorted chain's, comes later) */
+static boolean active_camouflage_last_model_group(
+	struct transparent_geometry_group const *group)
+{
+	struct transparent_geometry_group const *next_group;
+
+	for (next_group = rasterizer_transparent_geometry_next_group(group);
+		next_group;
+		next_group = rasterizer_transparent_geometry_next_group(next_group))
+	{
+		if (next_group->shader &&
+			next_group->shader->base.type == _shader_type_model &&
+			active_camouflage_same_view(next_group, group->source_object_index, group->geometry_flags) &&
+			rasterizer_transparent_geometry_get_group_pending_status(next_group))
+		{
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/* port: a camouflaged object's other part (groups2) drawn after this run of
+its model parts: the same object's, in the same view */
+static boolean active_camouflage_part_follows(
+	struct transparent_geometry_group const *part,
+	struct transparent_geometry_group const *group)
+{
+	return part->active_camouflage_transparent_source_object_index == group->source_object_index &&
+		active_camouflage_same_view(part, group->source_object_index, group->geometry_flags);
+}
+
+/* port: what display.hdr needs to know of a group's draws: the
+first-person weapon's own transparent parts (its displays and glows), a
+number or a meter among them: not its effects' particles (a muzzle flash is
+light), nor its shields' plasma; and, in the world (not the sky's), a
+surface that is light: a generic or chicago shader the map gives radiosity
+power (it lights the level: a teleporter's field, a light fixture), a
+plasma shader (an energy shield) (port/linux/src/d3d8_gl.c,
+xgpu_tone_map.h) */
+static int transparent_hdr_kind(
+	struct transparent_geometry_group const *group)
+{
+	short type = group->shader->base.type;
+	int kind = HALO_HDR_KIND_NONE;
+
+	if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) &&
+		(type == _shader_type_transparent_generic || type == _shader_type_transparent_chicago ||
+			type == _shader_type_transparent_meter))
+	{
+		kind |= HALO_HDR_KIND_FIRST_PERSON;
+		if (type == _shader_type_transparent_meter)
+			kind |= HALO_HDR_KIND_METER;
+		if (type == _shader_type_transparent_generic &&
+			TEST_FLAG(((struct shader_transparent_generic_definition *)shader_get_and_verify_type(
+				group->shader, _shader_type_transparent_generic))->generic.flags, _shader_transparent_flag_numeric_bit))
+			kind |= HALO_HDR_KIND_NUMERIC;
+		if (type == _shader_type_transparent_chicago &&
+			TEST_FLAG(((struct shader_transparent_chicago_definition *)shader_get_and_verify_type(
+				group->shader, _shader_type_transparent_chicago))->chicago.flags, _shader_transparent_flag_numeric_bit))
+			kind |= HALO_HDR_KIND_NUMERIC;
+	}
+	else if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) &&
+		!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) &&
+		(type == _shader_type_transparent_plasma ||
+			((type == _shader_type_transparent_generic || type == _shader_type_transparent_chicago) &&
+				group->shader->base.radiosity.power > 0.0f)))
+	{
+		kind |= HALO_HDR_KIND_LIGHT;
+	}
+	return kind;
+}
+
 #ifndef HALO_N3DS
 void rasterizer_transparent_geometry_group_draw(
 	struct transparent_geometry_group *group,
 	boolean dirty)
 {
+	HALO2(HALO2_DRAW_LABEL("transparent", group ? group->shader : NULL)) HALO3_HOOK_SKY_LAYER(group ? group->shader : NULL)
 	boolean success = TRUE;
 	boolean draw_active_camouflage_groups2 = FALSE;
 
@@ -1433,14 +1570,9 @@ void rasterizer_transparent_geometry_group_draw(
 				group->shader->base.type == _shader_type_model &&
 				!dirty)
 			{
-				struct transparent_geometry_group const *next_group =
-					rasterizer_transparent_geometry_next_group(group);
-
-				if (!next_group ||
-					next_group->effect_type != _render_model_effect_type_active_camouflage ||
-					next_group->source_object_index != group->source_object_index ||
-					!next_group->shader ||
-					next_group->shader->base.type != _shader_type_model)
+				/* port: after the last of the object's model parts in this
+				view, not each run of them (active_camouflage_same_view) */
+				if (active_camouflage_last_model_group(group))
 					draw_active_camouflage_groups2 = TRUE;
 			}
 
@@ -1537,6 +1669,8 @@ void rasterizer_transparent_geometry_group_draw(
 						break;
 					}
 
+					/* port: (display.hdr's, until the group is drawn) */
+					halo_hdr_draw_kind(transparent_hdr_kind(group));
 					switch (group->shader->base.type)
 					{
 						case _shader_type_model:
@@ -1634,10 +1768,34 @@ void rasterizer_transparent_geometry_group_draw(
 								SetRenderStateSmart(
 									D3DRS_COLORWRITEENABLE,
 									D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_BLUE);
+#ifdef HALO_HALO2
+								/* port: a Halo 3 level's particle also adds its alpha to the frame's, which the frame pass
+								reads (the frame after the effects against the frame before them) as where particles were
+								drawn: only there do the effects bloom past white, not on a level's own added surfaces
+								drawn among them (h3_frame.c) */
+								{
+									extern boolean halo3_mode_active(void);
+
+									if (TEST_FLAG(shader_effect->flags, _shader_effect_halo3_particle_bit) && halo3_mode_active())
+									{
+										SetRenderStateSmart(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|
+											D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_ALPHA);
+									}
+								}
+#endif
 								SetRenderStateSmart(D3DRS_ALPHABLENDENABLE, TRUE);
 								SetRenderStateSmart(D3DRS_ALPHATESTENABLE, FALSE);
 								rasterizer_set_framebuffer_blend_function(
 									shader_effect->framebuffer_blend_function);
+#ifdef HALO_HALO2
+								/* port: a Halo 3 particle's light added to a frame that holds light's square root: what is
+								there keeps less of itself the brighter the particle, near the root of the two lights' sum */
+								if (TEST_FLAG(shader_effect->flags, _shader_effect_halo3_soft_add_bit) &&
+									shader_effect->framebuffer_blend_function == _framebuffer_blend_function_add)
+								{
+									IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_DESTBLEND, D3DBLEND_INVSRCCOLOR);
+								}
+#endif
 								rasterizer_set_vertex_shader_permutation(
 									TRANSPARENT_GEOMETRY_VERTEX_SHADER_EFFECT,
 									vertex_type,
@@ -1768,8 +1926,12 @@ void rasterizer_transparent_geometry_group_draw(
 
 									vsh_constants__zsprite[0][0] = z_far*depth_range/(z_far - z_near);
 									vsh_constants__zsprite[0][1] = -(vsh_constants__zsprite[0][0]*z_near);
+									/* port: the group's own radius (a part of a run of
+									particles), not the shared shader's last one */
 									vsh_constants__zsprite[0][2] =
-										radius_scale*shader_effect->secondary_map_radius;
+										radius_scale*rasterizer_transparent_geometry_group_secondary_map_radius(
+											group,
+											shader_effect->secondary_map_radius);
 									vsh_constants__zsprite[0][3] =
 										camera->z_near + 0.01f;
 									vsh_constants__zsprite[1][0] =
@@ -1820,7 +1982,7 @@ void rasterizer_transparent_geometry_group_draw(
 									pixel_shader.rgb_inputs[0] = 0x08050000;
 									pixel_shader.rgb_outputs[0] = 0x000000C0;
 									combiner_index = 1;
-								}
+								} HALO2(if (TEST_FLAG(shader_effect->flags, 14) && !uses_nonlinear_tint && __extension__ ({ int h2_particle_rules(void); h2_particle_rules(); })) { /* port: a Halo 2 additive tint (the level builder's flag: h2_effects.c) - the texel times the colour, plus its fourth power times what the colour leaves: a bright texel white whatever the colour */ pixel_shader.rgb_inputs[0] = 0x08080000; pixel_shader.rgb_outputs[0] = 0x000000D0; pixel_shader.rgb_inputs[1] = 0x0D0D0000; pixel_shader.rgb_outputs[1] = 0x000000D0; pixel_shader.rgb_inputs[2] = 0x08050D25; pixel_shader.rgb_outputs[2] = 0x00000C00; combiner_index = 3; })
 
 								if (secondary_map_active)
 								{
@@ -2093,6 +2255,24 @@ void rasterizer_transparent_geometry_group_draw(
 											D3DTSS_MIPFILTER,
 											TEST_FLAG(map->flags, _shader_transparent_map_flag_unfiltered_bit) ?
 												D3DTEXF_POINT : D3DTEXF_LINEAR);
+
+										/* port: a Stubbs TV's video: the view drawn for it
+										(render.c) in place of the map's bitmap, clamped and
+										filtered, as the retail game draws it */
+										if (shader_transparent_generic_map_is_video(map->flags))
+										{
+											rasterizer_set_target_as_texture(map_index, 1, 0);
+											SetTextureStageStateSmart(map_index, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+											SetTextureStageStateSmart(map_index, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+											SetTextureStageStateSmart(map_index, D3DTSS_ADDRESSW, D3DTADDRESS_CLAMP);
+											IDirect3DDevice8_SetTextureStageState(
+												global_d3d_device,
+												map_index,
+												D3DTSS_MAGFILTER,
+												D3DTEXF_LINEAR);
+											SetTextureStageStateSmart(map_index, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+											SetTextureStageStateSmart(map_index, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+										}
 									}
 
 									if (map_index < shader_transparent_generic->generic.maps.count &&
@@ -2104,9 +2284,31 @@ void rasterizer_transparent_geometry_group_draw(
 												map_index,
 												struct shader_transparent_generic_map);
 										real_vector2d map_scale;
+										real_vector2d map_offset;
+										struct shader_texture_animation map_animation;
 
 										map_scale.i = map->map_u_scale;
 										map_scale.j = map->map_v_scale;
+										map_offset.i = map->map_u_offset;
+										map_offset.j = map->map_v_offset;
+										map_animation = map->map_animation;
+
+										/* port: a Stubbs TV's video is read from the
+										render target, a linear texture, whose
+										coordinates are its pixels' (320 by 240): the
+										map's are scaled to them, as the retail game
+										scales them */
+										if (shader_transparent_generic_map_is_video(map->flags))
+										{
+											map_scale.i *= 320.0f;
+											map_scale.j *= 240.0f;
+											map_offset.i *= 320.0f;
+											map_offset.j *= 240.0f;
+											map_animation.u_scale *= 320.0f;
+											map_animation.v_scale *= 240.0f;
+											map_animation.r_center.x *= 320.0f;
+											map_animation.r_center.y *= 240.0f;
+										}
 
 										if (!map_index &&
 											TEST_FLAG(shader_transparent_generic->generic.flags,
@@ -2125,12 +2327,12 @@ void rasterizer_transparent_geometry_group_draw(
 										}
 
 										shader_texture_animation_evaluate(
-											&map->map_animation,
+											&map_animation,
 											group->animation,
 											map_scale.i,
 											map_scale.j,
-											map->map_u_offset,
-											map->map_v_offset,
+											map_offset.i,
+											map_offset.j,
 											map->map_rotation,
 											global_frame_parameters.game_time_sec,
 											(real_vector4d *)vsh_constants__texanim[map_index*2],
@@ -2214,6 +2416,20 @@ void rasterizer_transparent_geometry_group_draw(
 									pixel_shader.constant_0[stage_count] = real_a_rgb_color_to_pixel32(
 										planar_fog_density,
 										&fog->planar_color);
+#ifdef HALO_HALO2
+									/* port: a Halo 2 level's sky layer, above any planar fog, toward its
+									haze (h2_rules.c, h2_rules_sky_layer_fog_at) */
+									{
+										real halo2_density;
+										real_rgb_color halo2_colour;
+
+										if (planar_fog_density <= 0.0f && h2_rules_sky_layer_fog_at(group->shader,
+											fog->atmospheric_maximum_density, &fog->atmospheric_color.red, &halo2_density, &halo2_colour.red))
+										{
+											pixel_shader.constant_0[stage_count] = real_a_rgb_color_to_pixel32(halo2_density, &halo2_colour);
+										}
+									}
+#endif
 									pixel_shader.rgb_inputs[stage_count] = 0x310C1101;
 									pixel_shader.rgb_outputs[stage_count] = 0xC00;
 								}
@@ -2430,6 +2646,9 @@ void rasterizer_transparent_geometry_group_draw(
 								pixel_shader.constant_0[stage_index] =
 									real_argb_color_to_pixel32(&constant_color0);
 							}
+							/* port: the Needler's core brighter (Light effects), before the fog */
+							needler_lighting_transparent(group->shader, &pixel_shader,
+								shader_transparent_generic->generic.stages.count);
 							break;
 						}
 
@@ -2713,7 +2932,7 @@ void rasterizer_transparent_geometry_group_draw(
 									vsh_constants__texanim[map_index*2+1][3] = 0.0f;
 								}
 							}
-
+							HALO2({ boolean h2_emblem_stand_in(long); struct bitmap_data *h2_emblem_object_bitmap(long); struct bitmap_data *h2_emblem; if (shader_transparent_chicago->chicago.maps.count > 0 && h2_emblem_stand_in(TAG_BLOCK_GET_ELEMENT(&shader_transparent_chicago->chicago.maps, 0, struct shader_transparent_chicago_map)->map.index)) { if ((h2_emblem = h2_emblem_object_bitmap(group->object_index)) != NULL) rasterizer_set_texture_bitmap_data(0, h2_emblem); vsh_constants__texanim[0][3] = 0.0f; vsh_constants__texanim[1][3] = 0.0f; } }) /* (a Halo 2 player's emblem on its armour: h2_emblem.c) */
 							result = IDirect3DDevice8_SetVertexShaderConstant(
 								global_d3d_device,
 								VSH_CONSTANTS__TEXANIM_OFFSET,
@@ -2734,6 +2953,9 @@ void rasterizer_transparent_geometry_group_draw(
 							success = success && shader_transparent_chicago_create(
 								group->shader,
 								&pixel_shader);
+							/* port: the Needler's needles brighter (Light effects), before the fog */
+							needler_lighting_transparent(group->shader, &pixel_shader,
+								shader_transparent_chicago->chicago.maps.count);
 
 							if (rasterizer_debug_options.draw_environment_fog)
 							{
@@ -2760,6 +2982,20 @@ void rasterizer_transparent_geometry_group_draw(
 									pixel_shader.constant_0[stage_count] = real_a_rgb_color_to_pixel32(
 										planar_fog_density,
 										&fog->planar_color);
+#ifdef HALO_HALO2
+									/* port: a Halo 2 level's sky layer, above any planar fog, toward its
+									haze (h2_rules.c, h2_rules_sky_layer_fog_at) */
+									{
+										real halo2_density;
+										real_rgb_color halo2_colour;
+
+										if (planar_fog_density <= 0.0f && h2_rules_sky_layer_fog_at(group->shader,
+											fog->atmospheric_maximum_density, &fog->atmospheric_color.red, &halo2_density, &halo2_colour.red))
+										{
+											pixel_shader.constant_0[stage_count] = real_a_rgb_color_to_pixel32(halo2_density, &halo2_colour);
+										}
+									}
+#endif
 									pixel_shader.rgb_inputs[stage_count] = 0x310C1101;
 									pixel_shader.rgb_outputs[stage_count] = 0xC00;
 								}
@@ -2885,6 +3121,27 @@ void rasterizer_transparent_geometry_group_draw(
 									}
 								}
 							}
+							/* port: keep MCC blend semantics out of the legacy shader path. */
+							mcc_chicago_blend(&shader_transparent_chicago->chicago,
+								&pixel_shader, rasterizer_debug_options.draw_environment_fog); HALO2({ void halo2_plasma_chicago_program_set(unsigned short, struct tag_block const *); /* port: a Halo 2 plasma pass's program (h2_bugfix1.c) */ halo2_plasma_chicago_program_set((unsigned short)shader_transparent_chicago->chicago.extra_flags, &shader_transparent_chicago->chicago.maps); })
+#ifdef HALO_HALO2
+							/* port: a Halo 3 level's added surface (extra flag 13) adds its light, not its root, to the
+							frame's light, as Halo 3 blends it: drawn as its light at the frame's exposure, and marking the
+							frame's alpha as an added particle does (h3_frame.c, h3_frame_added_light) */
+							{
+								extern boolean halo3_mode_active(void);
+								extern boolean h3_frame_added_light(struct pixel_shader_definition *pixel);
+
+								if ((shader_transparent_chicago->chicago.extra_flags & (1 << 13)) && halo3_mode_active() &&
+									shader_transparent_chicago->chicago.maps.count == 1 &&
+									shader_transparent_chicago->chicago.framebuffer_blend_function == _framebuffer_blend_function_add &&
+									h3_frame_added_light(&pixel_shader))
+								{
+									SetRenderStateSmart(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|
+										D3DCOLORWRITEENABLE_BLUE|D3DCOLORWRITEENABLE_ALPHA);
+								}
+							}
+#endif
 							break;
 						}
 
@@ -2919,6 +3176,81 @@ void rasterizer_transparent_geometry_group_draw(
 									_shader_transparent_glass_reflection_type_flat_cube_map;
 							}
 
+#ifdef HALO_HALO2
+							/* port: Halo 2's glass, its own pass in one draw - the reflection times
+							the specular map, the alpha blend map over it, blended one, 1 - alpha
+							(h2_bugfix1.c, halo2_glass_pass_set) */
+							if (halo2_glass_pass_set(glass,
+								group->effect_type == _render_model_effect_type_active_camouflage ? group->effect_intensity : 1.0f))
+							{
+								real vsh_constants__texscale[3][4];
+
+								rasterizer_set_texture(0, 0, 1, glass->diffuse_map.index, group->shader_permutation_index);
+								SetTextureStageStateSmart(0, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(0, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(0, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+								rasterizer_set_texture(1, 0, 1, glass->diffuse_detail_map.index, group->shader_permutation_index);
+								SetTextureStageStateSmart(1, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(1, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(1, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(1, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(1, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+								rasterizer_set_texture(2, 0, 0, halo2_glass_pass_illumination_map(glass), group->shader_permutation_index);
+								SetTextureStageStateSmart(2, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(2, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
+								SetTextureStageStateSmart(2, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(2, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(2, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+								rasterizer_set_texture(3, 2, 0, glass->reflection_map.index, group->shader_permutation_index);
+								SetTextureStageStateSmart(3, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+								SetTextureStageStateSmart(3, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+								SetTextureStageStateSmart(3, D3DTSS_ADDRESSW, D3DTADDRESS_CLAMP);
+								SetTextureStageStateSmart(3, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(3, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+								SetTextureStageStateSmart(3, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+								/* (one side: a pane seen from both sides is two surfaces in a
+								Halo 2 level, back to back; both for the templates whose pass
+								culls neither) */
+								SetRenderStateSmart(D3DRS_CULLMODE, halo2_glass_pass_one_sided(glass) ? D3DCULL_CCW : D3DCULL_NONE);
+								SetRenderStateSmart(
+									D3DRS_COLORWRITEENABLE,
+									D3DCOLORWRITEENABLE_RED|D3DCOLORWRITEENABLE_GREEN|D3DCOLORWRITEENABLE_BLUE);
+								SetRenderStateSmart(D3DRS_ALPHABLENDENABLE, TRUE);
+								SetRenderStateSmart(D3DRS_SRCBLEND, D3DBLEND_ONE);
+								SetRenderStateSmart(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+								SetRenderStateSmart(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+								SetRenderStateSmart(D3DRS_ALPHATESTENABLE, FALSE);
+								rasterizer_set_vertex_shader_permutation(
+									TRANSPARENT_GEOMETRY_VERTEX_SHADER_GLASS_REFLECTION,
+									vertex_type,
+									_shader_transparent_glass_reflection_type_flat_cube_map);
+								csmemset(vsh_constants__texscale, 0, sizeof(vsh_constants__texscale));
+								vsh_constants__texscale[0][0] = group->model_base_map_scale.i;
+								vsh_constants__texscale[0][1] = group->model_base_map_scale.j;
+								vsh_constants__texscale[0][2] = 320.0f;
+								vsh_constants__texscale[0][3] = 240.0f;
+								IDirect3DDevice8_SetVertexShaderConstant(
+									global_d3d_device,
+									VSH_CONSTANTS__TEXSCALE_OFFSET,
+									vsh_constants__texscale,
+									VSH_CONSTANTS__TEXSCALE_COUNT);
+								csmemset(&pixel_shader, 0, sizeof(pixel_shader));
+								pixel_shader.texture_modes = 0x18421;
+								pixel_shader.combiner_count = 1;
+								pixel_shader.rgb_inputs[0] = 0x08200000;
+								pixel_shader.rgb_outputs[0] = 0xC0;
+								pixel_shader.alpha_inputs[0] = 0x18300000;
+								pixel_shader.alpha_outputs[0] = 0xC0;
+								pixel_shader.final_combiner_inputs_abcd = 0xC;
+								pixel_shader.final_combiner_inputs_efg = 0x1C00;
+								rasterizer_set_pixel_shader(&pixel_shader);
+								rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+								halo2_glass_pass_clear();
+								continue;
+							}
+#endif
 							if (glass->tint_map.index != NONE ||
 								glass->tint_color.red != 0.0f ||
 								glass->tint_color.green != 0.0f ||
@@ -3232,7 +3564,7 @@ void rasterizer_transparent_geometry_group_draw(
 									1,
 									0,
 									2,
-									glass->diffuse_detail_map.index,
+									HALO2_ELSE(halo2_glass_detail_map(glass, glass->diffuse_detail_map.index), glass->diffuse_detail_map.index), /* port: Halo 2's glass keeps its specular map there (h2_bugfix1.c) */
 									group->shader_permutation_index);
 								SetTextureStageStateSmart(1, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
 								SetTextureStageStateSmart(1, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
@@ -3375,6 +3707,8 @@ void rasterizer_transparent_geometry_group_draw(
 									flash_extension = group->animation->values[
 										meter->flash_extension_source-1];
 							}
+							/* port: a Halo 2 weapon's meter, filled to its weapon's heat or rounds (h2_weapon_counter.c) */
+							HALO2({ real h2_weapon_meter_value(void const *, long, real); meter_value = h2_weapon_meter_value(meter, group->object_index, meter_value); })
 
 							if (rasterizer_debug_options.debug_meter_shader_enabled)
 							{
@@ -3588,8 +3922,10 @@ void rasterizer_transparent_geometry_group_draw(
 					}
 
 					rasterizer_set_pixel_shader(&pixel_shader);
-					rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+					rasterizer_transparent_geometry_group_draw__internal(group, FALSE); HALO2({ void halo2_plasma_chicago_program_clear(void); halo2_plasma_chicago_program_clear(); })
 				}
+				/* port: (display.hdr's: the group is drawn) */
+				halo_hdr_draw_kind(HALO_HDR_KIND_NONE);
 
 				if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_no_zbuffer_bit) &&
 					global_window_parameters.rasterizer_target == 0)
@@ -3625,10 +3961,8 @@ void rasterizer_transparent_geometry_group_draw(
 
 			for (group_index = 0; group_index < group_count; group_index++)
 			{
-				if (groups2[group_index].active_camouflage_transparent_source_object_index ==
-						group->source_object_index &&
-					groups2[group_index].effect_type ==
-						_render_model_effect_type_active_camouflage)
+				/* port: and in its view (active_camouflage_same_view) */
+				if (active_camouflage_part_follows(&groups2[group_index], group))
 				{
 					rasterizer_transparent_geometry_group_draw(&groups2[group_index], TRUE);
 
@@ -3724,9 +4058,14 @@ static boolean transparent_model_world_bounds(
 	}
 	for (i = 0; valid && i < vertices->count; ++i)
 	{
-		real_point3d const *point = (real_point3d const *)(data + i * stride);
+		/* (the map's little-endian vertices on every machine:
+		rasterizer_vertex_byte_order.h) */
+		void const *vertex_data = data + i * stride;
+		real_point3d position;
+		real_point3d const *point = &position;
 		real_point3d world;
 		real const *p = (real const *)&world;
+		vertex_data_read_point(vertex_data, position.n);
 		if (group->node_matrix_count == 1)
 		{
 			matrix4x3_transform_point(matrices, point, &world);
@@ -3738,12 +4077,12 @@ static boolean transparent_model_world_bounds(
 			world.x = world.y = world.z = 0;
 			if (vertices->type == _rasterizer_vertex_type_model_compressed)
 			{
-				struct model_vertex_compressed const *vertex = (void const *)point;
+				struct model_vertex_compressed const *vertex = vertex_data;
 				nodes[0] = vertex->nodes[0] / 3;
 				nodes[1] = vertex->nodes[1] / 3;
 				/* The draw declaration reads v6 as NORMSHORT1. Match GPU
 				   skinning rather than the legacy byte-based decompressor. */
-				weights[0] = (real)vertex->node_weight * (1.0f / 32767.0f);
+				weights[0] = (real)vertex_data_read_short(&vertex->node_weight) * (1.0f / 32767.0f);
 				weights[1] = 1.f - weights[0];
 				if ((weights[0] > 0 && vertex->nodes[0] % 3) ||
 					(weights[1] > 0 && vertex->nodes[1] % 3))
@@ -3753,11 +4092,11 @@ static boolean transparent_model_world_bounds(
 			}
 			else
 			{
-				struct model_vertex_uncompressed const *vertex = (void const *)point;
-				nodes[0] = vertex->nodes[0];
-				nodes[1] = vertex->nodes[1];
-				weights[0] = vertex->node_weights[0];
-				weights[1] = vertex->node_weights[1];
+				struct model_vertex_uncompressed const *vertex = vertex_data;
+				nodes[0] = vertex_data_read_short(&vertex->nodes[0]);
+				nodes[1] = vertex_data_read_short(&vertex->nodes[1]);
+				weights[0] = vertex_data_read_float(&vertex->node_weights[0]);
+				weights[1] = vertex_data_read_float(&vertex->node_weights[1]);
 				if (!(fabs(weights[0] + weights[1] - 1.f) < 0.00001f))
 				{
 					valid = FALSE;

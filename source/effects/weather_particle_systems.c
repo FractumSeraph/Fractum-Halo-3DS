@@ -85,12 +85,23 @@ symbols in this file:
 #include "shaders/shader_definitions.h"
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
+#ifdef HALO_HALO2
+boolean halo2_mode_active(void);
+#endif
 
 /* ---------- constants */
 
 enum
 {
+#ifdef HALO_HALO2
+	/* (port) Halo 2 mode: Halo 2's weather fills its box with up to 1024
+	(Lockout's snow: 1024 in a 5 unit box); the array holds that many, and
+	the other modes keep Halo's 512 (weather_particle_system_new_particle) */
+	MAXIMUM_NUMBER_OF_WEATHER_PARTICLES = 1024,
+	HALO_WEATHER_PARTICLES_HALO = 512,
+#else
 	MAXIMUM_NUMBER_OF_WEATHER_PARTICLES = 512,
+#endif
 	MAXIMUM_NUMBER_OF_WEATHER_PARTICLE_TYPES = 8,
 	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_POLYHEDRA = 8,
 	MAXIMUM_NUMBER_OF_VISIBLE_WEATHER_PARTICLE_BOXES = 26,
@@ -283,7 +294,7 @@ static void weather_particle_system_box_offset_from_point3d(
 	real box_width,
 	real_point3d const *point,
 	real_point3d *offset);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 /* A frame was a tick on the Xbox; the native builds draw several frames per
 tick (port/linux/game/render_interpolation.c). Weather particles turn their
 acceleration and drift once an update: turn once per 30 Hz tick, and drift by
@@ -517,7 +528,7 @@ static void weather_particle_system_update(
 
 	system->time_delta_sec = render.time_delta_since_tick_sec;
 	system->time+= system->time_delta_sec;
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 	{
 		static real leftover_ticks[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 
@@ -572,6 +583,11 @@ static void weather_particle_system_render(
 
 	weather_particle_system_update(local_player_index);
 
+	/* port: tuning.effects = "minimal" leaves the rain and snow out, outside
+	network games: their update above stays the same (render.c) */
+	if (!render_tuning_draws(_render_tuning_weather_bit))
+		return;
+
 	for (type_index = 0; type_index<weather_particle_system_type_count(definition); type_index++)
 	{
 		struct weather_particle_type *type = &system->types[type_index];
@@ -580,6 +596,13 @@ static void weather_particle_system_render(
 			type_index,
 			struct weather_particle_type_definition);
 
+#ifdef HALO_CUSTOM_EDITION
+		/* port: a HaloMD map's particles whose bitmap Custom Edition's
+		bitmaps.map has not (a campaign level's bugs) are left out, not
+		drawn as squares of another bitmap's sprites (bitmap_group.h) */
+		if (TEST_FLAG(bitmap_group_get(type_definition->bitmap.index)->flags, _bitmap_group_port_stood_in_bit))
+			continue;
+#endif
 		if (type->particle_count)
 		{
 			real_plane3d clip_planes[NUMBER_OF_WEATHER_PARTICLE_CLIPPING_PLANES];
@@ -902,7 +925,12 @@ static long weather_particle_system_new_particle(
 	short local_player_index,
 	short type_index)
 {
+#ifdef HALO_HALO2
+	long particle_index = !halo2_mode_active() && weather_particle_data->actual_count>=HALO_WEATHER_PARTICLES_HALO ?
+		NONE : datum_new(weather_particle_data);
+#else
 	long particle_index = datum_new(weather_particle_data);
+#endif
 
 	if (particle_index!=NONE)
 	{
@@ -987,7 +1015,7 @@ static void weather_particle_update_physics(
 	unsigned long flags;
 	real_vector3d random_direction;
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 	if ((type_definition->acceleration_lower_bound!=0.f || type_definition->acceleration_upper_bound!=0.f) &&
 		weather_particle_update_ticks<=0)
 	{
@@ -1028,7 +1056,7 @@ static void weather_particle_update_physics(
 			NULL,
 			particle->radius,
 			system->time_delta_sec);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 		point_from_line3d(&particle->position, seed_random_direction3d(&seed, &random_direction), 0.001f*system->time_delta_sec*TICKS_PER_SECOND, &particle->position);
 #else
 		point_from_line3d(&particle->position, seed_random_direction3d(&seed, &random_direction), 0.001f, &particle->position);

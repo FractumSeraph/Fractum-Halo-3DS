@@ -1,12 +1,11 @@
 /*
 EVENT_LOG.C
 
-Delta Stats' event log (event_log.h, docs/delta.md): one game's players and
+Delta Stats' event log (event_log.h, docs/delta/stats.md): one game's players and
 events, kept within fixed limits, and the game's batch made of them, as
 JSON (schema 1).
 
-Built with the platform layer's ABI, with nothing of the game's: the unit
-tests (server/tests/events_test.c) build it as it is.
+Built with the platform layer's ABI, with nothing of the game's.
 
 Limits (bounded memory, whatever the game): a game keeps at most
 event_log_capacity() events (network.events_limit), and its players' slots,
@@ -20,13 +19,15 @@ is counted in the batch's "limits". Totals (each player's kills, weapons,
 damage, sprees, medals) are counted as events come, before any is dropped,
 so they stay exact.
 
-Medals are worked out here from the kills, as Halo announces them: a
-multikill is each kill within four seconds of the one before (the game's
-own window, game_statistics_record_kill), a spree kills without dying; and
-the kinds of kill the site has medals for (melee, sniper, stuck, splatter).
+Medals are worked out here from the kills by medal_rules.h's rules, the
+same as the game list's reports have them: multikills (each kill within
+four seconds of the one before, the game's own window), sprees (kills
+without dying), a weapon's sprees, and the kinds of kill (melee, sniper,
+stuck, splatter, from the grave, Killjoy, First Strike, Revenge).
 */
 
 #include "event_log.h"
+#include "medal_rules.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -48,8 +49,6 @@ enum
 {
 	/* the samples thinned at most this often (2^20 seconds: all of them) */
 	MAXIMUM_SAMPLE_LEVEL = 20,
-	/* the game's multikill window: 4 seconds */
-	MULTIKILL_TICKS = 4 * EVENT_LOG_TICKS_PER_SECOND,
 	/* the sessions a player's line keeps (joined and left again) */
 	MAXIMUM_SESSIONS = 8,
 };
@@ -83,17 +82,6 @@ static char const *const moderation_names[EVENT_LOG_NUMBER_OF_MODERATIONS] = {
 static char const *const end_names[EVENT_LOG_NUMBER_OF_ENDS] = { "score", "time", "admin", "empty", "error", "other" };
 
 static char const *const client_names[EVENT_LOG_NUMBER_OF_CLIENTS] = { "other", "chupathingyce" };
-
-/* the multikills' medals (2 kills to 5 and more), the sprees' (5, 10, 15,
-20 kills) */
-static char const *const multikill_medals[] = { "double_kill", "triple_kill", "killtacular", "killtrocity" };
-static char const *const spree_medals[] = { "killing_spree", "killing_frenzy", "running_riot", "rampage" };
-/* every medal this file gives, for the players' totals */
-static char const *const medal_keys[] = {
-	"double_kill", "triple_kill", "killtacular", "killtrocity", "killing_spree", "killing_frenzy", "running_riot",
-	"rampage", "beat_down", "sniper_kill", "grenade_stick", "splatter", "killjoy", "from_the_grave",
-};
-enum { NUMBER_OF_MEDALS = sizeof(medal_keys) / sizeof(medal_keys[0]) };
 
 /* ---------- structures */
 
@@ -149,10 +137,8 @@ struct log_player
 	/* from the kills */
 	int kills_counted;
 	int deaths_counted;
-	int spree;
-	int best_spree;
-	int chain;
-	int last_kill_tick;
+	/* sprees and multikills (medal_rules.h), and the medals they made */
+	struct medal_player medal;
 	int medals[NUMBER_OF_MEDALS];
 	/* a moderator's kick or ban of them, which their leaving is then
 	(EVENT_LOG_LEFT_*; 0 none) */
@@ -170,9 +156,22 @@ struct text
 
 /* ---------- globals */
 
+/* (the records wanted, apart from event_log: an initializer not zeros would
+put the whole of it in the data segment instead of bss) */
+static int event_log_capacity_wanted = EVENT_LOG_DEFAULT_EVENTS;
+static int event_log_track_milliseconds_wanted;
+
+/* a track's row */
+struct log_track
+{
+	int tick;
+	short player;
+	short facing;
+	float position[3];
+};
+
 static struct
 {
-	int capacity_wanted;
 	int recording;
 	struct event_log_game game;
 	char id[2 * 16 + 1];
@@ -195,7 +194,16 @@ static struct
 	int player_count;
 	struct log_player players[EVENT_LOG_MAXIMUM_PLAYERS];
 	int players_full;
-} event_log = { .capacity_wanted = EVENT_LOG_DEFAULT_EVENTS };
+	/* the game's first kill (First Strike) */
+	struct medal_game medal_game;
+
+	/* tracks (none: track_ticks 0) */
+	struct log_track *tracks;
+	int track_count;
+	int track_ticks;
+	int track_level;
+	int tracks_dropped;
+} event_log;
 
 /* ---------- private code */
 
@@ -508,23 +516,21 @@ static int keep(struct event_log_record const *record)
 /* port (this fork): told every event added (event_log_listen) */
 static void (*event_log_listener)(struct event_log_record const *record);
 
-/* a medal: its event (its totals are the batch's own count of them) */
-static void add_medal(int tick, int slot, char const *key)
+/* a medal (medal_rules.h's): its total and its event */
+static void add_medal(int tick, int slot, int kind)
 {
 	struct event_log_record medal;
-	int index;
 
-	for (index = 0; index < NUMBER_OF_MEDALS; index++)
-	{
-		if (!strcmp(medal_keys[index], key) && valid_slot(slot))
-			event_log.players[slot].medals[index] = clamp_add(event_log.players[slot].medals[index], 1);
-	}
+	if (kind < 0 || kind >= NUMBER_OF_MEDALS)
+		return;
+	if (valid_slot(slot))
+		event_log.players[slot].medals[kind] = clamp_add(event_log.players[slot].medals[kind], 1);
 	memset(&medal, 0, sizeof(medal));
 	medal.tick = tick;
 	medal.type = EVENT_LOG_MEDAL;
 	medal.player = (short)slot;
 	medal.other = EVENT_LOG_NONE;
-	medal.tag[0] = (short)event_log_tag(key);
+	medal.tag[0] = (short)event_log_tag(medal_rules_key(kind));
 	medal.tag[1] = medal.tag[2] = EVENT_LOG_NONE;
 	if (medal.tag[0] != EVENT_LOG_NONE)
 	{
@@ -555,22 +561,35 @@ static int tag_is(int tag, char const *prefix)
 }
 
 /* a kill counted: the killer's and the victim's totals, sprees, and the
-medals it earns */
+medals it earns (medal_rules.h) */
 static void count_kill(struct event_log_record const *record)
 {
 	struct log_player *killer = valid_slot(record->player) ? &event_log.players[record->player] : NULL;
 	struct log_player *victim = valid_slot(record->other) ? &event_log.players[record->other] : NULL;
 	int counts = killer && killer != victim && !(record->bits & (EVENT_LOG_KILL_SUICIDE | EVENT_LOG_KILL_BETRAYAL));
+	unsigned int kinds = 0;
+	int medals[MEDAL_RULES_MAXIMUM_PER_KILL];
+	int count, index;
 
-	/* a killjoy: the end of someone else's spree of five or more */
-	if (victim && counts && victim->spree >= 5)
-		add_medal(record->tick, record->player, "killjoy");
 	if (victim)
-	{
 		victim->deaths_counted++;
-		victim->spree = 0;
-		victim->chain = 0;
+	if (counts)
+	{
+		if (record->value[0] == EVENT_LOG_DAMAGE_MELEE)
+			kinds |= MEDAL_KILL_MELEE;
+		if (tag_is(record->tag[0], "weapons\\sniper rifle\\"))
+			kinds |= MEDAL_KILL_SNIPER;
+		if (tag_is(record->tag[0], "weapons\\shotgun\\"))
+			kinds |= MEDAL_KILL_SHOTGUN;
+		if (record->bits & EVENT_LOG_KILL_STICK)
+			kinds |= MEDAL_KILL_STICK;
+		if (record->value[0] == EVENT_LOG_DAMAGE_VEHICLE && valid_tag(record->tag[1]))
+			kinds |= MEDAL_KILL_SPLATTER;
+		if (record->bits & EVENT_LOG_KILL_FROM_GRAVE)
+			kinds |= MEDAL_KILL_FROM_GRAVE;
 	}
+	count = medal_rules_kill(&event_log.medal_game, killer ? &killer->medal : NULL, record->player,
+		victim ? &victim->medal : NULL, victim ? record->other : -1, counts, record->tick, kinds, medals);
 	if (!counts)
 		return;
 	killer->kills_counted++;
@@ -581,31 +600,8 @@ static void count_kill(struct event_log_record const *record)
 		if (record->bits & EVENT_LOG_KILL_HEADSHOT)
 			weapon->headshots = clamp_add(weapon->headshots, 1);
 	}
-	/* a spree: kills without dying */
-	killer->spree++;
-	if (killer->spree > killer->best_spree)
-		killer->best_spree = killer->spree;
-	if (killer->spree % 5 == 0 && killer->spree <= 20)
-		add_medal(record->tick, record->player, spree_medals[killer->spree / 5 - 1]);
-	/* a multikill: each kill within the window of the one before */
-	if (killer->chain > 0 && record->tick - killer->last_kill_tick <= MULTIKILL_TICKS)
-		killer->chain++;
-	else
-		killer->chain = 1;
-	killer->last_kill_tick = record->tick;
-	if (killer->chain >= 2)
-		add_medal(record->tick, record->player, multikill_medals[(killer->chain > 5 ? 5 : killer->chain) - 2]);
-	/* the kinds of kill */
-	if (record->value[0] == EVENT_LOG_DAMAGE_MELEE)
-		add_medal(record->tick, record->player, "beat_down");
-	if (tag_is(record->tag[0], "weapons\\sniper rifle\\"))
-		add_medal(record->tick, record->player, "sniper_kill");
-	if (record->bits & EVENT_LOG_KILL_STICK)
-		add_medal(record->tick, record->player, "grenade_stick");
-	if (record->value[0] == EVENT_LOG_DAMAGE_VEHICLE && valid_tag(record->tag[1]))
-		add_medal(record->tick, record->player, "splatter");
-	if (record->bits & EVENT_LOG_KILL_FROM_GRAVE)
-		add_medal(record->tick, record->player, "from_the_grave");
+	for (index = 0; index < count; index++)
+		add_medal(record->tick, record->player, medals[index]);
 }
 
 /* a record's totals, counted whether or not it is kept */
@@ -719,6 +715,28 @@ static void write_kills(struct text *text)
 		if (record->bits & EVENT_LOG_KILL_FROM_GRAVE)
 			text_append(text, ", \"from_grave\": true");
 		text_append(text, "}");
+		any = 1;
+	}
+	text_append(text, "]");
+}
+
+/* tracks: [t, player, x, y, z, facing], only when asked for (a batch
+without them is as before) */
+static void write_tracks(struct text *text)
+{
+	int index, any;
+
+	if (!event_log.tracks || !event_log.track_ticks)
+		return;
+	text_append(text, ", \"tracks\": [");
+	for (index = 0, any = 0; index < event_log.track_count; index++)
+	{
+		struct log_track const *track = &event_log.tracks[index];
+
+		if (!valid_slot(track->player) || minimal_slot(track->player))
+			continue;
+		text_append(text, "%s[%.1f, %d, %.2f, %.2f, %.2f, %d]", !any ? "\n" : ",\n", seconds(track->tick), track->player,
+			world(track->position[0]), world(track->position[1]), world(track->position[2]), track->facing);
 		any = 1;
 	}
 	text_append(text, "]");
@@ -930,7 +948,7 @@ static void write_player(struct text *text, int slot, int end_tick)
 		player->has_totals ? totals->kills : player->kills_counted,
 		player->has_totals ? totals->deaths : player->deaths_counted,
 		totals->assists < 0 ? 0 : totals->assists, totals->betrayals < 0 ? 0 : totals->betrayals,
-		totals->suicides < 0 ? 0 : totals->suicides, player->best_spree);
+		totals->suicides < 0 ? 0 : totals->suicides, player->medal.best_spree);
 	if (player->has_totals && totals->place > 0)
 		text_append(text, ", \"place\": %d", totals->place);
 	text_append(text, ", \"damage_dealt\": %.1f, \"damage_taken\": %.1f", json_number(player->damage_dealt),
@@ -990,7 +1008,7 @@ static void write_player(struct text *text, int slot, int end_tick)
 	{
 		if (!player->medals[index])
 			continue;
-		text_append(text, "%s\"%s\": %d", any ? ", " : "", medal_keys[index], player->medals[index]);
+		text_append(text, "%s\"%s\": %d", any ? ", " : "", medal_rules_key(index), player->medals[index]);
 		any = 1;
 	}
 	text_append(text, "}}");
@@ -1031,13 +1049,68 @@ static void write_sessions(struct text *text, int end_tick)
 
 void event_log_set_capacity(int capacity)
 {
-	event_log.capacity_wanted = capacity < EVENT_LOG_MINIMUM_EVENTS ? EVENT_LOG_MINIMUM_EVENTS :
+	event_log_capacity_wanted = capacity < EVENT_LOG_MINIMUM_EVENTS ? EVENT_LOG_MINIMUM_EVENTS :
 		capacity > EVENT_LOG_MAXIMUM_EVENTS ? EVENT_LOG_MAXIMUM_EVENTS : capacity;
 }
 
 int event_log_capacity(void)
 {
-	return event_log.capacity_wanted;
+	return event_log_capacity_wanted;
+}
+
+void event_log_set_tracks(int milliseconds)
+{
+	event_log_track_milliseconds_wanted = milliseconds < 0 ? 0 : milliseconds > 60000 ? 60000 : milliseconds;
+}
+
+int event_log_track_ticks(void)
+{
+	return event_log.recording && event_log.tracks ? event_log.track_ticks << event_log.track_level : 0;
+}
+
+/* (full) every other row of each player dropped, and the interval doubled */
+static void tracks_thin(void)
+{
+	unsigned char kept[EVENT_LOG_MAXIMUM_PLAYERS] = { 0 };
+	int index, count = 0;
+
+	for (index = 0; index < event_log.track_count; index++)
+	{
+		struct log_track const *track = &event_log.tracks[index];
+
+		if (track->player >= 0 && track->player < EVENT_LOG_MAXIMUM_PLAYERS && (kept[track->player]++ & 1))
+		{
+			event_log.tracks_dropped++;
+			continue;
+		}
+		event_log.tracks[count++] = *track;
+	}
+	event_log.track_count = count;
+	event_log.track_level++;
+}
+
+void event_log_track(int slot, int tick, float const position[3], float facing)
+{
+	struct log_track *track;
+
+	if (!event_log.tracks || !valid_slot(slot) || !position)
+		return;
+	if (event_log.track_count >= EVENT_LOG_MAXIMUM_TRACKS)
+		tracks_thin();
+	if (event_log.track_count >= EVENT_LOG_MAXIMUM_TRACKS)
+	{
+		event_log.tracks_dropped++;
+		return;
+	}
+	while (facing < 0.0f)
+		facing += 360.0f;
+	while (facing >= 360.0f)
+		facing -= 360.0f;
+	track = &event_log.tracks[event_log.track_count++];
+	track->tick = tick;
+	track->player = (short)slot;
+	track->facing = (short)(facing + 0.5f) % 360;
+	memcpy(track->position, position, sizeof(track->position));
 }
 
 void event_log_begin(struct event_log_game const *game, unsigned char const random_id[16])
@@ -1047,15 +1120,31 @@ void event_log_begin(struct event_log_game const *game, unsigned char const rand
 
 	/* (the records' memory kept from game to game, as long as its size is
 	the one wanted) */
-	if (!event_log.records || event_log.capacity != event_log.capacity_wanted)
+	if (!event_log.records || event_log.capacity != event_log_capacity_wanted)
 	{
 		free(event_log.records);
-		event_log.capacity = event_log.capacity_wanted;
+		event_log.capacity = event_log_capacity_wanted;
 		event_log.records = malloc((size_t)event_log.capacity * sizeof(*event_log.records));
 		if (!event_log.records)
 			event_log.capacity = 0;
 	}
+	/* (the tracks' rows only when asked for, kept from game to game too) */
+	if (event_log_track_milliseconds_wanted && !event_log.tracks)
+		event_log.tracks = malloc((size_t)EVENT_LOG_MAXIMUM_TRACKS * sizeof(*event_log.tracks));
+	if (!event_log_track_milliseconds_wanted && event_log.tracks)
+	{
+		free(event_log.tracks);
+		event_log.tracks = NULL;
+	}
+	event_log.track_count = 0;
+	event_log.track_level = 0;
+	event_log.tracks_dropped = 0;
+	event_log.track_ticks = !event_log_track_milliseconds_wanted ? 0 :
+		(event_log_track_milliseconds_wanted * EVENT_LOG_TICKS_PER_SECOND + 500) / 1000;
+	if (event_log.track_ticks < 1 && event_log_track_milliseconds_wanted)
+		event_log.track_ticks = 1;
 	event_log.recording = 1;
+	medal_game_reset(&event_log.medal_game);
 	event_log.game = *game;
 	event_log.map_info[0] = 0;
 	event_log.game.map[sizeof(event_log.game.map) - 1] = 0;
@@ -1064,6 +1153,7 @@ void event_log_begin(struct event_log_game const *game, unsigned char const rand
 	event_log.game.build[sizeof(event_log.game.build) - 1] = 0;
 	event_log.game.platform[sizeof(event_log.game.platform) - 1] = 0;
 	event_log.game.playlist[sizeof(event_log.game.playlist) - 1] = 0;
+	event_log.game.title[sizeof(event_log.game.title) - 1] = 0;
 	for (index = 0; index < 16; index++)
 	{
 		event_log.id[2 * index] = digits[random_id[index] >> 4];
@@ -1156,6 +1246,7 @@ int event_log_player(int tick, struct event_log_player_identity const *identity)
 	player->sessions[0].left = -1;
 	player->session_count = 1;
 	player->other_weapons.tag = EVENT_LOG_NONE;
+	medal_player_reset(&player->medal);
 	if (tick > event_log.last_tick)
 		event_log.last_tick = tick;
 	return event_log.player_count++;
@@ -1182,8 +1273,14 @@ void event_log_player_left(int slot, int tick, int how)
 		player->sessions[player->session_count - 1].how = player->removed && how == EVENT_LOG_LEFT_QUIT ? player->removed : how;
 	}
 	player->removed = 0;
-	player->spree = 0;
-	player->chain = 0;
+	player->medal.spree = 0;
+	player->medal.chain = 0;
+}
+
+void event_log_player_bot(int slot)
+{
+	if (valid_slot(slot))
+		event_log.players[slot].identity.bot = 1;
 }
 
 void event_log_player_rejoined(int slot, int tick)
@@ -1344,7 +1441,11 @@ char *event_log_finish(struct event_log_end const *end, char const *invite, int 
 	*length = 0;
 	if (!event_log.recording)
 		return NULL;
-	if (!event_log.player_count)
+	/* (a game of bots alone, no person in it: nothing to send. A game a
+	person was in is sent, its bots' lines marked "bot": game issue #4423) */
+	for (index = 0; index < event_log.player_count && event_log.players[index].identity.bot; index++)
+		;
+	if (index == event_log.player_count)
 	{
 		if (final)
 			event_log.recording = 0;
@@ -1377,6 +1478,10 @@ char *event_log_finish(struct event_log_end const *end, char const *invite, int 
 		text_append(&text, ", \"map_info\": %s", event_log.map_info);
 	text_append(&text, ", \"engine\": %d, \"gametype\": ", event_log.game.engine);
 	text_string(&text, event_log.game.gametype);
+	/* (Project Ark's games say their title, as their listing and report do;
+	Halo 1's say none, as before) */
+	if (event_log.game.title[0])
+		text_append(&text, ", \"title\": \"%s\"", event_log.game.title);
 	text_append(&text, ", \"teams\": %d, \"score_limit\": %d, \"started\": %u, \"ended\": %u, \"end_reason\": \"%s\"",
 		event_log.game.teams ? 1 : 0, event_log.game.score_limit < 0 ? 0 : event_log.game.score_limit,
 		event_log.game.start_time, ended,
@@ -1394,6 +1499,7 @@ char *event_log_finish(struct event_log_end const *end, char const *invite, int 
 	write_sessions(&text, end_tick);
 	write_kills(&text);
 	write_rows(&text);
+	write_tracks(&text);
 	text_append(&text, ", \"limits\": {\"events\": %d, \"capacity\": %d, \"sample_seconds\": %u, \"dropped\": {",
 		event_log.count, event_log.capacity, 1u << event_log.sample_level);
 	for (index = 0, any = 0; index < EVENT_LOG_NUMBER_OF_TYPES; index++)
@@ -1403,8 +1509,14 @@ char *event_log_finish(struct event_log_end const *end, char const *invite, int 
 		text_append(&text, "%s\"%s\": %d", any ? ", " : "", event_names[index], event_log.dropped[index]);
 		any = 1;
 	}
-	text_append(&text, "}, \"players_dropped\": %d, \"tags_dropped\": %d}}\n", event_log.players_full,
+	text_append(&text, "}, \"players_dropped\": %d, \"tags_dropped\": %d", event_log.players_full,
 		event_log.tags_full);
+	/* (with tracks asked for: their limits) */
+	if (event_log.tracks && event_log.track_ticks)
+		text_append(&text, ", \"tracks\": {\"rows\": %d, \"most\": %d, \"seconds\": %.2f, \"dropped\": %d}",
+			event_log.track_count, EVENT_LOG_MAXIMUM_TRACKS,
+			(double)(event_log.track_ticks << event_log.track_level) / EVENT_LOG_TICKS_PER_SECOND, event_log.tracks_dropped);
+	text_append(&text, "}}\n");
 	if (final)
 	{
 		event_log.count = 0;

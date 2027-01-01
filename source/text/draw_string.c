@@ -260,6 +260,7 @@ static struct
 } text_bounds_globals = { 0 };
 
 static struct font_drawing_globals font_drawing_globals = { 0 };
+HALO2(/* port: the justification of the line draw_string is drawing (rasterizer_text.c's Halo 2 font lays the line's characters out again at the display's pixels) */ short draw_string_line_justification = 0;)
 
 
 /* ---------- public code */
@@ -517,7 +518,7 @@ static void bitmap_draw_character(
 {
 	short format = draw_character_software_globals.bitmap->format;
 	short coverage_scale = (short)(color >> 24);
-	byte *glyph_pixels = (byte *)xbox_pointer(font->pixels.address) + character->pixels_offset;
+	byte *glyph_pixels = font_character_pixels(font, character);
 	word destination_color;
 	short row;
 
@@ -1143,6 +1144,7 @@ void draw_string(
 			break;
 		}
 
+		HALO2(draw_string_line_justification = justification;)
 		if (TEST_FLAG(font_drawing_globals.current_flags, _draw_text_wrap_vertically_bit) || cursor.y < line_bounds.y1)
 		{
 			draw_string_partial(
@@ -1248,7 +1250,7 @@ void draw_unicode_string(
 		short break_string_index = 0;
 		short break_line_width;
 		short previous_result = NONE;
-		short segment_end_index;
+		short segment_end_index = segment_start_index;
 		boolean done = FALSE;
 		rectangle2d line_bounds = *bounds;
 
@@ -1321,6 +1323,12 @@ void draw_unicode_string(
 							line_width = break_line_width;
 							wrapped = TRUE;
 						}
+						else if (segment_end_index > segment_start_index && font_uses_packed_character_codes(state.font_header))
+						{
+							/* Packed Japanese strings can run without a word break.
+							Draw the fitted glyphs and retry this one on the next line. */
+							wrapped = TRUE;
+						}
 						done = TRUE;
 					}
 				}
@@ -1345,6 +1353,7 @@ void draw_unicode_string(
 			break;
 		}
 
+		HALO2(draw_string_line_justification = justification;)
 		if (TEST_FLAG(font_drawing_globals.current_flags, _draw_text_wrap_vertically_bit) || cursor.y < line_bounds.y1)
 		{
 			draw_unicode_string_partial(
@@ -1566,4 +1575,19 @@ short draw_unicode_string_capital_middle(
 	if (text_bounds.y1 <= text_bounds.y0)
 		return (short)((bounds->y0 + bounds->y1) / 2);
 	return (short)((text_bounds.y0 + text_bounds.y1) / 2);
+}
+
+/* port: scoped adornments restore the caller's text formatting and indentation. */
+void draw_string_get_format(short *style, short *justification, unsigned long *flags)
+{
+    *style = font_drawing_globals.current_style;
+    *justification = font_drawing_globals.current_justification;
+    *flags = font_drawing_globals.current_flags;
+}
+
+/* port: see draw_string_get_format. */
+void draw_string_get_indents(short *initial, short *paragraph)
+{
+    *initial = font_drawing_globals.initial_indent;
+    *paragraph = font_drawing_globals.paragraph_indent;
 }

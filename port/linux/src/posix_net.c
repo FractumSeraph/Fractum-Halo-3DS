@@ -32,13 +32,27 @@ with the host ABI.
 #include <sys/ioctl.h>
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <CoreGraphics/CGEventSource.h>
+#endif
 #include <crt_externs.h>
 #include <uuid/uuid.h>
 #include <stdlib.h>
 #elif defined(HALO_3DS) || defined(HALO_N3DS)
 /* the 3DS (port/3ds): libctru's sockets (soc), its random numbers (ps) */
 #include <3ds.h>
+#elif defined(__GLIBC__)
+/* (in two steps: without glibc, __GLIBC_PREREQ is no macro, and the
+preprocessor cannot read the test) */
+#if !__GLIBC_PREREQ(2, 25)
+/* glibc before 2.25 (the Steam Link's 2.19) has no getrandom, and its
+kernel (3.8) no system call for it: /dev/urandom, below */
+#include <errno.h>
+#define getrandom(buffer, size, flags) (errno = ENOSYS, (ssize_t)-1)
+#else
+#include <sys/random.h>
+#endif
 #else
 #include <sys/random.h>
 #include <sys/random.h>
@@ -49,6 +63,10 @@ with the host ABI.
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef __FreeBSD__
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
 #if !defined(HALO_3DS) && !defined(HALO_N3DS)
 #include <sys/un.h>
@@ -66,6 +84,25 @@ with the host ABI.
 #endif
 #ifdef HALO_BROWSER
 #include "../../web/src/web_loopback_net.h"
+#endif
+#include "discord_register.h"
+#include "link_register.h"
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+/* port/macos/src/macos_discord.c */
+int macos_register_discord_scheme(const char *application);
+#endif
+#endif
+
+/* (the source address preferences of RFC 5014, which older C libraries'
+headers lack) */
+#ifndef IPV6_ADDR_PREFERENCES
+#define IPV6_ADDR_PREFERENCES 72
+#endif
+#ifndef IPV6_PREFER_SRC_TMP
+#define IPV6_PREFER_SRC_TMP 0x0001
 #endif
 
 #if defined(HALO_3DS) || defined(HALO_N3DS)
@@ -285,6 +322,68 @@ static int fail_at(const char *where)
 	return fail();
 }
 
+/* (tests: HALO_TEST_PORT_BASE, set by xnet.c's WSAStartup) the game's ports,
+5150 to 5189 (its game and client ports, Delta Peer's 5160, the console
+link's 5161, a split-screen game's spare ports), moved to base to base + 39
+on this machine's sockets, so that test games on other bases neither meet
+nor block each other. The game still sees 5150 and the rest: the ports are
+moved going out (bind, connect, sendto) and back coming in (recvfrom,
+accept, getsockname, getpeername). 0, off: every port as the game asks */
+enum
+{
+	GAME_PORT_FIRST = 5150,
+	GAME_PORT_COUNT = 40
+};
+
+static int port_base;
+
+void posix_socket_set_port_base(int base)
+{
+	port_base = base > 0 && base <= 65535 - GAME_PORT_COUNT ? base : 0;
+}
+
+/* an IPv4 address, in Winsock's layout or the host's, at least as long as a
+sockaddr_in; its port, in either, is its bytes 2 and 3 */
+static int moved_port_address(const void *address, int length)
+{
+	const unsigned char *bytes = (const unsigned char *)address;
+
+	return address && length >= (int)sizeof(struct sockaddr_in) &&
+		((bytes[0] == AF_INET && bytes[1] == 0) || bytes[1] == AF_INET);
+}
+
+static const void *port_moved_out(const void *address, int *length, struct sockaddr_storage *copy)
+{
+	const unsigned char *bytes = (const unsigned char *)address;
+	int port;
+
+	if (!port_base || !moved_port_address(address, *length) || (size_t)*length > sizeof(*copy))
+		return address;
+	port = (bytes[2] << 8) | bytes[3];
+	if (port < GAME_PORT_FIRST || port >= GAME_PORT_FIRST + GAME_PORT_COUNT)
+		return address;
+	memcpy(copy, address, (size_t)*length);
+	port += port_base - GAME_PORT_FIRST;
+	((unsigned char *)copy)[2] = (unsigned char)(port >> 8);
+	((unsigned char *)copy)[3] = (unsigned char)port;
+	return copy;
+}
+
+static void port_moved_in(void *address, const int *length)
+{
+	unsigned char *bytes = (unsigned char *)address;
+	int port;
+
+	if (!port_base || !length || !moved_port_address(address, *length))
+		return;
+	port = (bytes[2] << 8) | bytes[3];
+	if (port < port_base || port >= port_base + GAME_PORT_COUNT)
+		return;
+	port += GAME_PORT_FIRST - port_base;
+	bytes[2] = (unsigned char)(port >> 8);
+	bytes[3] = (unsigned char)port;
+}
+
 static int succeed_at(int result, const char *where)
 {
 	if (result < 0)
@@ -404,6 +503,9 @@ int posix_socket_bind(int socket, const void *address, int address_length)
 #ifdef HALO_BROWSER
 	return succeed(web_net_bind(socket, address, address_length));
 #else
+	struct sockaddr_storage moved;
+
+	address = port_moved_out(address, &address_length, &moved);
 #ifdef HALO_SOCKADDR_LEN
 	struct sockaddr_storage host_address;
 	socklen_t host_length = 0;
@@ -449,6 +551,9 @@ int posix_socket_connect(int socket, const void *address, int address_length)
 	return succeed(web_net_connect(socket, address, address_length));
 #else
 	int result;
+	struct sockaddr_storage moved;
+
+	address = port_moved_out(address, &address_length, &moved);
 #ifdef HALO_SOCKADDR_LEN
 	struct sockaddr_storage host_address;
 	socklen_t host_length = 0;
@@ -506,6 +611,8 @@ int posix_socket_accept(int socket, void *address, int *address_length)
 	if (result >= 0 && address && address_length)
 		from_host_address(address, address_length);
 #endif
+	if (result >= 0)
+		port_moved_in(address, address_length);
 	return succeed(result);
 #endif
 }
@@ -552,6 +659,9 @@ int posix_socket_sendto(int socket, const void *buffer, int length, int flags,
 	return succeed(web_net_sendto(socket, buffer, length, flags, address, address_length));
 #else
 	int result;
+	struct sockaddr_storage moved;
+
+	address = port_moved_out(address, &address_length, &moved);
 #ifdef HALO_SOCKADDR_LEN
 	struct sockaddr_storage host_address;
 	socklen_t host_length = 0;
@@ -629,6 +739,8 @@ int posix_socket_recvfrom(int socket, void *buffer, int length, int flags,
 	if (result >= 0 && address && address_length)
 		from_host_address(address, address_length);
 #endif
+	if (result >= 0)
+		port_moved_in(address, address_length);
 	return traffic_received(succeed(result));
 #endif
 }
@@ -826,6 +938,8 @@ int posix_socket_getsockname(int socket, void *address, int *address_length)
 	if (result >= 0 && address && address_length)
 		from_host_address(address, address_length);
 #endif
+	if (result >= 0)
+		port_moved_in(address, address_length);
 	return succeed(result);
 #endif
 }
@@ -844,6 +958,8 @@ int posix_socket_getpeername(int socket, void *address, int *address_length)
 	if (result >= 0 && address && address_length)
 		from_host_address(address, address_length);
 #endif
+	if (result >= 0)
+		port_moved_in(address, address_length);
 	return succeed(result);
 #endif
 }
@@ -1297,6 +1413,195 @@ static posix_ulong posix_3ds_resolve(const char *host)
 #define MSG_NOSIGNAL 0
 #endif
 
+/* ---------- IPv6 (internet play's tunnel)
+
+(port, this fork: none in this fork's browser build, whose sockets are the
+page's, web_net_socket, as OpenCE's port/web/src/web_net.c has none. macOS
+and the BSDs: a sockaddr_in6 with its length, SIN6_LEN, and SOCK_CLOEXEC only
+where there is one; sent natively, not through posix_socket_sendto, whose
+addresses are the game's Winsock layout) */
+
+#if defined(HALO_BROWSER) || defined(HALO_3DS) || defined(HALO_N3DS) /* (libctru's sockets are IPv4's) */
+int posix_socket_udp6(const unsigned char *bind_address, unsigned short port, unsigned short *bound_port)
+{
+	(void)bind_address;
+	(void)port;
+	(void)bound_port;
+	last_error = WSAEAFNOSUPPORT;
+	return -1;
+}
+
+int posix_socket_sendto6(int socket, const void *buffer, int length, const unsigned char *address,
+	unsigned short port)
+{
+	(void)socket;
+	(void)buffer;
+	(void)length;
+	(void)address;
+	(void)port;
+	last_error = WSAEAFNOSUPPORT;
+	return -1;
+}
+
+int posix_socket_recvfrom6(int socket, void *buffer, int length, unsigned char *address, unsigned short *port)
+{
+	(void)socket;
+	(void)buffer;
+	(void)length;
+	(void)address;
+	(void)port;
+	last_error = WSAEAFNOSUPPORT;
+	return -1;
+}
+
+int posix_local_ipv6_address(unsigned char *address)
+{
+	(void)address;
+	return 0;
+}
+
+int posix_ipv6_address_present(const unsigned char *address)
+{
+	(void)address;
+	return 0;
+}
+#else
+static int ipv6_socket(void)
+{
+#ifdef SOCK_CLOEXEC
+	return socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+#else
+	int result = socket(AF_INET6, SOCK_DGRAM, 0);
+
+	if (result >= 0)
+		fcntl(result, F_SETFD, FD_CLOEXEC);
+	return result;
+#endif
+}
+
+static void ipv6_address_init(struct sockaddr_in6 *address)
+{
+	memset(address, 0, sizeof(*address));
+#ifdef SIN6_LEN
+	address->sin6_len = sizeof(*address);
+#endif
+	address->sin6_family = AF_INET6;
+}
+
+int posix_socket_udp6(const unsigned char *bind_address, unsigned short port, unsigned short *bound_port)
+{
+	struct sockaddr_in6 address;
+	socklen_t length = sizeof(address);
+	int only = 1;
+	int result = ipv6_socket();
+
+	if (result < 0)
+		return fail();
+#ifdef SO_NOSIGPIPE
+	{
+		int set = 1;
+
+		setsockopt(result, SOL_SOCKET, SO_NOSIGPIPE, &set, sizeof(set));
+	}
+#endif
+	ipv6_address_init(&address);
+	address.sin6_port = port;
+	address.sin6_addr = in6addr_any;
+	if (bind_address)
+		memcpy(&address.sin6_addr, bind_address, 16);
+	/* (the IPv4 tunnel has its own socket, on the same port) */
+	if (setsockopt(result, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)) < 0 ||
+		bind(result, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+		getsockname(result, (struct sockaddr *)&address, &length) < 0 ||
+		posix_socket_set_nonblocking(result, 1) < 0)
+	{
+		fail();
+		close(result);
+		return -1;
+	}
+	if (bound_port)
+		*bound_port = address.sin6_port;
+	last_error = 0;
+	return result;
+}
+
+int posix_socket_sendto6(int socket, const void *buffer, int length, const unsigned char *address,
+	unsigned short port)
+{
+	struct sockaddr_in6 to;
+
+	ipv6_address_init(&to);
+	to.sin6_port = port;
+	memcpy(&to.sin6_addr, address, 16);
+	return traffic_sent(succeed((int)sendto(socket, buffer, (size_t)length, MSG_NOSIGNAL, (struct sockaddr *)&to,
+		sizeof(to))));
+}
+
+int posix_socket_recvfrom6(int socket, void *buffer, int length, unsigned char *address, unsigned short *port)
+{
+	/* (the port and the address are where a sockaddr_in6 has them in either
+	layout, the system's or the game's: posix_socket_recvfrom's) */
+	struct sockaddr_in6 from;
+	int from_length = sizeof(from);
+	int result;
+
+	memset(&from, 0, sizeof(from));
+	result = posix_socket_recvfrom(socket, buffer, length, 0, &from, &from_length);
+	if (result >= 0)
+	{
+		memcpy(address, &from.sin6_addr, 16);
+		*port = from.sin6_port;
+	}
+	return result;
+}
+
+int posix_local_ipv6_address(unsigned char *address)
+{
+	/* the address the default route leaves from, as for IPv4: a UDP socket
+	"connected" to an internet address (a documentation one, 2001:db8::1;
+	nothing is sent) has it */
+	static const unsigned char destination[16] = { 0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+	struct sockaddr_in6 route;
+	socklen_t length = sizeof(route);
+	int found = 0;
+	int preferences = IPV6_PREFER_SRC_TMP;
+	int probe = ipv6_socket();
+
+	if (probe < 0)
+		return 0;
+	/* (a temporary address, which the machine changes, over its stable one,
+	which would be the same in every game: RFC 4941. Ignored if not had) */
+	setsockopt(probe, IPPROTO_IPV6, IPV6_ADDR_PREFERENCES, &preferences, sizeof(preferences));
+	ipv6_address_init(&route);
+	route.sin6_port = htons(9);
+	memcpy(&route.sin6_addr, destination, 16);
+	if (connect(probe, (struct sockaddr *)&route, sizeof(route)) == 0 &&
+		getsockname(probe, (struct sockaddr *)&route, &length) == 0 && route.sin6_family == AF_INET6)
+	{
+		memcpy(address, &route.sin6_addr, 16);
+		found = 1;
+	}
+	close(probe);
+	return found;
+}
+
+int posix_ipv6_address_present(const unsigned char *address)
+{
+	/* (binding to it succeeds while the machine has it, deprecated or not) */
+	struct sockaddr_in6 local;
+	int present;
+	int probe = ipv6_socket();
+
+	if (probe < 0)
+		return 0;
+	ipv6_address_init(&local);
+	memcpy(&local.sin6_addr, address, 16);
+	present = bind(probe, (struct sockaddr *)&local, sizeof(local)) == 0;
+	close(probe);
+	return present;
+}
+#endif
+
 /* ---------- the process and the desktop */
 
 int posix_command_line_argument(int index, char *buffer, posix_ulong size)
@@ -1346,7 +1651,7 @@ int posix_command_line_argument(int index, char *buffer, posix_ulong size)
 
 int posix_shift_key_held(void)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
 	return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskShift) ? 1 : 0;
 #else
 	return -1;
@@ -1482,6 +1787,186 @@ static int run_program(char *const arguments[])
 }
 #endif
 
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+/* the file the desktop runs to start the game: an AppImage's, not the
+executable in its mount, which is gone once the game exits */
+static int launch_executable(char *executable, size_t size)
+{
+	const char *appimage = getenv("APPIMAGE");
+	ssize_t length = readlink("/proc/self/exe", executable, size - 1);
+
+#ifdef __FreeBSD__
+	/* (FreeBSD mounts no /proc of its own by default: the kernel says) */
+	if (length <= 0)
+	{
+		int name[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+		size_t used = size;
+
+		length = sysctl(name, 4, executable, &used, NULL, 0) == 0 && used > 1 ? (ssize_t)used - 1 : -1;
+	}
+#endif
+	if (length <= 0)
+		return 0;
+	executable[length] = '\0';
+	/* (APPIMAGE only for the executable its own mount runs: APPDIR's, which
+	the AppImage's runtime sets beside it) */
+	if (appimage && *appimage && appimage[0] == '/')
+	{
+		const char *appdir = getenv("APPDIR");
+		size_t appdir_length = appdir ? strlen(appdir) : 0;
+
+		while (appdir_length > 1 && appdir[appdir_length - 1] == '/')
+			appdir_length--;
+		if (appdir_length > 1 && !strncmp(executable, appdir, appdir_length) && executable[appdir_length] == '/')
+			snprintf(executable, size, "%s", appimage);
+	}
+	return 1;
+}
+
+/* the user's desktop entries' folder (XDG_DATA_HOME's applications, else
+~/.local/share/applications) */
+static int applications_directory(char *directory, size_t size)
+{
+	const char *data_home = getenv("XDG_DATA_HOME");
+	const char *home = getenv("HOME");
+
+	if (data_home && *data_home)
+		snprintf(directory, size, "%s/applications", data_home);
+	else if (home && *home)
+		snprintf(directory, size, "%s/.local/share/applications", home);
+	else
+		return 0;
+	return 1;
+}
+#endif
+
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+/* a small text file's text (cut at size - 1 bytes): 1, or 0 if it can't be
+read */
+static int read_small_file(const char *path, char *text, size_t size)
+{
+	FILE *file = fopen(path, "r");
+	size_t length;
+
+	if (!file)
+		return 0;
+	length = fread(text, 1, size - 1, file);
+	fclose(file);
+	text[length] = 0;
+	return 1;
+}
+
+static int file_exists(const char *path)
+{
+	return access(path, F_OK) == 0;
+}
+
+/* the text of the desktop entry name in the user's applications folder
+(directory) or the system's ($XDG_DATA_DIRS' applications), into text: 1,
+or 0 if none has it */
+static int find_desktop_entry(const char *directory, const char *name, char *text, size_t size)
+{
+	const char *data_dirs = getenv("XDG_DATA_DIRS");
+	char path[1200];
+	const char *cursor;
+
+	if (!name[0])
+		return 0;
+	snprintf(path, sizeof(path), "%s/%s", directory, name);
+	if (read_small_file(path, text, size))
+		return 1;
+	if (!data_dirs || !*data_dirs)
+		data_dirs = "/usr/local/share:/usr/share";
+	for (cursor = data_dirs; *cursor;)
+	{
+		size_t length = strcspn(cursor, ":");
+
+		if (length && length < 1024)
+		{
+			snprintf(path, sizeof(path), "%.*s/applications/%s", (int)length, cursor, name);
+			if (read_small_file(path, text, size))
+				return 1;
+		}
+		cursor += length;
+		if (*cursor == ':')
+			cursor++;
+	}
+	return 0;
+}
+
+#if !defined(HALO_3DS) && !defined(HALO_N3DS)
+/* runs a program with its arguments, its standard output into text (size
+bytes, cut there); its exit status, or -1 if it could not be run */
+static int run_program_output(char *const arguments[], char *text, size_t size)
+{
+	extern char **environ;
+	posix_spawn_file_actions_t actions;
+	pid_t process;
+	int ends[2], status, spawned;
+	size_t used = 0;
+
+	text[0] = 0;
+	if (pipe(ends) != 0)
+		return -1;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_adddup2(&actions, ends[1], STDOUT_FILENO);
+	posix_spawn_file_actions_addclose(&actions, ends[0]);
+	posix_spawn_file_actions_addclose(&actions, ends[1]);
+	spawned = posix_spawnp(&process, arguments[0], &actions, NULL, arguments, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	close(ends[1]);
+	if (spawned != 0)
+	{
+		close(ends[0]);
+		return -1;
+	}
+	for (;;)
+	{
+		char buffer[256];
+		ssize_t count = read(ends[0], buffer, sizeof(buffer));
+
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		if (used + 1 < size)
+		{
+			size_t kept = (size_t)count < size - 1 - used ? (size_t)count : size - 1 - used;
+
+			memcpy(text + used, buffer, kept);
+			used += kept;
+		}
+	}
+	text[used] = 0;
+	close(ends[0]);
+	while (waitpid(process, &status, 0) < 0)
+	{
+		if (errno != EINTR)
+			return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* the default handler of x-scheme-handler/halo, as xdg-open finds it (xdg-mime
+query default: the desktop's own mimeapps.list, the system's, and the
+handlers' caches), "" for none: 1, or 0 if it can't be asked (no xdg-mime) */
+static int current_link_handler(char *name, int size)
+{
+	char mime_type[] = LINK_REGISTER_MIME_TYPE;
+	char *arguments[] = { "xdg-mime", "query", "default", mime_type, NULL };
+	char text[512];
+	int status = run_program_output(arguments, text, sizeof(text));
+
+	name[0] = 0;
+	/* (127: the shell's "not found", for a posix_spawnp that runs one) */
+	if (status < 0 || status == 127)
+		return 0;
+	link_register_query_answer(text, name, size);
+	return 1;
+}
+#endif
+#endif
+
 int posix_register_url_scheme(const char *scheme, const char *description)
 {
 #if defined(__ANDROID__) || defined(__APPLE__) || defined(HALO_BROWSER) || defined(HALO_3DS) || defined(HALO_N3DS)
@@ -1494,63 +1979,94 @@ int posix_register_url_scheme(const char *scheme, const char *description)
 	return 0;
 #endif
 #else
-	/* a desktop entry declaring the executable as the scheme's handler, and
-	the scheme's default application set to it (as xdg-open reads it) */
-	char executable[1024], directory[1024], path[1200], name[128], entry[2048], existing[2048];
-	const char *data_home = getenv("XDG_DATA_HOME");
-	const char *home = getenv("HOME");
-	const char *appimage = getenv("APPIMAGE");
-	ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
-	FILE *file;
-	size_t existing_length = 0;
+	/* chupathingy-links.desktop, the scheme's handler (as xdg-open reads it),
+	unless the user's handler is another program's (link_register.h) */
+	char executable[1024], directory[1024], current[256], text[4096];
+	int make_default = 0;
+	int result;
 
-	if (length <= 0)
-		return 0;
-	executable[length] = '\0';
-	/* (an AppImage's file, not the executable in its mount, which is gone
-	once the game exits) */
-	if (appimage && *appimage)
-		snprintf(executable, sizeof(executable), "%s", appimage);
-	if (data_home && *data_home)
-		snprintf(directory, sizeof(directory), "%s/applications", data_home);
-	else if (home && *home)
-		snprintf(directory, sizeof(directory), "%s/.local/share/applications", home);
-	else
-		return 0;
-	snprintf(name, sizeof(name), "halo-ce-universal-%s.desktop", scheme);
-	snprintf(path, sizeof(path), "%s/%s", directory, name);
-	snprintf(entry, sizeof(entry),
-		"[Desktop Entry]\n"
-		"Type=Application\n"
-		"Name=%s\n"
-		"Exec=\"%s\" %%u\n"
-		"NoDisplay=true\n"
-		"MimeType=x-scheme-handler/%s;\n",
-		description, executable, scheme);
-	/* unchanged since the last start: nothing to do */
-	file = fopen(path, "r");
-	if (file)
+	(void)description;
+	if (strcmp(scheme, LINK_REGISTER_SCHEME) || !launch_executable(executable, sizeof(executable)) ||
+		!applications_directory(directory, sizeof(directory)))
 	{
-		existing_length = fread(existing, 1, sizeof(existing) - 1, file);
-		fclose(file);
-		existing[existing_length] = '\0';
-		if (!strcmp(existing, entry))
-			return 1;
-	}
-	mkdir(directory, 0755);
-	file = fopen(path, "w");
-	if (!file)
 		return 0;
-	fputs(entry, file);
-	fclose(file);
+	}
+	/* (without xdg-mime nothing can say which handler is the user's, nor
+	make this one theirs: nothing is written) */
+	if (!current_link_handler(current, sizeof(current)))
+		return 0;
+	mkdir(directory, 0755);
+	result = link_register_desktop_file(directory, current,
+		find_desktop_entry(directory, current, text, sizeof(text)) ? text : NULL, executable, file_exists,
+		&make_default);
+	if (make_default)
+	{
+		char mime_type[] = LINK_REGISTER_MIME_TYPE;
+		char name[] = LINK_REGISTER_DESKTOP_NAME;
+		char *arguments[] = { "xdg-mime", "default", name, mime_type, NULL };
+
+		run_program(arguments);
+	}
+	if (result == DISCORD_REGISTER_LEFT)
+		return -1;
+	return result == DISCORD_REGISTER_WRITTEN || result == DISCORD_REGISTER_UNCHANGED;
+#endif
+}
+
+
+int posix_register_discord_launch(const char *application)
+{
+#if defined(HALO_3DS) || defined(HALO_N3DS) || defined(__ANDROID__) || defined(HALO_BROWSER) || (defined(__APPLE__) && !TARGET_OS_OSX)
+	/* (an app declares its links: iOS's and Android's have no Discord, nor
+	the browser) */
+	(void)application;
+	return DISCORD_REGISTER_NONE;
+#elif defined(__APPLE__)
+	/* the bundle declares discord-<application> (port/macos/Info.plist):
+	made its handler, as the SDK does for a bundle, unless another
+	program's is. A games/<application>.json an earlier version wrote, a
+	shell command that Discord opened as a page, goes */
+	char path[1024], text[512];
+	const char *home = getenv("HOME");
+
+	if (!discord_register_application_valid(application))
+		return DISCORD_REGISTER_FAILED;
+	if (home && *home)
+	{
+		FILE *file;
+
+		snprintf(path, sizeof(path), "%s/Library/Application Support/discord/games/%s.json", home, application);
+		file = fopen(path, "r");
+		if (file)
+		{
+			size_t length = fread(text, 1, sizeof(text) - 1, file);
+
+			fclose(file);
+			text[length] = 0;
+			if (discord_register_old_json_ours(text))
+				remove(path);
+		}
+	}
+	return macos_register_discord_scheme(application);
+#else
+	/* discord-<application>.desktop, the scheme's handler (as xdg-open
+	reads it) */
+	char executable[1024], directory[1024], name[128];
+	int result;
+
+	if (!launch_executable(executable, sizeof(executable)) || !applications_directory(directory, sizeof(directory)))
+		return DISCORD_REGISTER_FAILED;
+	mkdir(directory, 0755);
+	result = discord_register_desktop_file(directory, application, executable, name, sizeof(name));
+	if (result == DISCORD_REGISTER_WRITTEN)
 	{
 		char mime_type[160];
 		char *arguments[] = { "xdg-mime", "default", name, mime_type, NULL };
 
-		snprintf(mime_type, sizeof(mime_type), "x-scheme-handler/%s", scheme);
+		snprintf(mime_type, sizeof(mime_type), "x-scheme-handler/discord-%s", application);
 		run_program(arguments);
 	}
-	return 1;
+	return result;
 #endif
 }
 
@@ -1698,7 +2214,7 @@ void posix_discord_close(int handle)
 		close(handle);
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(HALO_IOS)
 /* the Mac's hardware UUID (System Information's, IOPlatformUUID), as text, 0
 if it cannot be read (p2p.c's hardware id; Linux has /etc/machine-id, which
 macOS does not) */

@@ -85,6 +85,7 @@ symbols in this file:
 #include "game/players.h"
 #include "interface/first_person_weapons.h"
 #include "interface/hud.h"
+#include "mcc_hud_draw.h" /* port: port/common/mcc/game/mcc_hud_draw.c */
 #include "interface/hud_definitions.h"
 #include "interface/hud_draw.h" /* port: hud_set_screen_effect_mask */
 #include "interface/interface.h"
@@ -109,8 +110,11 @@ symbols in this file:
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "latency_meter.h" /* port: port/linux/game/latency_meter.c */
 #include "halo_perf_log.h" /* port: console.perf_log */
+#ifndef HALO_XBOX_CONSOLE
 #include "stats_log.h" /* port: port/linux/game/stats_log.c */
 #include "frame_rate_display.h" /* port: port/linux/game/frame_rate_display.c */
+#include "touch_cinematic.h" /* port: port/linux/game/touch_cinematic.c */
+#endif
 
 /* ---------- constants */
 
@@ -401,6 +405,9 @@ void interface_draw_fullscreen_overlays(
 	void)
 {
 	cinematic_render();
+	/* port: the touchscreen's skip button, in the letterbox's bar
+	(port/linux/game/touch_cinematic.c) */
+	touch_cinematic_draw();
 	interface_splitscreen_render();
 	hud_render_timer();
 	/* port: a map's download (port/linux/game/map_share.c) */
@@ -413,6 +420,10 @@ void interface_draw_fullscreen_overlays(
 	(port/linux/game/frame_rate_display.c) */
 	frame_rate_display_update();
 	terminal_draw();
+#ifndef HALO_XBOX_CONSOLE
+	/* port: display.stats_log, a line a second in the log (stats_log.c) */
+	stats_log_tick();
+#endif
 	main_framerate_render();
 	render_debug_profile();
 
@@ -611,7 +622,7 @@ void interface_draw_screen(
 		struct weapon_hud_interface_definition *hud_definition =
 			weapon_hud_interface_definition_get(weapon_hud_index);
 
-		if (hud_definition->screen_effects.count > 0)
+		if (hud_definition->screen_effects.count > 0 HALO2(&& __extension__ ({ boolean hud1_zoom_scope_owned(short local_player_index); /* port: a Halo 2 / Halo 3 level's scope, where its own HUD draws one (h2_hud.c, h3_hud.c), is that HUD's - no stand-in weapon's mask, blur or night vision over it (measured: no blur, no tint) */ !hud1_zoom_scope_owned(render.local_player_index); })))
 		{
 			struct hud_screen_effect_definition *screen_effect = TAG_BLOCK_GET_ELEMENT(
 				&hud_definition->screen_effects,
@@ -745,7 +756,9 @@ void interface_draw_screen(
 			}
 
 			HALO_PERF_RENDER_PART(_halo_perf_render_screen_effect);
+			mcc_hud_mask_begin(parameters.convolution_mask); /* port: MCC screen-effect bitmap units */
 			rasterizer_screen_effect(&parameters);
+			mcc_hud_mask_end(); /* port: release the current view's borrowed mask */
 			HALO_PERF_RENDER_PART(_halo_perf_render_hud);
 		}
 		else
@@ -758,8 +771,12 @@ void interface_draw_screen(
 		rasterizer_screen_effect(NULL);
 	}
 
+	/* port: the HUD in the interface's units, after the screen effect
+	(render_interface_begin) */
+	render_interface_begin(FALSE);
 	hud_draw_screen();
 	game_engine_post_rasterize();
+	render_interface_end(FALSE);
 
 	return;
 }
@@ -1294,7 +1311,7 @@ static void interface_splitscreen_render(
 	if (game_engine_force_single_screen() || cinematic_in_progress())
 		return;
 
-	window_count = local_player_count();
+	window_count = local_player_count(); HALO2(boolean h3_film_theater_watching(void); /* port: a Halo 3 film in the Theater is one window: no dividers (main_get_window_count) */ if (halo2_mode_active() && h3_film_theater_watching()) return;)
 
 	if (window_count <= 1)
 		return;

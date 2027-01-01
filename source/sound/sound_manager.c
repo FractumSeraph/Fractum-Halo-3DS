@@ -219,6 +219,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "cseries.h"
+#include "mcc_campaign.h" /* port: port/common/mcc/game/mcc_campaign.c */
 #include "errors.h"
 #include "data.h"
 #include "cseries/profile.h"
@@ -232,14 +233,18 @@ symbols in this file:
 #include "sound_environment_definitions.h"
 #include "game_sound.h"
 #include "sound_preferences.h"
+#include "camera/director.h" /* port: director_get_followed_unit */
+#include "coop_sound_sync.h" /* port: port/linux/game/coop_sound_sync.c */
 #include "camera/observer.h"
 #include "effects/player_effects.h"
 #include "game/game.h"
 #include "game/game_globals.h"
 #include "game/players.h"
+#include "objects/objects.h" /* port: object_get_point_velocity */
 #include "render/render_debug.h"
 #include "scenario/scenario.h"
 #include "tag_files/tag_files.h"
+#include "opensauce.h" /* port: port/common/modes/opensauce/game/opensauce_map.c */
 
 #include <math.h>
 #include <stdio.h>
@@ -248,7 +253,15 @@ symbols in this file:
 and reverberated as a 3D channel's is (sound_dsound_xbox.c; update_channels) */
 void dsound_port_set_channel_stereo_position(short virtual_channel_index, boolean positioned, real pan,
 	real distance, real minimum_distance, real distance_fade, real occlusion, real obstruction,
-	boolean attenuate_direct_path);
+	boolean attenuate_direct_path, real approach);
+
+/* port: the voices' log (sound_voices_full_log), on every port build. The
+original Xbox's voices are its hardware's, and its few PCM ones are where a
+Custom Edition map's sounds run out first (warthog-xbox #94); it says each
+type's first line only, once a map */
+#if defined(HALO_CUSTOM_EDITION)
+#define SOUND_VOICES_LOG
+#endif
 
 /* ---------- constants */
 
@@ -256,6 +269,18 @@ enum
 {
 	MAXIMUM_SOUND_CHANNELS = 256,
 	MAXIMUM_SOUND_CALLBACK_DATA = 0x30,
+	/* port: data_new of the mixer (sound_initialize). The obstruction
+	results are one per datum, so the two stay the same size. */
+	MAXIMUM_SOUND_DATUMS = 0x200,
+	MAXIMUM_LOOPING_SOUND_DATUMS = 0x80,
+};
+
+/* port: which datum's obstruction result a source keeps (source_audible) */
+enum sound_obstruction_cache_kind
+{
+	_sound_obstruction_cache_none,
+	_sound_obstruction_cache_sound,
+	_sound_obstruction_cache_looping_sound
 };
 
 enum sound_promotion_result
@@ -623,6 +648,11 @@ static void sound_channel_summary_build(
 static void channel_queue_sound(
 	short channel_index,
 	struct sound_permutation *permutation);
+/* port: and from byte_offset into the first permutation's samples */
+static void channel_queue_sound_from(
+	short channel_index,
+	struct sound_permutation *permutation,
+	long byte_offset);
 static void channel_set_properties_hardware(
 	short channel_index,
 	struct platform_sound_channel_properties *properties,
@@ -692,9 +722,12 @@ static boolean sound_preempts_sound(
 	real challenger_distance_squared);
 static short sound_find_best_channel(
 	long sound_index);
+/* port: and the datum whose obstruction result it keeps */
 static short source_audible(
 	struct sound_source *source,
-	real maximum_distance);
+	real maximum_distance,
+	short cache_kind,
+	long cache_datum_index);
 static void refresh_sounds(
 	void);
 static void refresh_listener(
@@ -716,6 +749,15 @@ static short sound_find_channel(
 	long sound_index);
 static void prioritize_sounds(
 	void);
+#ifdef SOUND_VOICES_LOG
+static void sound_voices_full_log(
+	long sound_index,
+	long victim_sound_index);
+static void sound_voices_peak_note(
+	short channel_type_flags);
+static void sound_voices_peak_log(
+	void);
+#endif
 
 /* ---------- globals */
 
@@ -745,6 +787,28 @@ real sound_fade_exponent = 2.5f;
 static struct sound_manager_globals sound_manager_globals = { 0 };
 boolean debug_sound;
 boolean debug_sound_channels;
+
+#ifdef HALO_HALO2
+/* (port, Halo 2 mode: set while a Halo 2 level's sounds are loaded
+(h2_sound.c): a sound's channel is given the sound's maximum distance, for
+Halo 2's distance falloff (dsound_sdl.c), not Halo 1's none) */
+boolean sound_distance_falloff_halo2;
+/* (port, Halo 2 mode: set while a Halo 2 level's sounds are loaded
+(h2_sound.c): its mono 44.1 kHz Xbox ADPCM sounds play on the mono 44 kHz
+channels, as the Xbox's Halo 2 played them; otherwise those channels are
+never used, and a mono 44 kHz sound is turned away as Halo 1 turns it) */
+boolean sound_mono_44k_enabled;
+/* (and its stereo sounds: placed in the world on the stereo 3D channels,
+played unplaced (a local player's own: h2_sound_local) on the stereo ones) */
+boolean sound_stereo_3d_enabled;
+/* (and, of a sound's like ones at its class's limit, the one that has played
+longest gives its channel up, as in Halo 2: sound_find_like_channel) */
+boolean sound_like_channel_oldest;
+/* (and a Halo 2 sound's promotion: the stage and pitch range of the start
+being made, h2_sound_promotion_start; a sound's stage is kept in its
+pad_96) */
+static short sound_promotion_stage_halo2, sound_promotion_range_halo2;
+#endif
 
 /* ---------- public code */
 
@@ -777,6 +841,22 @@ boolean sound_valid_for_channel(
 	{
 		valid = FALSE;
 	}
+
+#ifdef HALO_HALO2
+	if (!sound_mono_44k_enabled &&
+		!TEST_FLAG(channel_type_flags, _sound_channel_stereo_bit) &&
+		TEST_FLAG(channel_type_flags, _sound_channel_44k_bit))
+	{
+		valid = FALSE;
+	}
+	if (TEST_FLAG(channel_type_flags, _sound_channel_stereo_bit) &&
+		(sound_stereo_3d_enabled ?
+			!TEST_FLAG(channel_type_flags, _sound_channel_3d_bit) != (spatialization_mode == _sound_spatialization_mode_none) :
+			TEST_FLAG(channel_type_flags, _sound_channel_3d_bit)))
+	{
+		valid = FALSE;
+	}
+#endif
 
 	if (!TEST_FLAG(channel_type_flags, _sound_channel_stereo_bit) &&
 		!TEST_FLAG(channel_type_flags, _sound_channel_3d_bit) !=
@@ -892,6 +972,11 @@ boolean sound_scripted_dialog_is_playing(
 void sound_initialize_for_new_map(
 	void)
 {
+	sound_listener_motion_reset(NONE); /* port: no motion from the previous map */
+	/* port: the new map's ranges of more than 32 permutations start with
+	none of those past 32 played (sound_definitions.c) */
+	sound_definitions_played_beyond_clear();
+
 	return;
 }
 
@@ -915,6 +1000,42 @@ void sound_reconnect_to_structure_bsp(
 			}
 
 			sound_index = data_next_index(sound_data, sound_index);
+		}
+
+		/* port: the looping sounds' locations too. A sound that tracks a
+		looping sound copies the loop's location each time it is refreshed
+		(track_loop_track_sound, track_loop_impulse_sound). On the Xbox no
+		loop's location outlived a switch: game_sound_update gives every
+		audible loop a new one each frame, and the same frame's
+		process_looping_sounds deletes the loops it did not refresh. A loop
+		refreshed in a frame without sound_render (debug_no_drawing, or a
+		frame the port does not draw) still matches the manager's flip flop
+		after a switch, so it is kept with the old structure's cluster
+		though its object is no longer in the map: going into a10's
+		two-cluster cinematic structure, a dozen loops kept cluster 2 and
+		compute_sound_obstruction looked it up in the new structure's
+		tables. Made again here, such a loop has the new structure's
+		cluster for its point, or none, until it is refreshed or deleted */
+		{
+			long looping_sound_index = data_next_index(looping_sound_data, NONE);
+
+			while (looping_sound_index != NONE)
+			{
+				struct looping_sound_datum *looping_sound =
+					looping_sound_get(looping_sound_index);
+
+				if (looping_sound->source.spatialization_mode ==
+					_sound_spatialization_mode_absolute)
+				{
+					scenario_location_from_point(
+						&looping_sound->source.location.game_location,
+						&looping_sound->source.location.position);
+				}
+
+				looping_sound_index = data_next_index(
+					looping_sound_data,
+					looping_sound_index);
+			}
 		}
 	}
 
@@ -950,13 +1071,14 @@ void sound_initialize(
 	}
 
 	sound_manager_globals.platform_definition = platform_definition;
-	sound_data = data_new("sounds", 0x200, sizeof(struct sound_datum));
+	/* port: the sizes named, as the obstruction results' are */
+	sound_data = data_new("sounds", MAXIMUM_SOUND_DATUMS, sizeof(struct sound_datum));
 	if (!sound_data)
 	{
 		return;
 	}
 
-	looping_sound_data = data_new("looping sounds", 0x80, 0xE4);
+	looping_sound_data = data_new("looping sounds", MAXIMUM_LOOPING_SOUND_DATUMS, 0xE4);
 	if (!looping_sound_data)
 	{
 		return;
@@ -1047,6 +1169,29 @@ void sound_stop_impulse_by_source_and_definition(
 
 	return;
 }
+
+#if defined(HALO_CUSTOM_EDITION) && !defined(HALO_CONSOLE)
+/* port: whether a sound of this definition is playing, or is the next one a
+playing sound goes on to (a Custom Edition map's decoded sounds are not moved
+out of their file while they play: ce_resources.c) */
+boolean sound_definition_playing(
+	long definition_index)
+{
+	long sound_index;
+
+	if (!sound_data || !sound_data->valid)
+		return FALSE;
+	for (sound_index = data_next_index(sound_data, NONE); sound_index != NONE;
+		sound_index = data_next_index(sound_data, sound_index))
+	{
+		struct sound_datum *sound = sound_get(sound_index);
+
+		if (sound->definition_index == definition_index || sound->next_definition_index == definition_index)
+			return TRUE;
+	}
+	return FALSE;
+}
+#endif
 
 /* ---------- private code */
 
@@ -1167,6 +1312,15 @@ static real sound_manager_master_gain(
 	short class_index)
 {
 	real gain = sound_class_get_gain(class_index) * sound_manager_port_volume(class_index);
+
+	/* port: MCC scripts own effects gain and map-local muting; inactive maps get 1. */
+	{
+		gain *= mcc_campaign_mix_gain(class_index == _sound_class_music);
+	}
+	/* port: an OpenSauce map's scripts' music or effects gain (Halo PC's
+	sound_set_music_gain and sound_set_effects_gain: port/linux/game/
+	opensauce_map.c); any other map, 1 */
+	gain *= opensauce_map_sound_gain(class_index == _sound_class_music);
 
 	if (class_index != _sound_class_scripted_dialog_to_player &&
 		class_index != _sound_class_scripted_dialog_to_other &&
@@ -1334,6 +1488,32 @@ static void channel_queue_sound(
 		channel->playing_permutation = permutation;
 		channel->estimated_tick_time = 0.f;
 	}
+
+	return;
+}
+
+/* port: channel_queue_sound, a channel that plays nothing starting its
+permutation byte_offset into its samples (coop_sound_sync.c) */
+static void channel_queue_sound_from(
+	short channel_index,
+	struct sound_permutation *permutation,
+	long byte_offset)
+{
+	struct sound_channel_datum *channel = channel_get(channel_index);
+
+#ifdef HALO_N3DS
+	/* port: (the 3DS) its mixer starts a permutation at its beginning */
+	byte_offset = 0;
+#endif
+	if (byte_offset <= 0 || channel->playing_permutation || channel->queued_permutation)
+	{
+		channel_queue_sound(channel_index, permutation);
+		return;
+	}
+
+	dsound_port_queue_sound_from(channel_index, permutation, byte_offset);
+	channel->playing_permutation = permutation;
+	channel->estimated_tick_time = 0.f;
 
 	return;
 }
@@ -1615,9 +1795,12 @@ static long update_potentially_audible_looping_sound(
 			sound_definition_get(definition_index);
 		real maximum_distance =
 			sound_definition_get_maximum_distance(definition_index);
+		/* port: the looping sound keeps its obstruction result for the tick */
 		short listener_index = source_audible(
 			&looping_sound->source,
-			maximum_distance);
+			maximum_distance,
+			_sound_obstruction_cache_looping_sound,
+			looping_sound_index);
 
 		if (listener_index != NONE)
 		{
@@ -1625,6 +1808,7 @@ static long update_potentially_audible_looping_sound(
 			if (sound_index != NONE)
 			{
 				struct sound_datum *sound = sound_get(sound_index);
+				short placement; /* port: where a co-op client starts the sound (coop_sound_sync.c) */
 
 				sound->listener_index = listener_index;
 				sound->definition_index = definition_index;
@@ -1665,6 +1849,41 @@ static long update_potentially_audible_looping_sound(
 					definition,
 					sound->pitch_range_index,
 					NONE);
+				/* port: a co-op client that joins during a looping sound that
+				plays once starts it where the host has reached: a part that has
+				played out there does not play, and the sound stops with the
+				loop that has */
+				placement = coop_sound_sync_place(
+					looping_sound->definition_index,
+					looping_sound->loop_identifier,
+					track_index,
+					type == _sound_start_track ? _coop_sound_sync_start_part :
+						type == _sound_loop_track ? _coop_sound_sync_loop_part :
+						_coop_sound_sync_stop_part,
+					definition_index,
+					sound->pitch_range_index,
+					&sound->permutation_index,
+					VALID_INDEX(sound->pitch_range_index, definition->pitch_ranges.count) ?
+						sound_scale_value(
+							sound->pitch,
+							definition->zero_pitch_modifier,
+							definition->one_pitch_modifier,
+							scale) *
+						TAG_BLOCK_GET_ELEMENT(
+							&definition->pitch_ranges,
+							sound->pitch_range_index,
+							struct sound_pitch_range)->playback_rate :
+						0.f,
+					sound_index);
+				if (placement != _coop_sound_sync_play)
+				{
+					if (placement == _coop_sound_sync_finished)
+					{
+						looping_sound->ordered_sounds_finished = TRUE;
+					}
+					datum_delete(sound_data, sound_index);
+					return NONE;
+				}
 				_sound_cache_sound_request(
 					sound_permutation_get(
 						sound->definition_index,
@@ -2178,6 +2397,16 @@ static real source_distance_squared(
 	return distance_squared;
 }
 
+/* port: scripted dialogue is protected; combat chatter keeps its class priority */
+static boolean sound_class_is_music_or_scripted_dialogue(
+	short class_index)
+{
+	return class_index == _sound_class_music ||
+		class_index == _sound_class_scripted_dialog_to_player ||
+		class_index == _sound_class_scripted_dialog_to_other ||
+		class_index == _sound_class_scripted_dialog_force_unspatialized;
+}
+
 static boolean sound_preempts_sound(
 	long challenger_sound_index,
 	long champion_sound_index,
@@ -2189,11 +2418,22 @@ static boolean sound_preempts_sound(
 	struct sound_datum *champion_sound = sound_get(champion_sound_index);
 	struct sound_definition *champion_definition =
 		sound_definition_get(champion_sound->definition_index);
+	/* port: only music and scripted dialogue outrank the class priorities */
+	boolean challenger_kept = sound_class_is_music_or_scripted_dialogue(challenger_definition->sound_class);
 
 	match_assert(
 		"c:\\halo\\SOURCE\\sound\\sound_manager.c",
 		0x763,
 		challenger_sound_index!=champion_sound_index);
+
+	/* port: stereo weapon and engine mods share music's pool and used to
+	cut it off (OpenH1 issue 1125). Protect music and scripted dialogue;
+	within that group, and between all other sounds including combat
+	chatter, retain the class priorities and distance tie-break. */
+	if (challenger_kept != sound_class_is_music_or_scripted_dialogue(champion_definition->sound_class))
+	{
+		return challenger_kept;
+	}
 
 	return
 		sound_class_get(challenger_definition->sound_class)->priority >
@@ -2348,6 +2588,37 @@ static short sound_find_like_channel(
 		&sound->source);
 	short index;
 
+	HALO2({
+		/* (port, a Halo 2 level's sounds: h2_sound.c) Halo 2's choice: of
+		the like sounds that have played their class's preemption time, the
+		one that has played longest */
+		if (sound_like_channel_oldest)
+		{
+			long oldest_age = 0;
+			short oldest_channel_index = NONE;
+
+			for (index = 0; index < channel_count; index++)
+			{
+				long age = (long)(sound_manager_globals.render_time -
+					sound_get(channel_get(channel_indices[index])->sound_index)->start_time);
+
+				extern boolean h2_sound_promotion_has(long);
+
+				/* (and, of a promoted sound's, one of an earlier stage than
+				the new one's, whatever its age) */
+				if ((age >= sound_class_get(definition->sound_class)->preemption_time && age > oldest_age) ||
+					(h2_sound_promotion_has(sound->definition_index) &&
+						sound->pad_96 > sound_get(channel_get(channel_indices[index])->sound_index)->pad_96))
+				{
+					oldest_age = age;
+					oldest_channel_index = channel_indices[index];
+				}
+			}
+
+			return oldest_channel_index;
+		}
+	})
+
 	for (index = 0; index < channel_count; index++)
 	{
 		short channel_index = channel_indices[index];
@@ -2403,6 +2674,13 @@ static void update_channel_for_impulse_sound(
 		properties.minimum_distance = sound_definition_get_minimum_distance(
 			sound->definition_index);
 		properties.maximum_distance = FLT_MAX;
+#ifdef HALO_HALO2
+		if (sound_distance_falloff_halo2)
+		{
+			properties.maximum_distance = sound_definition_get_maximum_distance(
+				sound->definition_index);
+		}
+#endif
 		properties.cone_inside_angle = definition->inner_cone_angle;
 		properties.cone_outside_angle = definition->outer_cone_angle;
 		properties.cone_outside_gain = definition->outer_cone_gain;
@@ -2413,18 +2691,71 @@ static void update_channel_for_impulse_sound(
 			"c:\\halo\\SOURCE\\sound\\sound_manager.c",
 			0x79A,
 			sound_cache_sound_loaded(permutation));
+		HALO2({ extern void h2_sound_start_log(long, short, short, real, real, real, real, real, short, real_point3d const *); /* port: HALO_H2_SOUND_DUMP=3 (h2_sound.c) */ h2_sound_start_log(sound->definition_index, sound->type, sound->pitch_range_index, sound->pitch, properties.pitch, properties.gain, properties.minimum_distance, properties.maximum_distance, sound->source.spatialization_mode, &sound->source.location.position); })
+		HALO2({ extern void h2_sound_source_log(long, struct sound_permutation const *, real); /* port: HALO_SOUND_SOURCE_LOG=1, where a Halo 2 or Halo 3 level's sound comes from (h2_sound.c) */ h2_sound_source_log(sound->definition_index, permutation, properties.gain); })
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
+		HALO2({ extern real h2_sound_doppler_factor(long); extern void dsound_virtual_set_doppler_factor(short, real); /* port: a Halo 2 level's sound takes its sound class's share of the Doppler shift, none for dialog (h2_sound.c) */ dsound_virtual_set_doppler_factor(channel_index, h2_sound_doppler_factor(sound->definition_index)); })
 		channel_queue_sound(channel_index, permutation);
 		sound->playing_channel_index = channel_index;
 	}
 	else
 	{
 		struct platform_sound_channel_properties properties;
+		/* port: the gain of the permutation the channel plays, or, when it
+		plays none, of the one the sound is on. A chained sound whose next
+		part is not in the sound cache yet can leave its channel dry while
+		the sound waits for that part, and the gain was read through the
+		channel's null permutation (a crash on the sound thread) */
+		struct sound_permutation const *gain_permutation = channel->playing_permutation;
 
-		properties.gain =
-			channel->playing_permutation->gain * definition->gain_modifier * gain;
+		if (!gain_permutation)
+		{
+			struct sound_pitch_range *pitch_range;
+
+			if (!VALID_INDEX(sound->pitch_range_index, definition->pitch_ranges.count))
+				return;
+			pitch_range = TAG_BLOCK_GET_ELEMENT(
+				&definition->pitch_ranges,
+				sound->pitch_range_index,
+				struct sound_pitch_range);
+			if (!VALID_INDEX(sound->permutation_index, pitch_range->permutations.count))
+				return;
+			gain_permutation = TAG_BLOCK_GET_ELEMENT(
+				&pitch_range->permutations,
+				sound->permutation_index,
+				struct sound_permutation);
+		}
+		properties.gain = gain_permutation->gain * definition->gain_modifier * gain;
 
 		channel_set_properties_hardware(channel_index, &properties, TRUE);
+
+		/* port: a sound the loader split (SOUND_DEFINITION_SPLIT_BY_LOADER_FLAG)
+		played through: the permutation after the one playing queued behind
+		it once it is in the cache, as a looping sound's next is */
+		if ((definition->flags & SOUND_DEFINITION_SPLIT_BY_LOADER_FLAG) &&
+			channel->playing_permutation && !channel->queued_permutation &&
+			VALID_INDEX(sound->pitch_range_index, definition->pitch_ranges.count))
+		{
+			struct sound_pitch_range *pitch_range = TAG_BLOCK_GET_ELEMENT(
+				&definition->pitch_ranges,
+				sound->pitch_range_index,
+				struct sound_pitch_range);
+			short next = channel->playing_permutation->next_permutation_index;
+
+			if (VALID_INDEX(next, pitch_range->permutations.count))
+			{
+				struct sound_permutation *permutation = TAG_BLOCK_GET_ELEMENT(
+					&pitch_range->permutations,
+					next,
+					struct sound_permutation);
+
+				if (_sound_cache_sound_request(permutation, FALSE, TRUE, TRUE))
+				{
+					channel_queue_sound(channel_index, permutation);
+					sound->permutation_index = next;
+				}
+			}
+		}
 	}
 
 	sound_manager_globals.platform_definition->channel_update(channel_index);
@@ -2466,7 +2797,7 @@ long sound_new_impulse(
 	short track_data_size)
 {
 	long sound_index = NONE;
-	struct sound_definition *definition = sound_definition_get(definition_index);
+	struct sound_definition *definition = sound_definition_get(definition_index); HALO2({ extern boolean h3_sound1_ce_impulse(long, struct sound_source const *, long); /* port: a Halo 3 level's own sound plays for it, this one silent (h3_sound1.c) */ if (h3_sound1_ce_impulse(definition_index, source, source_identifier)) source->gain = 0.f; })
 	real scale = source->scale;
 
 	match_assert(
@@ -2510,7 +2841,7 @@ long sound_new_impulse(
 	{
 #ifdef HALO_CUSTOM_EDITION
 		/* (port: 16-bit PCM too, as Halo PC's Ogg Vorbis sounds are decoded:
-		port/linux/game/ce_resources.c) */
+		port/common/content/game/ce_resources.c) */
 		if ((definition->compression == _sound_compression_xbox_adpcm ||
 				definition->compression == _sound_compression_none) &&
 #else
@@ -2518,6 +2849,10 @@ long sound_new_impulse(
 #endif
 			((definition->encoding == _sound_encoding_mono &&
 				definition->sample_rate == 0) ||
+#ifdef HALO_HALO2
+				(definition->encoding == _sound_encoding_mono && sound_mono_44k_enabled &&
+					definition->compression == _sound_compression_xbox_adpcm) ||
+#endif
 				definition->encoding == _sound_encoding_stereo))
 		{
 			if (source->scale != 0.f || definition->zero_gain_modifier != 0.f)
@@ -2536,14 +2871,19 @@ long sound_new_impulse(
 
 					if (sound_definition_is_playable(definition_index))
 					{
+						/* port: a new impulse has no datum to keep its obstruction result yet */
 						short listener_index = source_audible(
 							source,
-							maximum_distance);
+							maximum_distance,
+							_sound_obstruction_cache_none,
+							NONE);
 
 						if (listener_index != NONE)
 						{
 							short promotion_result =
 								sound_definition_promote(definition_index);
+
+							HALO2({ extern boolean h2_sound_promotion_start(long, long, short *, short *); /* port: Halo 2's promotion: how often a sound may start, and the pitch range its stage plays from (h2_sound.c) */ if (promotion_result == _sound_promotion_dont && !h2_sound_promotion_start(definition_index, (long)sound_manager_globals.render_time, &sound_promotion_stage_halo2, &sound_promotion_range_halo2)) promotion_result = NONE; })
 
 							if (promotion_result == _sound_promotion_dont)
 							{
@@ -2567,6 +2907,20 @@ long sound_new_impulse(
 									sound->flags = 0;
 									sound->source_identifier = source_identifier;
 									sound->source = *source;
+#ifdef HALO_HALO2
+									/* (port, Halo 2 mode: a Halo 2 sound's random
+									gain, each time it plays: h2_sound.c) */
+									{
+										extern real h2_sound_random_gain_variance(long definition_index);
+										real variance_db = h2_sound_random_gain_variance(definition_index);
+
+										if (variance_db != 0.f)
+										{
+											sound->source.gain *= (real)pow(10.0,
+												real_seed_random_range(get_global_local_random_seed_address(), 0.f, variance_db) / 20.0);
+										}
+									}
+#endif
 									sound->track_proc = track_proc;
 
 									if (track_proc)
@@ -2586,6 +2940,7 @@ long sound_new_impulse(
 											definition,
 											sound->pitch,
 											NONE);
+									HALO2({ /* port: a Halo 2 sound's promotion stage, and the pitch range it picks (h2_sound.c) */ sound->pad_96 = sound_promotion_stage_halo2; if (sound_promotion_range_halo2 != NONE) sound->pitch_range_index = sound_promotion_range_halo2; })
 									sound->permutation_index =
 										sound_definition_next_permutation(
 											definition,
@@ -2700,7 +3055,19 @@ boolean sound_refresh_looping(
 				0x30E,
 				loop->definition_index==definition_index);
 
-			loop->source = *source;
+			/* port: all of the owner's source but its obstruction and
+			occlusion, which the owner never sets (they are worked out for a
+			sound heard, in range: source_audible). Copied too, a loop fading
+			out of range took whatever they held into its sounds' gains, not
+			a number at times (a crash). It keeps its own, 0 for a new one */
+			{
+				real obstruction = new_looping_sound ? 0.0f : loop->source.obstruction;
+				real occlusion = new_looping_sound ? 0.0f : loop->source.occlusion;
+
+				loop->source = *source;
+				loop->source.obstruction = obstruction;
+				loop->source.occlusion = occlusion;
+			}
 			loop->flip_flop = sound_manager_globals.flip_flop;
 
 			if ((refresh_state == _looping_sound_refresh_stop ||
@@ -2915,13 +3282,19 @@ boolean sound_refresh_looping(
 				}
 
 				if (loop->component_sound_count == 0 &&
-					source_audible(source, definition->runtime_maximum_distance) == NONE)
+					source_audible(source, definition->runtime_maximum_distance,
+						_sound_obstruction_cache_looping_sound, looping_sound_index) == NONE)
 				{
 					datum_delete(looping_sound_data, looping_sound_index);
 				}
 
 				loop->alternate = alternate;
 				loop->state = refresh_state;
+				/* port: whether its parts have been placed (coop_sound_sync_place) */
+				coop_sound_sync_refreshed(
+					definition_index,
+					looping_sound_identifier,
+					loop->component_sound_count > 0 || loop->ordered_sounds_finished);
 			}
 		}
 		else if (new_looping_sound)
@@ -2968,6 +3341,13 @@ static void update_channel_for_looping_sound(
 	properties.minimum_distance = sound_definition_get_minimum_distance(
 		sound->definition_index);
 	properties.maximum_distance = FLT_MAX;
+#ifdef HALO_HALO2
+	if (sound_distance_falloff_halo2)
+	{
+		properties.maximum_distance = sound_definition_get_maximum_distance(
+			sound->definition_index);
+	}
+#endif
 	properties.cone_inside_angle = definition->inner_cone_angle;
 	properties.cone_outside_angle = definition->outer_cone_angle;
 	properties.cone_outside_gain = definition->outer_cone_gain;
@@ -2981,6 +3361,7 @@ static void update_channel_for_looping_sound(
 			definition->one_gain_modifier,
 			scale) *
 		sound->source.gain * fade;
+	HALO2({ extern real h2_sound_pitch_range_gain(long, short, real); /* port: a Halo 2 level's loop whose ranges Halo 2 crossfades by pitch (the Warthog's engines), at its range's gain for the pitch (h2_sound.c) */ properties.gain *= h2_sound_pitch_range_gain(sound->definition_index, sound->pitch_range_index, pitch); })
 
 	if (sound->playing_channel_index == NONE)
 	{
@@ -3001,8 +3382,15 @@ static void update_channel_for_looping_sound(
 			"c:\\halo\\SOURCE\\sound\\sound_manager.c",
 			0x9DA,
 			sound_cache_sound_loaded(permutation));
+		HALO2({ extern void h2_sound_start_log(long, short, short, real, real, real, real, real, short, real_point3d const *); /* port: HALO_H2_SOUND_DUMP=3 (h2_sound.c) */ h2_sound_start_log(sound->definition_index, sound->type, sound->pitch_range_index, pitch, properties.pitch, properties.gain, properties.minimum_distance, properties.maximum_distance, sound->source.spatialization_mode, &sound->source.location.position); })
+		HALO2({ extern void h2_sound_source_log(long, struct sound_permutation const *, real); /* port: HALO_SOUND_SOURCE_LOG=1, where a Halo 2 or Halo 3 level's sound comes from (h2_sound.c) */ h2_sound_source_log(sound->definition_index, permutation, properties.gain); })
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
-		channel_queue_sound(channel_index, permutation);
+		HALO2({ extern real h2_sound_doppler_factor(long); extern void dsound_virtual_set_doppler_factor(short, real); /* port: a Halo 2 level's sound takes its sound class's share of the Doppler shift, none for dialog (h2_sound.c) */ dsound_virtual_set_doppler_factor(channel_index, h2_sound_doppler_factor(sound->definition_index)); })
+		/* port: from where coop_sound_sync_place put it (0: its beginning) */
+		channel_queue_sound_from(
+			channel_index,
+			permutation,
+			coop_sound_sync_take_offset(channel->sound_index, permutation));
 		sound->playing_channel_index = channel_index;
 	}
 	else
@@ -3017,6 +3405,7 @@ static void update_channel_for_looping_sound(
 				pitch_range->natural_pitch,
 			definition->maximum_bend_per_second);
 		properties.pitch = pitch * pitch_range->playback_rate;
+		HALO2({ extern void h2_sound_start_log(long, short, short, real, real, real, real, real, short, real_point3d const *); /* port: HALO_H2_SOUND_DUMP=3, a loop as it plays (type + 16) */ h2_sound_start_log(sound->definition_index, (short)(sound->type + 16), sound->pitch_range_index, pitch, properties.pitch, properties.gain, properties.minimum_distance, properties.maximum_distance, sound->source.spatialization_mode, &sound->source.location.position); })
 
 		if (sound->type == _sound_loop_track &&
 			(sound->fade_start_time == sound->fade_stop_time ||
@@ -3076,7 +3465,7 @@ static void update_channel_for_looping_sound(
 					short permutation_index = sound_definition_next_permutation(
 						definition,
 						sound->pitch_range_index,
-						sound->permutation_index);
+						sound->permutation_index); HALO2({ extern boolean h2_scripts_level(void); if (permutation_index != NONE && sound->type == _sound_loop_track && TEST_FLAG(looping_definition->flags, _looping_sound_fake_impulse_sound_bit) && !TEST_FLAG(definition->flags, _sound_definition_linked_permutations_bit) && h2_scripts_level_fast()) { permutation_index = NONE; sound->type = _sound_stop_track; looping_sound->ordered_sounds_finished = TRUE; } } if (permutation_index == NONE && sound->type == _sound_stop_track) ; else)
 
 					if (permutation_index == NONE)
 					{
@@ -3146,6 +3535,7 @@ static void update_channel_for_looping_sound(
 			sound->permutation_index,
 			struct sound_permutation)->gain;
 		channel_set_properties_hardware(channel_index, &properties, FALSE);
+		HALO2({ extern real h2_sound_doppler_factor(long); extern void dsound_virtual_set_doppler_factor(short, real); /* port: a Halo 2 level's sound takes its sound class's share of the Doppler shift, none for dialog (h2_sound.c) */ dsound_virtual_set_doppler_factor(channel_index, h2_sound_doppler_factor(sound->definition_index)); })
 	}
 
 	sound_manager_globals.platform_definition->channel_update(channel_index);
@@ -3260,6 +3650,9 @@ static void process_looping_sounds(
 void sound_dispose_from_old_map(
 	void)
 {
+#ifdef SOUND_VOICES_LOG
+	sound_voices_peak_log();
+#endif
 	if (!sound_manager_globals.paused &&
 		sound_manager_globals.initialized &&
 		sound_manager_globals.enabled)
@@ -3339,9 +3732,97 @@ void sound_dispose_from_old_map(
 	return;
 }
 
+/* port: a sound's obstruction result for a tick, for its listener
+(source_audible) */
+struct sound_obstruction_cache_entry
+{
+	boolean valid;
+	long datum_index;
+	long game_time;
+	short local_player_index;
+	real obstruction;
+	real occlusion;
+};
+
+static struct sound_obstruction_cache_entry sound_obstruction_cache[MAXIMUM_SOUND_DATUMS];
+static struct sound_obstruction_cache_entry looping_sound_obstruction_cache[MAXIMUM_LOOPING_SOUND_DATUMS];
+
+static struct sound_obstruction_cache_entry *sound_obstruction_cache_entry(
+	short kind,
+	long datum_index)
+{
+	long slot;
+
+	if (datum_index == NONE)
+	{
+		return NULL;
+	}
+	slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(datum_index);
+	if (kind == _sound_obstruction_cache_sound && slot < MAXIMUM_SOUND_DATUMS)
+	{
+		return &sound_obstruction_cache[slot];
+	}
+	if (kind == _sound_obstruction_cache_looping_sound && slot < MAXIMUM_LOOPING_SOUND_DATUMS)
+	{
+		return &looping_sound_obstruction_cache[slot];
+	}
+	return NULL;
+}
+
+/* port: the wall test is remembered for the sound for this tick. Another
+sound cannot take its slot. The position is not part of the key: between
+ticks a sound on a moving object follows its object's interpolated pose
+(render_interpolation.c), which differs every frame. The tick's first test
+stands for the tick, as it does for a listener that moves. */
+static boolean sound_obstruction_cache_recall(
+	short kind,
+	long datum_index,
+	short local_player_index,
+	struct sound_source *source)
+{
+	struct sound_obstruction_cache_entry *entry;
+	long now;
+
+	entry = sound_obstruction_cache_entry(kind, datum_index);
+	now = game_time_get();
+	if (!entry || !entry->valid ||
+		entry->datum_index != datum_index ||
+		entry->game_time != now ||
+		entry->local_player_index != local_player_index)
+	{
+		return FALSE;
+	}
+	source->obstruction = entry->obstruction;
+	source->occlusion = entry->occlusion;
+	return TRUE;
+}
+
+static void sound_obstruction_cache_store(
+	short kind,
+	long datum_index,
+	short local_player_index,
+	struct sound_source *source)
+{
+	struct sound_obstruction_cache_entry *entry;
+
+	entry = sound_obstruction_cache_entry(kind, datum_index);
+	if (!entry)
+	{
+		return;
+	}
+	entry->valid = TRUE;
+	entry->datum_index = datum_index;
+	entry->game_time = game_time_get();
+	entry->local_player_index = local_player_index;
+	entry->obstruction = source->obstruction;
+	entry->occlusion = source->occlusion;
+}
+
 static short source_audible(
 	struct sound_source *source,
-	real maximum_distance)
+	real maximum_distance,
+	short cache_kind,
+	long cache_datum_index)
 {
 	short nearest_listener_index = NONE;
 
@@ -3380,18 +3861,47 @@ static short source_audible(
 			}
 		}
 
-		if (nearest_listener_index != NONE)
-		{
-			compute_sound_obstruction(
-				nearest_listener_index,
-				source,
-				square_root(nearest_distance_squared));
-		}
-
-		if (nearest_distance_squared > maximum_distance * maximum_distance ||
-			source->occlusion == 1.f)
+		/* port: the obstruction (a ray through the map) worked out only for
+		a sound in range of its nearest listener: every sound of the map, an
+		earlier room's too, cast one every frame before its distance was
+		looked at (long missions, d40's escape run). One out of range is
+		inaudible whatever it would be; it keeps the obstruction it last had */
+		if (nearest_listener_index != NONE &&
+			nearest_distance_squared > maximum_distance * maximum_distance)
 		{
 			nearest_listener_index = NONE;
+		}
+		/* (a sound never in range has had none worked out: its source's
+		obstruction and occlusion are whatever its maker left there, which
+		the sound's fade out of range takes into its gain. Kept between 0 and
+		1, so not a number is none) */
+		if (nearest_listener_index == NONE)
+		{
+			if (!(source->obstruction >= 0.f && source->obstruction <= 1.f))
+				source->obstruction = 0.f;
+			if (!(source->occlusion >= 0.f && source->occlusion <= 1.f))
+				source->occlusion = 0.f;
+		}
+		if (nearest_listener_index != NONE)
+		{
+			if (!sound_obstruction_cache_recall(
+				cache_kind,
+				cache_datum_index,
+				nearest_listener_index,
+				source))
+			{
+				compute_sound_obstruction(
+					nearest_listener_index,
+					source,
+					square_root(nearest_distance_squared));
+				sound_obstruction_cache_store(
+					cache_kind,
+					cache_datum_index,
+					nearest_listener_index,
+					source);
+			}
+			if (source->occlusion == 1.f)
+				nearest_listener_index = NONE;
 		}
 	}
 
@@ -3427,10 +3937,13 @@ static void refresh_sounds(
 
 		if (!stop_sound)
 		{
+			/* port: the sound keeps its obstruction result for the tick */
 			short listener_index = source_audible(
 				&sound->source,
 				sound_definition_get_maximum_distance(
-					sound->definition_index));
+					sound->definition_index),
+				_sound_obstruction_cache_sound,
+				sound_index);
 
 			render_debug_sound(sound_index);
 
@@ -3446,6 +3959,27 @@ static void refresh_sounds(
 
 			if (listener_index == NONE)
 			{
+				/* port: no listener hears it, and the one it had may have gone (a
+				local player who left the game: its listener is no longer valid, and
+				the channels' update asserts on a sound's): another's stands in */
+				if (!listener_get(sound->listener_index)->valid)
+				{
+					short other_listener_index;
+
+					for (
+						other_listener_index = 0;
+						other_listener_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+							!listener_get(other_listener_index)->valid;
+						other_listener_index++)
+					{
+					}
+
+					if (other_listener_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+					{
+						sound->listener_index = other_listener_index;
+					}
+				}
+
 				if (!TEST_FLAG(sound->flags, _sound_inaudible_bit))
 				{
 					sound_start_fade(
@@ -3555,6 +4089,29 @@ static void update_channels(
 				switch (sound->source.spatialization_mode)
 				{
 				case _sound_spatialization_mode_none:
+#ifdef HALO_HALO2
+					/* (port, Halo 2 mode: a loop that became a local
+					player's own while it played - game_sound.c, its
+					player got in - plays at the listener until its
+					sound is started again on a channel without 3D;
+					sound_mono_44k_enabled: a Halo 2 level is loaded) */
+					if (sound_mono_44k_enabled)
+					{
+						struct sound_location location;
+
+						location.position = *global_origin3d;
+						location.forward = *global_forward3d;
+						location.translational_velocity = *global_zero_vector3d;
+						sound_manager_globals.platform_definition->set_channel_location(
+							channel_index,
+							TRUE,
+							&location,
+							0.f,
+							0.f,
+							FALSE);
+						break;
+					}
+#endif
 					match_vassert(
 						"c:\\halo\\SOURCE\\sound\\sound_manager.c",
 						0x7D4,
@@ -3630,6 +4187,8 @@ static void update_channels(
 				real stereo_obstruction = 0.f;
 				real stereo_occlusion = 0.f;
 				boolean stereo_underwater = FALSE;
+				/* port: and its velocity from the listener, for its Doppler effect */
+				real_vector3d stereo_velocity = *global_zero_vector3d;
 
 				switch (sound->source.spatialization_mode)
 				{
@@ -3638,7 +4197,7 @@ static void update_channels(
 					if (TEST_FLAG(channel->type_flags, _sound_channel_stereo_bit))
 					{
 						dsound_port_set_channel_stereo_position(channel_index, FALSE, 0.f, 0.f, 0.f, 1.f,
-							0.f, 0.f, FALSE);
+							0.f, 0.f, FALSE, 0.f);
 					}
 					break;
 
@@ -3658,6 +4217,14 @@ static void update_channels(
 						stereo_obstruction = sound->source.obstruction;
 						stereo_occlusion = sound->source.occlusion;
 						stereo_underwater = listener->underwater;
+						/* port: as a 3D channel's velocity is given (above) */
+						matrix4x3_inverse_transform_vector(
+							&listener->matrix,
+							&sound->source.location.translational_velocity,
+							&stereo_velocity);
+						stereo_velocity.i = TICKS_PER_SECOND * stereo_velocity.i - listener->velocity.i;
+						stereo_velocity.j = TICKS_PER_SECOND * stereo_velocity.j - listener->velocity.j;
+						stereo_velocity.k = TICKS_PER_SECOND * stereo_velocity.k - listener->velocity.k;
 					}
 					/* fall through */
 
@@ -3703,6 +4270,14 @@ static void update_channels(
 								relative_position.x * relative_position.x +
 								relative_position.y * relative_position.y);
 							real pan = horizontal > 1.0e-4f ? -relative_position.y / horizontal : 0.f;
+							/* port: how fast it comes towards the listener, for
+							its Doppler effect, as a 3D channel's (dsound_sdl.c,
+							doppler_ratio) */
+							real approach = distance > 1.0e-4f ?
+								-(stereo_velocity.i * relative_position.x +
+									stereo_velocity.j * relative_position.y +
+									stereo_velocity.k * relative_position.z) / distance :
+								0.f;
 
 							if (distance < minimum_distance && minimum_distance > 0.f)
 							{
@@ -3710,7 +4285,7 @@ static void update_channels(
 							}
 							dsound_port_set_channel_stereo_position(channel_index, TRUE, 0.75f * pan,
 								distance, minimum_distance, distance_fade,
-								stereo_obstruction, stereo_occlusion, stereo_underwater);
+								stereo_obstruction, stereo_occlusion, stereo_underwater, approach);
 						}
 					}
 					break;
@@ -3758,6 +4333,7 @@ static void prioritize_sounds(
 	{
 		struct sound_datum *sound = sound_get(sound_index);
 
+		HALO2({ extern boolean h2_sound_promotion_superseded(long, short, long); /* port: a Halo 2 sound of an earlier promotion stage than one that started with it gives way to it (h2_sound.c) */ if (sound->playing_channel_index == NONE && sound->type == _sound_impulse && h2_sound_promotion_superseded(sound->definition_index, sound->pad_96, sound->start_time)) { long next_index = data_next_index(sound_data, sound_index); sound_stop(sound_index); sound_index = next_index; continue; } })
 		if (sound->start_time <= sound_manager_globals.render_time)
 		{
 			if (sound->playing_channel_index != NONE ||
@@ -3795,11 +4371,17 @@ static void prioritize_sounds(
 							"sound_valid_for_channel(definition->compression, definition->encoding, definition->sample_rate, sound->source.spatialization_mode, channel->type_flags)");
 						if (channel->sound_index != NONE)
 						{
+#ifdef SOUND_VOICES_LOG
+							sound_voices_full_log(sound_index, channel->sound_index);
+#endif
 							sound_stop(channel->sound_index);
 						}
 
 						channel->sound_index = sound_index;
 						sound->start_time = sound_manager_globals.render_time;
+#ifdef SOUND_VOICES_LOG
+						sound_voices_peak_note(channel->type_flags);
+#endif
 					}
 					else
 					{
@@ -3811,6 +4393,9 @@ static void prioritize_sounds(
 				}
 				else
 				{
+#ifdef SOUND_VOICES_LOG
+					sound_voices_full_log(sound_index, NONE);
+#endif
 					sound_stop(sound_index);
 				}
 			}
@@ -3894,6 +4479,143 @@ void sound_idle(
 	return;
 }
 
+/* port: the listener's velocity, for the Doppler effect: how fast the
+camera's focus moves through the world (the head in first person, the
+vehicle a chase camera circles, as the game's own velocity was). Where the
+camera follows a unit, the game's velocity for the camera's point as if it
+were fixed to that unit (object_get_point_velocity), as the sounds on it are
+given theirs: the Doppler effect takes the velocities along the line from a
+sound to the camera, and two points on one turning body move alike along the
+line between them, so they cancel exactly, from a chase camera behind the
+vehicle too, and swinging that camera round adds nothing. Measured, a
+network client's corrections of a vehicle it rides jerked the focus and the
+vehicle's own engine with it, and a Warthog's turret swung the gunner round.
+Otherwise (a cinematic's camera, a flying one) measured from one game tick
+to the next. Not the camera's position: swinging a chase camera round a
+Warthog sweeps it through the air, and the engine rose and fell. The
+observer's own velocity is no use for this on the native ports:
+the observer runs every frame (port/linux/game/render_interpolation.c) and
+divides a tick's motion by a frame's time, so riding a Pelican at 144 frames
+a second the camera claimed nearly five times its speed. It also reads zero
+while a cinematic's camera is forced along its track. Either way a sound
+moving with the camera seemed to come at it, and rose in pitch. A camera
+that jumps further in a tick than any vehicle moves (a cut, a teleport) has
+no velocity for that tick.
+
+Explicit cuts and lifecycle changes reset this history; the distance limit
+below is a fallback for other teleports. See docs/reading/audio_doppler.md. */
+#define LISTENER_SNAP_DISTANCE 10.f
+
+static struct
+{
+	boolean valid;
+	long game_time;
+	long player_index; /* port: a reused listener slot starts a fresh measurement */
+	real_point3d position;
+	real_vector3d velocity;
+} listener_motion[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+
+/* port: explicit cuts can be shorter than the displacement safety limit,
+and restored game ticks need not run backwards. */
+void sound_listener_motion_reset(short local_player_index)
+{
+	if (local_player_index == NONE)
+		memset(listener_motion, 0, sizeof(listener_motion));
+	else if (local_player_index >= 0 && local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+		memset(&listener_motion[local_player_index], 0, sizeof(listener_motion[local_player_index]));
+}
+
+static void listener_measure_velocity(
+	short local_player_index,
+	real_point3d const *position,
+	real_vector3d *velocity)
+{
+	long game_time = game_time_get();
+	long ticks = game_time - listener_motion[local_player_index].game_time;
+	long player_index = local_player_get_player_index(local_player_index); /* port: listener ownership */
+
+	if (!listener_motion[local_player_index].valid || ticks < 0 ||
+		listener_motion[local_player_index].player_index != player_index) /* port: listener ownership */
+	{
+		listener_motion[local_player_index].valid = TRUE;
+		listener_motion[local_player_index].player_index = player_index; /* port: listener ownership */
+		listener_motion[local_player_index].game_time = game_time;
+		listener_motion[local_player_index].position = *position;
+		listener_motion[local_player_index].velocity = *global_zero_vector3d;
+	}
+	else if (ticks > 0)
+	{
+		real_vector3d displacement;
+
+		vector_from_points3d(
+			&listener_motion[local_player_index].position,
+			position,
+			&displacement);
+
+		if (magnitude3d(&displacement) < LISTENER_SNAP_DISTANCE*ticks)
+		{
+			scale_vector3d(
+				&displacement,
+				(real)TICKS_PER_SECOND/(real)ticks,
+				&listener_motion[local_player_index].velocity);
+		}
+		else
+		{
+			listener_motion[local_player_index].velocity = *global_zero_vector3d;
+		}
+
+		listener_motion[local_player_index].game_time = game_time;
+		listener_motion[local_player_index].position = *position;
+	}
+
+	*velocity = listener_motion[local_player_index].velocity;
+
+	return;
+}
+
+/* port: a local player who leaves a game under way (split screen's Quit:
+the others play on) takes their listener with them, and a sound they were
+the nearest listener of kept that listener's index: its next use
+(update_channels, source_distance_squared as another sound looks for a
+channel) asserted the listener valid. When the listeners change, such a
+sound goes to the first listener still valid, and refresh_sounds then
+gives it the nearest; with none valid, nothing is moved, as before */
+static void sounds_leave_invalid_listeners(
+	void)
+{
+	static long valid_listeners = 0;
+	long valid = 0;
+	short first_valid = NONE;
+	short listener_index;
+	long sound_index;
+
+	for (listener_index = MAXIMUM_NUMBER_OF_LOCAL_PLAYERS - 1; listener_index >= 0; listener_index--)
+	{
+		if (listener_get(listener_index)->valid)
+		{
+			valid |= 1L << listener_index;
+			first_valid = listener_index;
+		}
+	}
+	if (valid == valid_listeners)
+		return;
+	valid_listeners = valid;
+	if (first_valid == NONE)
+		return;
+	for (sound_index = data_next_index(sound_data, NONE);
+		sound_index != NONE;
+		sound_index = data_next_index(sound_data, sound_index))
+	{
+		struct sound_datum *sound = sound_get(sound_index);
+
+		if (sound->listener_index >= 0 && sound->listener_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS &&
+			!listener_get(sound->listener_index)->valid)
+		{
+			sound->listener_index = first_valid;
+		}
+	}
+}
+
 static void refresh_listener(
 	void)
 {
@@ -3903,6 +4625,7 @@ static void refresh_listener(
 
 	if (!game_in_progress())
 	{
+		sound_listener_motion_reset(NONE); /* port: do not carry motion through a session gap */
 		return;
 	}
 
@@ -3916,6 +4639,7 @@ static void refresh_listener(
 		{
 			struct observer_result const *camera =
 				observer_get_camera(local_player_index);
+			real_vector3d velocity; /* port: listener_measure_velocity */
 			boolean underwater;
 
 			match_assert(
@@ -3985,28 +4709,50 @@ static void refresh_listener(
 				&camera->forward,
 				&camera->up);
 #ifndef HALO_XBOX_CONSOLE
-			/* (a tick's velocity, not the last frame's: observer.c) */
-			{
-				real_vector3d velocity;
-
-				observer_get_tick_velocity(local_player_index, &velocity);
-				matrix4x3_inverse_transform_vector(
-					&listener->matrix,
-					&velocity,
-					&listener->velocity);
-			}
+			/* (a tick's velocity, not the last frame's: observer.c, the
+			Doppler effect of ChupathingyCE's mixer, which this fork keeps) */
+			observer_get_tick_velocity(local_player_index, &velocity);
+			(void)listener_measure_velocity;
 #else
+			/* port: not the observer's velocity (camera->velocity) but the
+			game's for the camera's point as if fixed to the unit it follows,
+			or, with none, the focus's motion measured
+			(listener_measure_velocity: OpenCE's #550) */
+			{
+				long followed_unit_index = director_get_followed_unit(local_player_index);
+
+				if (followed_unit_index != NONE && object_try_and_get(followed_unit_index))
+				{
+					object_get_point_velocity(
+						followed_unit_index,
+						&camera->position,
+						&velocity);
+					scale_vector3d(&velocity, (real)TICKS_PER_SECOND, &velocity);
+					listener_motion[local_player_index].valid = FALSE;
+				}
+				else
+				{
+					listener_measure_velocity(
+						local_player_index,
+						observer_get_focus_position(local_player_index),
+						&velocity);
+				}
+			}
+#endif
 			matrix4x3_inverse_transform_vector(
 				&listener->matrix,
-				&camera->velocity,
+				&velocity,
 				&listener->velocity);
-#endif
 		}
 		else
 		{
 			listener->valid = FALSE;
+			/* port: measured again from nothing once there is a camera */
+			listener_motion[local_player_index].valid = FALSE;
 		}
 	}
+	/* port: (sounds_leave_invalid_listeners) */
+	sounds_leave_invalid_listeners();
 
 	properties.forward = *global_forward3d;
 	properties.up = *global_up3d;
@@ -4065,7 +4811,7 @@ void sound_render(
 				((real)render_time - sound_manager_globals.render_time) *
 				0.029999999f;
 			sound_manager_globals.render_time = render_time;
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			/* Sounds are rendered once a frame, and a frame is well under a
 			tick on the native builds, so the ticks truncate to none and
 			scripted sound class fades would never move: carry the
@@ -4102,3 +4848,366 @@ void sound_render(
 
 	return;
 }
+
+#ifdef SOUND_VOICES_LOG
+/* port: when every channel a sound could play on is busy (its type's voices
+all in use), it takes one from a sound it preempts, or is not played. One
+line in debug.txt for it, the first at once and then at most one every few
+seconds for each type, with how many more there were; and the most of each
+type's voices that were in use at once, when the map is left. Losing a
+voice to another of the same sound (its sound class's limit on instances)
+is the game's own rule, and not told */
+enum
+{
+	SOUND_VOICES_LOG_INTERVAL_MILLISECONDS = 5000,
+	NUMBER_OF_SOUND_CHANNEL_TYPE_FLAGS = 16,
+};
+
+static struct
+{
+	long last_time;
+	long stolen;
+	long dropped;
+	short peak;
+	boolean told;
+} sound_voices_log[NUMBER_OF_SOUND_CHANNEL_TYPE_FLAGS];
+
+static char const *sound_voices_type_name(
+	short channel_type_flags)
+{
+	static char name[64];
+
+	sprintf(name, "%s%s%s %s",
+		TEST_FLAG(channel_type_flags, _sound_channel_3d_bit) ? "3D " : "",
+		TEST_FLAG(channel_type_flags, _sound_channel_stereo_bit) ? "stereo" : "mono",
+		TEST_FLAG(channel_type_flags, _sound_channel_44k_bit) ? " 44 kHz" : "",
+		TEST_FLAG(channel_type_flags, _sound_channel_compressed_bit) ? "Xbox ADPCM" : "PCM");
+	return name;
+}
+
+/* the channels of a type, and how many of them are busy */
+static short sound_voices_count(
+	short channel_type_flags,
+	short *busy)
+{
+	short channel_index;
+	short count = 0;
+
+	*busy = 0;
+	for (
+		channel_index = 0;
+		channel_index < sound_manager_globals.channel_count;
+		channel_index++)
+	{
+		struct sound_channel_datum *channel = channel_get(channel_index);
+
+		if (channel->type_flags == channel_type_flags)
+		{
+			count++;
+			if (channel->sound_index != NONE)
+			{
+				(*busy)++;
+			}
+		}
+	}
+
+	return count;
+}
+
+#ifdef HALO_XBOX_CONSOLE
+/* port: the original Xbox (warthog-xbox #209, gunfire and explosions not
+heard): the sounds not played for want of a voice, by sound class, said
+when the map is left; and the first time in a map a weapon's fire or a
+detonation is not played, what every voice of its type holds then (by
+sound class, how near the nearest is, and how many are out of range) */
+enum
+{
+	SOUND_VOICES_CLASS_COUNT = 51, /* (sound_classes.c's NUMBER_OF_SOUND_CLASSES) */
+	SOUND_VOICES_HOLDERS_PRIORITY = 4 /* (weapon_fire's; projectile_detonation's is 5) */
+};
+
+extern char const *sound_class_names[];
+
+static long sound_voices_class_dropped[SOUND_VOICES_CLASS_COUNT];
+static boolean sound_voices_holders_told;
+
+static char const *sound_voices_class_name(
+	short class_index)
+{
+	return class_index >= 0 && class_index < SOUND_VOICES_CLASS_COUNT && sound_class_names[class_index][0] ?
+		sound_class_names[class_index] : "?";
+}
+
+static void sound_voices_holders_log(
+	long sound_index,
+	short channel_type_flags)
+{
+	struct sound_datum *sound = sound_get(sound_index);
+	struct sound_definition *definition = sound_definition_get(sound->definition_index);
+	short class_counts[SOUND_VOICES_CLASS_COUNT];
+	real class_nearest[SOUND_VOICES_CLASS_COUNT];
+	char text[512];
+	short channel_index;
+	short class_index;
+	short inaudible = 0;
+	short count = 0;
+	long length;
+
+	if (sound_voices_holders_told ||
+		sound_class_get(definition->sound_class)->priority < SOUND_VOICES_HOLDERS_PRIORITY)
+	{
+		return;
+	}
+	sound_voices_holders_told = TRUE;
+	csmemset(class_counts, 0, sizeof(class_counts));
+	for (class_index = 0; class_index < SOUND_VOICES_CLASS_COUNT; class_index++)
+	{
+		class_nearest[class_index] = REAL_MAX;
+	}
+	for (channel_index = 0; channel_index < sound_manager_globals.channel_count; channel_index++)
+	{
+		struct sound_channel_datum *channel = channel_get(channel_index);
+		struct sound_datum *holder;
+
+		if (channel->type_flags != channel_type_flags || channel->sound_index == NONE)
+		{
+			continue;
+		}
+		holder = sound_get(channel->sound_index);
+		class_index = sound_definition_get(holder->definition_index)->sound_class;
+		count++;
+		if (TEST_FLAG(holder->flags, _sound_inaudible_bit))
+		{
+			inaudible++;
+		}
+		if (class_index >= 0 && class_index < SOUND_VOICES_CLASS_COUNT)
+		{
+			real distance = square_root(source_distance_squared(holder->listener_index, &holder->source));
+
+			class_counts[class_index]++;
+			if (distance < class_nearest[class_index])
+			{
+				class_nearest[class_index] = distance;
+			}
+		}
+	}
+	length = sprintf(text, "sound: %.96s (%s, %.1f wu away) not played: the %d %s voices hold",
+		tag_get_name(sound->definition_index), sound_voices_class_name(definition->sound_class),
+		square_root(source_distance_squared(sound->listener_index, &sound->source)), count,
+		sound_voices_type_name(channel_type_flags));
+	for (class_index = 0; class_index < SOUND_VOICES_CLASS_COUNT; class_index++)
+	{
+		if (class_counts[class_index] && length < (long)sizeof(text) - 72)
+		{
+			length += sprintf(text + length, " %s %d (priority %d, nearest %.1f wu)",
+				sound_voices_class_name(class_index), class_counts[class_index],
+				sound_class_get(class_index)->priority, class_nearest[class_index]);
+		}
+	}
+	if (length < (long)sizeof(text) - 32)
+	{
+		sprintf(text + length, "; %d out of range", inaudible);
+	}
+	error(_error_silent, "%s", text);
+}
+#endif
+
+static void sound_voices_full_log(
+	long sound_index,
+	long victim_sound_index)
+{
+	struct sound_datum *sound = sound_get(sound_index);
+	struct sound_definition *definition =
+		sound_definition_get(sound->definition_index);
+	short channel_type_flags = NONE;
+	short channel_index;
+	short count;
+	short busy;
+	long now;
+
+	if (victim_sound_index != NONE &&
+		sound_get(victim_sound_index)->definition_index == sound->definition_index)
+	{
+		return;
+	}
+
+	for (
+		channel_index = 0;
+		channel_index < sound_manager_globals.channel_count &&
+			channel_type_flags == NONE;
+		channel_index++)
+	{
+		struct sound_channel_datum *channel = channel_get(channel_index);
+
+		if (sound_valid_for_channel(
+				definition->compression,
+				definition->encoding,
+				definition->sample_rate,
+				sound->source.spatialization_mode,
+				channel->type_flags))
+		{
+			channel_type_flags = channel->type_flags;
+		}
+	}
+
+	if (channel_type_flags < 0 || channel_type_flags >= NUMBER_OF_SOUND_CHANNEL_TYPE_FLAGS)
+	{
+		return;
+	}
+
+	count = sound_voices_count(channel_type_flags, &busy);
+	if (busy < count)
+	{
+		return;
+	}
+
+	if (victim_sound_index != NONE)
+	{
+		sound_voices_log[channel_type_flags].stolen++;
+	}
+	else
+	{
+		sound_voices_log[channel_type_flags].dropped++;
+#ifdef HALO_XBOX_CONSOLE
+		if (definition->sound_class >= 0 && definition->sound_class < SOUND_VOICES_CLASS_COUNT)
+		{
+			sound_voices_class_dropped[definition->sound_class]++;
+		}
+		sound_voices_holders_log(sound_index, channel_type_flags);
+#endif
+	}
+
+	now = (long)system_milliseconds();
+#ifdef HALO_XBOX_CONSOLE
+	/* (the rest are counted, and said when the map is left) */
+	if (sound_voices_log[channel_type_flags].told)
+	{
+		return;
+	}
+#endif
+	if (sound_voices_log[channel_type_flags].told &&
+		now - sound_voices_log[channel_type_flags].last_time < SOUND_VOICES_LOG_INTERVAL_MILLISECONDS)
+	{
+		return;
+	}
+
+	if (victim_sound_index != NONE)
+	{
+		char victim_name[256];
+
+		/* (tag_get_name's is one buffer) */
+		sprintf(victim_name, "%.255s", tag_get_name(sound_get(victim_sound_index)->definition_index));
+		error(_error_silent, "sound: all %d %s voices in use: %s took the voice of %s "
+			"(%ld taken, %ld not played since the last line)",
+			count, sound_voices_type_name(channel_type_flags),
+			tag_get_name(sound->definition_index), victim_name,
+			sound_voices_log[channel_type_flags].stolen,
+			sound_voices_log[channel_type_flags].dropped);
+	}
+	else
+	{
+		error(_error_silent, "sound: all %d %s voices in use: %s not played "
+			"(%ld taken, %ld not played since the last line)",
+			count, sound_voices_type_name(channel_type_flags),
+			tag_get_name(sound->definition_index),
+			sound_voices_log[channel_type_flags].stolen,
+			sound_voices_log[channel_type_flags].dropped);
+	}
+	sound_voices_log[channel_type_flags].told = TRUE;
+	sound_voices_log[channel_type_flags].last_time = now;
+	sound_voices_log[channel_type_flags].stolen = 0;
+	sound_voices_log[channel_type_flags].dropped = 0;
+}
+
+static void sound_voices_peak_note(
+	short channel_type_flags)
+{
+	short busy;
+
+	if (channel_type_flags >= 0 && channel_type_flags < NUMBER_OF_SOUND_CHANNEL_TYPE_FLAGS)
+	{
+		sound_voices_count(channel_type_flags, &busy);
+		if (busy > sound_voices_log[channel_type_flags].peak)
+		{
+			sound_voices_log[channel_type_flags].peak = busy;
+		}
+	}
+}
+
+static void sound_voices_peak_log(
+	void)
+{
+	short channel_type_flags;
+
+	for (channel_type_flags = 0; channel_type_flags < NUMBER_OF_SOUND_CHANNEL_TYPE_FLAGS; channel_type_flags++)
+	{
+		if (sound_voices_log[channel_type_flags].peak > 0)
+		{
+			short busy;
+
+			error(_error_silent, "sound: at most %d of %d %s voices in use at once on this map",
+				sound_voices_log[channel_type_flags].peak,
+				sound_voices_count(channel_type_flags, &busy),
+				sound_voices_type_name(channel_type_flags));
+		}
+		/* (those since the type's last line) */
+		if (sound_voices_log[channel_type_flags].stolen || sound_voices_log[channel_type_flags].dropped)
+		{
+			error(_error_silent, "sound: %s voices: %ld more taken and %ld more sounds not played "
+				"after the last line about them",
+				sound_voices_type_name(channel_type_flags),
+				sound_voices_log[channel_type_flags].stolen,
+				sound_voices_log[channel_type_flags].dropped);
+		}
+	}
+	csmemset(sound_voices_log, 0, sizeof(sound_voices_log));
+#ifdef HALO_XBOX_CONSOLE
+	{
+		char text[512];
+		long length = 0;
+		short class_index;
+
+		for (class_index = 0; class_index < SOUND_VOICES_CLASS_COUNT; class_index++)
+		{
+			if (sound_voices_class_dropped[class_index] && length < (long)sizeof(text) - 48)
+			{
+				length += sprintf(text + length, "%s%s %ld", length ? ", " : "",
+					sound_voices_class_name(class_index), sound_voices_class_dropped[class_index]);
+			}
+		}
+		if (length)
+		{
+			error(_error_silent, "sound: not played this map for want of a voice, by class: %s", text);
+		}
+	}
+	csmemset(sound_voices_class_dropped, 0, sizeof(sound_voices_class_dropped));
+	sound_voices_holders_told = FALSE;
+#endif
+}
+#endif
+
+#ifdef HALO_XBOX_CONSOLE
+/* port: the definition of the sound a channel plays, or NONE, for the Xbox
+mixer's log line about a channel whose permutation is not in the tags
+(sound_dsound_xbox.c, warthog-xbox #154) */
+long sound_manager_channel_definition_index(
+	short channel_index)
+{
+	struct sound_channel_datum *channel;
+	struct sound_datum *sound;
+
+	if (!sound_data || channel_index<0 || channel_index>=sound_manager_globals.channel_count ||
+		channel_index>=MAXIMUM_SOUND_CHANNELS)
+	{
+		return NONE;
+	}
+	channel = &sound_channels[channel_index];
+	if (channel->sound_index==NONE)
+	{
+		return NONE;
+	}
+	sound = (struct sound_datum *)datum_try_and_get(sound_data, channel->sound_index);
+
+	return sound ? sound->definition_index : NONE;
+}
+#endif

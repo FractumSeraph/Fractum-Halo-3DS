@@ -415,3 +415,17 @@ float ui_overlay_button(int button, float size, float x, float y, unsigned int c
 		overlay_alpha(0xFFFFFFFF, dim), overlay_button_labels[button], 0, 1.0f);
 	return width;
 }
+
+/* a key's cap with its name (ui_overlay.c's; no keyboard on the 3DS, so only its text) */
+int ui_overlay_keyboard(void)
+{
+	return 0;
+}
+float ui_overlay_key_width(const char *label, float size)
+{
+	return ui_overlay_text_width(UI_FONT_BOLD, size * 0.8f, label ? label : "");
+}
+float ui_overlay_key(const char *label, float size, float x, float y, unsigned int color)
+{
+	return ui_overlay_text(UI_FONT_BOLD, size * 0.8f, x, y, UI_ALIGN_LEFT, color, label ? label : "");
+}

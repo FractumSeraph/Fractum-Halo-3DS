@@ -121,6 +121,8 @@ symbols in this file:
 #include "text/draw_string.h"
 #include <xtl.h>
 #include "halo_perf_log.h" /* port: console.perf_log */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
+#include "mcc_texture_cache.h" /* port: port/linux/game/mcc_texture_cache.h */
 
 /* port: HALO_ANDROID_CE_TEXTURES, the 32-bit Android guest's Custom Edition
 textures (port/linux/game/android_ce_texture_cache.c) */
@@ -155,6 +157,12 @@ enum
 	XBOX_TEXTURE_CACHE_PROTECTION = 0x404,
 };
 
+/* port: the most blocks (and textures) the cache keeps: one a page, as the
+Xbox's, but no more than a data array holds (a short's count, data.c): a
+cache of over 512 MB of pages (halo_port_capacity.h) has fewer blocks than
+pages */
+#define XBOX_TEXTURE_CACHE_BLOCK_COUNT MIN(XBOX_TEXTURE_CACHE_PAGE_COUNT, 0x7FFF)
+
 #ifdef HALO_XBOX_CONSOLE
 /* port: the console's cache is the size its memory class gives it
 (port/xbox/src/xbox_memory.c: the Xbox's 22 MB on a 64 MB console, more on
@@ -170,7 +178,8 @@ unsigned long xbox_memory_texture_cache_size(void);
 #define XBOX_TEXTURE_CACHE_ARRAY_PAGE_COUNT (HALO_PORT_TEXTURE_CACHE_MAXIMUM_SIZE >> 14)
 #elif defined(HALO_PORT_TEXTURE_CACHE_SIZE_VARIES)
 /* port: the Switch's cache follows the size of the window its host found
-room for (halo_port_capacity.h), known before the cache is made; the arrays
+room for (halo_port_capacity.h), and the 64-bit desktop's whether
+OpenSauce's tag window is mapped, known before the cache is made; the arrays
 of a page each are sized for the largest, as the console's are */
 #define XBOX_TEXTURE_CACHE_SIZE ((long)HALO_PORT_TEXTURE_CACHE_SIZE)
 #define XBOX_TEXTURE_CACHE_PAGE_COUNT (XBOX_TEXTURE_CACHE_SIZE >> XBOX_TEXTURE_CACHE_PAGE_SIZE_BITS)
@@ -380,6 +389,27 @@ static const long bitmap_d3d_format_tables
 static struct bitmap_data *texture_cache_debug_bitmaps[XBOX_TEXTURE_CACHE_ARRAY_PAGE_COUNT];
 #endif
 static struct xbox_texture_cache_globals xbox_texture_cache_globals;
+#ifdef HALO_XBOX_CONSOLE
+/* port: the tag cache's memory an Xbox map leaves free, lent to the cache
+for that map (texture_cache_lend): the cache's pages then run from the
+lower of the two memories to the end of the upper, and a block kept locked
+holds it off what lies between them (the map's structure BSPs, and what
+else lies there).
+Based on Halo 1 Unlimited by Llama Juice (AnthonyChester3D), CC0, commit
+e2990206. */
+static struct
+{
+	byte *start;            /* (NULL: none lent) */
+	long size;
+	long gap_block_index;   /* the locked block between the two (NONE: none) */
+	long page_count;        /* the cache's pages while lent, the gap's too */
+	long gap_page_count;
+} texture_cache_lent = { NULL, 0, NONE, 0, 0 };
+
+static void texture_cache_unlend(
+	void);
+void platform_log(char const *format, ...);
+#endif
 struct texture_cache_debug_options texture_cache_debug_options = {0};
 boolean debug_texture_cache = FALSE;
 static unsigned long texture_cache_last_failure_time = 0;
@@ -402,6 +432,10 @@ void texture_cache_delete(
 void texture_cache_open(
 	void)
 {
+#ifdef HALO_XBOX_CONSOLE
+	/* port: (the tag cache is the next map's: nothing of it stays lent) */
+	texture_cache_unlend();
+#endif
 	data_make_valid(xbox_texture_cache_globals.textures);
 
 	return;
@@ -473,16 +507,28 @@ void texture_cache_bitmap_delete(
 void *texture_cache_steal_memory(
 	long size)
 {
-	long page_count = size / XBOX_TEXTURE_CACHE_PAGE_SIZE + 1;
-	long remaining_page_count =
+	long page_count;
+	long remaining_page_count;
+	byte *base_address;
+	long stolen_size;
+	byte *stolen_address;
+	byte *end_guard_address;
+
+#ifdef HALO_XBOX_CONSOLE
+	/* port: the tag cache's memory given back first: what is taken is the
+	end of the cache's own (a movie's, a Custom Edition map's load) */
+	texture_cache_unlend();
+#endif
+	page_count = size / XBOX_TEXTURE_CACHE_PAGE_SIZE + 1;
+	remaining_page_count =
 		XBOX_TEXTURE_CACHE_STEALABLE_PAGE_COUNT - page_count;
-	byte *base_address =
+	base_address =
 		(byte *)physical_memory_get_texture_cache_base_address() +
 		remaining_page_count * XBOX_TEXTURE_CACHE_PAGE_SIZE;
-	long stolen_size = page_count * XBOX_TEXTURE_CACHE_PAGE_SIZE;
-	byte *stolen_address =
+	stolen_size = page_count * XBOX_TEXTURE_CACHE_PAGE_SIZE;
+	stolen_address =
 		base_address + XBOX_TEXTURE_CACHE_STEAL_GUARD_SIZE;
-	byte *end_guard_address =
+	end_guard_address =
 		base_address + XBOX_TEXTURE_CACHE_STEAL_GUARD_SIZE + stolen_size;
 
 	match_assert(
@@ -493,6 +539,10 @@ void *texture_cache_steal_memory(
 		"c:\\halo\\SOURCE\\cache\\xbox_texture_cache.c",
 		0x140,
 		!xbox_texture_cache_globals.stolen_memory);
+	/* port: said in a release build too, where the assert isn't checked: a
+	second taker breaks the cache (bink_playback_stop_for_texture_cache) */
+	if (xbox_texture_cache_globals.stolen_memory)
+		error(_error_silent, "### ERROR texture cache: its memory taken again while taken (%ld bytes)", size);
 	lruv_resize(
 		xbox_texture_cache_globals.cache,
 		remaining_page_count);
@@ -531,6 +581,22 @@ void texture_cache_return_memory(
 
 	return;
 }
+
+#if defined(HALO_CUSTOM_EDITION) && defined(HALO_CONSOLE_CE_SHARED_TAG_CACHE)
+/* (a 64 MB console's Custom Edition load borrows the cache: port/xbox's
+xbox_ce_files.c) */
+unsigned char texture_cache_memory_stolen(
+	void)
+{
+	return xbox_texture_cache_globals.stolen_memory;
+}
+
+long texture_cache_stealable_size(
+	void)
+{
+	return (XBOX_TEXTURE_CACHE_STEALABLE_PAGE_COUNT - 2) * XBOX_TEXTURE_CACHE_PAGE_SIZE;
+}
+#endif
 
 static const char *texture_cache_name_block_proc(
 	long block_index)
@@ -621,6 +687,138 @@ void *texture_cache_scratch(
 }
 #endif
 
+#ifdef HALO_XBOX_CONSOLE
+/* port: the cache on its own memory again (the original Xbox: the tag
+cache's memory it was lent given back): emptied, waiting for the GPU to be
+done with each texture (texture_cache_delete_block_proc), and that memory
+cached again, as tag data is read into it.
+Based on Halo 1 Unlimited by Llama Juice (AnthonyChester3D), CC0, commit
+e2990206. */
+static void texture_cache_unlend(
+	void)
+{
+	if (!texture_cache_lent.start)
+		return;
+	IDirect3DDevice8_KickPushBuffer(global_d3d_device);
+	lruv_flush(xbox_texture_cache_globals.cache);
+	texture_cache_lent.gap_block_index = NONE;
+	XPhysicalProtect(texture_cache_lent.start, texture_cache_lent.size, PAGE_READWRITE);
+	lruv_initialize(
+		xbox_texture_cache_globals.cache,
+		"xbox texture cache",
+		XBOX_TEXTURE_CACHE_PAGE_COUNT,
+		XBOX_TEXTURE_CACHE_PAGE_SIZE_BITS,
+		XBOX_TEXTURE_CACHE_BLOCK_COUNT,
+		texture_cache_delete_block_proc,
+		texture_cache_locked_block_proc);
+	xbox_texture_cache_globals.base_address = physical_memory_get_texture_cache_base_address();
+	texture_cache_lent.start = NULL;
+	texture_cache_lent.size = 0;
+	texture_cache_lent.page_count = 0;
+	texture_cache_lent.gap_page_count = 0;
+}
+
+/* port: size bytes from start (the tag cache's memory between an Xbox map's
+tags and its lowest structure BSP: cache_files.c) lent to the cache until
+the map closes (texture_cache_close), the next opens, or the cache's memory
+is taken (texture_cache_steal_memory). The two memories are whole pages of
+the cache from the lower one's start; the pages between them are one locked
+block. Nothing is lent while the cache's memory is taken, or where the two
+would overlap, or past the arrays of a page each.
+Based on Halo 1 Unlimited by Llama Juice (AnthonyChester3D), CC0, commit
+e2990206. */
+void texture_cache_lend(
+	void *start,
+	long size)
+{
+	byte *own = physical_memory_get_texture_cache_base_address();
+	long own_size = XBOX_TEXTURE_CACHE_SIZE;
+	byte *lent = (byte *)start;
+	byte *low, *high, *first_end, *second_start, *second_end;
+	long page_count, gap_first, gap_last;
+
+	texture_cache_unlend();
+	if (xbox_texture_cache_globals.stolen_memory || !lent || size < XBOX_TEXTURE_CACHE_PAGE_SIZE ||
+		(lent < own + own_size && lent + size > own))
+	{
+		return;
+	}
+	low = lent < own ? lent : own;
+	high = lent < own ? own : lent;
+	first_end = lent < own ? lent + size : own + own_size;
+	second_end = lent < own ? own + own_size : lent + size;
+	/* (pages counted from low: the first memory's whole pages, then the
+	second's from its first whole page) */
+	gap_first = (long)(first_end - low) / XBOX_TEXTURE_CACHE_PAGE_SIZE;
+	gap_last = (long)((high - low) + XBOX_TEXTURE_CACHE_PAGE_SIZE - 1) / XBOX_TEXTURE_CACHE_PAGE_SIZE;
+	second_start = low + gap_last * XBOX_TEXTURE_CACHE_PAGE_SIZE;
+	page_count = (long)(second_end - low) / XBOX_TEXTURE_CACHE_PAGE_SIZE;
+	if (second_start >= second_end || page_count <= gap_last || page_count > XBOX_TEXTURE_CACHE_ARRAY_PAGE_COUNT)
+	{
+		platform_log("texture cache: the tag cache's %ld KB free not lent (%ld pages in all, out of reach)",
+			size / 1024, page_count);
+		return;
+	}
+
+	/* (what was written there through the CPU's caches - the tag cache's
+	fill as the map loaded - written out now, or later, over textures, once
+	the memory is write-combined) */
+	__asm__ volatile("wbinvd" : : : "memory");
+	IDirect3DDevice8_KickPushBuffer(global_d3d_device);
+	lruv_flush(xbox_texture_cache_globals.cache);
+	XPhysicalProtect(lent, size, XBOX_TEXTURE_CACHE_PROTECTION);
+	lruv_initialize(
+		xbox_texture_cache_globals.cache,
+		"xbox texture cache",
+		page_count,
+		XBOX_TEXTURE_CACHE_PAGE_SIZE_BITS,
+		XBOX_TEXTURE_CACHE_BLOCK_COUNT,
+		texture_cache_delete_block_proc,
+		texture_cache_locked_block_proc);
+	texture_cache_lent.gap_block_index = gap_last > gap_first ?
+		lruv_block_new_at(xbox_texture_cache_globals.cache, gap_first, gap_last - gap_first) : NONE;
+	if (gap_last > gap_first && texture_cache_lent.gap_block_index == NONE)
+	{
+		/* (no block for what lies between: the cache stays on its own) */
+		XPhysicalProtect(lent, size, PAGE_READWRITE);
+		lruv_initialize(
+			xbox_texture_cache_globals.cache,
+			"xbox texture cache",
+			XBOX_TEXTURE_CACHE_PAGE_COUNT,
+			XBOX_TEXTURE_CACHE_PAGE_SIZE_BITS,
+			XBOX_TEXTURE_CACHE_BLOCK_COUNT,
+			texture_cache_delete_block_proc,
+			texture_cache_locked_block_proc);
+		return;
+	}
+	xbox_texture_cache_globals.base_address = low;
+	texture_cache_lent.start = lent;
+	texture_cache_lent.size = size;
+	texture_cache_lent.page_count = page_count;
+	texture_cache_lent.gap_page_count = gap_last - gap_first;
+	platform_log("texture cache: %ld KB of the tag cache lent for this map: %ld KB in all (its own %ld KB)",
+		size / 1024, (page_count - texture_cache_lent.gap_page_count) * (XBOX_TEXTURE_CACHE_PAGE_SIZE / 1024),
+		own_size / 1024);
+}
+
+/* port: where the memory lent ends (NULL: none lent), which a structure
+BSP's load leaves as it is (cache_files.c) */
+void *texture_cache_lent_end(
+	void)
+{
+	return texture_cache_lent.start ? texture_cache_lent.start + texture_cache_lent.size : NULL;
+}
+
+/* port: the cache's memory in all, lent included (KB) */
+long texture_cache_usable_kilobytes(
+	void)
+{
+	return texture_cache_lent.start ?
+		(texture_cache_lent.page_count - texture_cache_lent.gap_page_count) * (XBOX_TEXTURE_CACHE_PAGE_SIZE / 1024) :
+		XBOX_TEXTURE_CACHE_SIZE / 1024;
+}
+#endif
+
 void texture_cache_flush(
 	void)
 {
@@ -638,7 +836,15 @@ void texture_cache_flush(
 static boolean texture_cache_locked_block_proc(
 	long block_index)
 {
-	struct xbox_texture_cache_texture *texture = datum_get(
+	struct xbox_texture_cache_texture *texture;
+
+#ifdef HALO_XBOX_CONSOLE
+	/* port: the block between the cache's own memory and the tag cache's
+	it is lent is never given up */
+	if (texture_cache_lent.start && block_index == texture_cache_lent.gap_block_index)
+		return TRUE;
+#endif
+	texture = datum_get(
 		xbox_texture_cache_globals.textures,
 		block_index);
 
@@ -652,6 +858,14 @@ static void texture_cache_delete_block_proc(
 	struct xbox_texture_cache_texture *texture;
 	struct xbox_texture_cache_texture *cache_entry;
 
+#ifdef HALO_XBOX_CONSOLE
+	/* port: that block holds no texture */
+	if (texture_cache_lent.gap_block_index != NONE && block_index == texture_cache_lent.gap_block_index)
+	{
+		texture_cache_lent.gap_block_index = NONE;
+		return;
+	}
+#endif
 	texture = datum_get(
 		xbox_texture_cache_globals.textures,
 		block_index);
@@ -702,9 +916,11 @@ static void texture_cache_initialize_hardware_format(
 			D3DFORMAT_BORDERSOURCE_COLOR |
 			D3DFORMAT_DMACHANNEL_A;
 		/* port: (the pitch in whole steps, a Halo PC map's rounded up:
-		texture_cache_bitmap_valid) */
+		texture_cache_bitmap_valid; unsigned, since 256 steps shifted into
+		the top byte overflow a signed long. Found in chester's GulchCE) */
 		texture->Size =
-			(((bitmap_mipmap_get_row_pitch(bitmap, 0) + D3DTEXTURE_PITCH_ALIGNMENT - 1) / D3DTEXTURE_PITCH_ALIGNMENT - 1) <<
+			(((unsigned long)(bitmap_mipmap_get_row_pitch(bitmap, 0) + D3DTEXTURE_PITCH_ALIGNMENT - 1) /
+				D3DTEXTURE_PITCH_ALIGNMENT - 1) <<
 				D3DSIZE_PITCH_SHIFT) |
 			((bitmap->height - 1) << D3DSIZE_HEIGHT_SHIFT) |
 			(bitmap->width - 1);
@@ -749,7 +965,7 @@ static void texture_cache_initialize_hardware_format(
 	}
 #ifdef HALO_CUSTOM_EDITION
 	/* port: a Custom Edition map's HUD meter, its channels Halo PC's
-	(port/linux/game/ce_hud.c) */
+	(port/common/content/game/ce_hud.c) */
 	{
 		extern boolean ce_hud_bitmap_is_meter(void const *bitmap);
 
@@ -757,7 +973,7 @@ static void texture_cache_initialize_hardware_format(
 			texture->Common |= D3DCOMMON_PORT_PC_METER;
 	}
 	/* port: a Custom Edition map's bitmap in MCC's high-quality compression,
-	made DXT5's format: its blocks BC7's (port/linux/game/ce_repairs.c) */
+	made DXT5's format: its blocks BC7's (port/common/content/game/ce_repairs.c) */
 	{
 		extern boolean cache_file_tags_are_ce(void);
 		extern boolean ce_bitmap_is_bc7(void const *bitmap);
@@ -766,7 +982,7 @@ static void texture_cache_initialize_hardware_format(
 			texture->Format = (texture->Format & ~D3DFORMAT_FORMAT_MASK) | (D3DFMT_PORT_BC7 << D3DFORMAT_FORMAT_SHIFT);
 	}
 	/* port: a Custom Edition map's model multipurpose map, its channels
-	Halo PC's (port/linux/game/ce_models.c) */
+	Halo PC's (port/common/content/game/ce_models.c) */
 	{
 		extern boolean ce_models_bitmap_is_multipurpose(void const *bitmap);
 
@@ -839,7 +1055,7 @@ void texture_cache_new(
 {
 	xbox_texture_cache_globals.textures = data_new(
 		"xbox texture",
-		XBOX_TEXTURE_CACHE_PAGE_COUNT,
+		XBOX_TEXTURE_CACHE_BLOCK_COUNT,
 #ifdef HALO_64BIT
 		/* the entry holds a native bitmap pointer */
 		MAX(XBOX_TEXTURE_CACHE_ENTRY_SIZE, sizeof(struct xbox_texture_cache_texture)));
@@ -855,7 +1071,7 @@ void texture_cache_new(
 		"xbox texture cache",
 		XBOX_TEXTURE_CACHE_PAGE_COUNT,
 		XBOX_TEXTURE_CACHE_PAGE_SIZE_BITS,
-		XBOX_TEXTURE_CACHE_PAGE_COUNT,
+		XBOX_TEXTURE_CACHE_BLOCK_COUNT,
 		texture_cache_delete_block_proc,
 		texture_cache_locked_block_proc);
 	match_vassert(
@@ -874,8 +1090,8 @@ void texture_cache_new(
 	{
 		void platform_log(char const *format, ...);
 
-		/* port: the cache's size follows the window's (halo_port_capacity.h),
-		so each run says what it got */
+		/* port: the cache's size follows the window's, or OpenSauce's
+		(halo_port_capacity.h), so each run says what it got */
 		platform_log("texture cache: %ld MB, %ld pages of 16 KB, at %p",
 			XBOX_TEXTURE_CACHE_SIZE / (1024 * 1024), XBOX_TEXTURE_CACHE_PAGE_COUNT,
 			xbox_texture_cache_globals.base_address);
@@ -892,6 +1108,10 @@ void texture_cache_close(
 		"c:\\halo\\SOURCE\\cache\\xbox_texture_cache.c",
 		133,
 		!xbox_texture_cache_globals.stolen_memory);
+#ifdef HALO_XBOX_CONSOLE
+	/* port: the tag cache's memory given back with the map */
+	texture_cache_unlend();
+#endif
 	texture_cache_flush();
 	data_make_invalid(xbox_texture_cache_globals.textures);
 
@@ -934,6 +1154,34 @@ static void texture_cache_bitmap_spread_rows(
 }
 #endif
 
+#ifdef HALO_CONSOLE_MAP_BROWSER
+/* port: a bitmap of the Map Browser's own, width by height square and a power of
+two, its pixels X8R8G8B8 and swizzled in contiguous memory, drawn without the cache
+(port/xbox/game/xbox_maps_screen.c) */
+void texture_cache_map_browser_bitmap(
+	struct bitmap_data *bitmap,
+	void *pixels,
+	short size)
+{
+	static D3DBaseTexture texture;
+
+	memset(bitmap, 0, sizeof(*bitmap));
+	bitmap->signature = 'bitm';
+	bitmap->width = size;
+	bitmap->height = size;
+	bitmap->depth = 1;
+	bitmap->type = _bitmap_type_2d;
+	bitmap->format = _bitmap_format_x8r8g8b8;
+	bitmap->flags = FLAG(_bitmap_has_power_of_two_dimensions_bit) | FLAG(_bitmap_swizzled_bit);
+	bitmap->pixels_size = size * size * 4;
+	bitmap->tag_index = NONE;
+	bitmap->cache_block_index = NONE;
+	bitmap->base_address = pixels;
+	texture_cache_initialize_hardware_format(bitmap, &texture);
+	bitmap->hardware_format = &texture;
+}
+#endif
+
 /* port: whether a map's bitmap is one the hardware format can describe and
 the texture cache can size: a type and format the tables have, sizes up to
 the device's (D3DDevice_GetDeviceCaps: 4096, a volume 512; retail's are 2048
@@ -955,6 +1203,11 @@ static boolean texture_cache_bitmap_valid(
 		bitmap->mipmap_count>=0 &&
 		bitmap->mipmap_count<=floor_log2(MAX(bitmap->width, MAX(bitmap->height, bitmap->depth))) &&
 		bitmap->pixels_size>=0;
+
+	/* port: Only MCC-owned normalized resources take this admission path. Their
+	linear rows have already been padded by the MCC bitmap adapter. */
+	if (mcc_cache_tags_loaded() && mcc_cache_bitmap_valid(bitmap))
+		return TRUE;
 
 	if (valid)
 	{
@@ -1254,6 +1507,15 @@ void *_texture_cache_bitmap_get_hardware_format(
 {
 	void *hardware_format = NULL;
 
+	/* port: an MCC map's textures have hardware headers of their own
+	(port/common/mcc/game/mcc_texture_cache.c) */
+	if (mcc_cache_tags_loaded())
+	{
+		hardware_format = mcc_texture_cache_get(bitmap, load);
+		if (hardware_format || mcc_cache_bitmap_valid(bitmap))
+			return hardware_format;
+	}
+
 	match_assert(
 		"c:\\halo\\SOURCE\\cache\\xbox_texture_cache.c",
 		210,
@@ -1262,7 +1524,7 @@ void *_texture_cache_bitmap_get_hardware_format(
 	/* port: CE's frame working set is not bounded by the Xbox texture arena.
 	 * Keep dynamic textures and Xbox maps on their own paths. (A Custom
 	 * Edition map: ChupathingyCE's loader, cache_file_tags_are_ce) */
-	if (android_texture_fixes && cache_file_tags_are_ce() &&
+	if (android_texture_fixes && cache_file_tags_are_ce() && !mcc_cache_tags_loaded() &&
 		TEST_FLAG(bitmap->flags, _bitmap_cached_bit))
 	{
 		if (texture_cache_bitmap_valid(bitmap))
@@ -1318,12 +1580,35 @@ void *_texture_cache_bitmap_get_hardware_format(
 			{
 				if (texture->loaded)
 				{
+					/* (port: the cache thread's data, after its flag) */
+					CACHE_FILE_READ_SEEN();
 					if (!texture->used)
 					{
 #ifdef HALO_XBOX_CONSOLE
 						if (texture_cache_bitmap_rows_packed(bitmap))
 						{
 							texture_cache_bitmap_spread_rows(bitmap);
+						}
+#endif
+#if defined(HALO_CUSTOM_EDITION) && defined(HALO_CONSOLE_CE_BITMAPS)
+						/* port: a Custom Edition map's pixels made the console's, which
+						the desktop builds' renderer does as it draws them (the
+						console's hook: port/xbox/game/xbox_ce.c on the Xbox) */
+						{
+							extern boolean cache_file_tags_are_ce(void);
+							extern void platform_ce_bitmap_loaded(struct bitmap_data *bitmap);
+
+							if (cache_file_tags_are_ce())
+								platform_ce_bitmap_loaded(bitmap);
+						}
+#endif
+#ifdef HALO_DEVELOPER_FLAMES
+						/* port: a developer flame's copy of the map's flame sprite,
+						its pixels made blue as they load (developer_flames.c) */
+						{
+							extern void developer_flames_bitmap_loaded(struct bitmap_data *bitmap);
+
+							developer_flames_bitmap_loaded(bitmap);
 						}
 #endif
 						texture->used = TRUE;

@@ -92,6 +92,7 @@ symbols in this file:
 #include "objects/objects.h"
 #include "render/render.h"
 #include "render/render_sprite.h"
+#include "tag_files/tag_files.h"
 #include "saved games/game_state.h"
 
 /* ---------- constants */
@@ -105,8 +106,9 @@ enum
 enum
 {
 	MAXIMUM_GLOW_MARKERS = 5,
-	MAXIMUM_GLOWS = 8,
-	MAXIMUM_GLOW_PARTICLES = 512
+	/* port: the native builds' larger pools (halo_port_capacity.h) */
+	MAXIMUM_GLOWS = HALO_PORT_MAXIMUM_GLOWS,
+	MAXIMUM_GLOW_PARTICLES = HALO_PORT_MAXIMUM_GLOW_PARTICLES
 };
 
 enum glow_definition_flags
@@ -540,6 +542,21 @@ void nonuniform_cubic_spline_vector3d(
 	return;
 }
 
+/* port: (glow_render) a glow tag whose particles have no position, said
+once for each in a row */
+static void glow_particle_left_out(
+	struct glow_datum const *glow)
+{
+	static long said_definition_index = NONE;
+
+	if (said_definition_index != glow->definition_index)
+	{
+		said_definition_index = glow->definition_index;
+		error(_error_silent, "glow %s: its markers make no path (two in one place), so particles that land nowhere are not drawn",
+			tag_get_name(glow->definition_index));
+	}
+}
+
 void glow_render(
 	long object_index,
 	long glow_index)
@@ -560,6 +577,18 @@ void glow_render(
 
 	for (particle = glow->head_particle; particle; particle = particle->next)
 	{
+		/* port: a particle at no point is left out. A glow whose markers'
+		path has two markers in one place (or all of them) has segments of
+		no length, and get_particle_world_position's spline divides by them:
+		its particles' positions are NaN. Drawn, the sprite's bounds stay
+		empty and render_frustum_cube_view_fraction's bounds->x0<=bounds->x1
+		assert fails each frame (c20's glow page lists it). Said once a glow
+		tag */
+		if (!valid_real_point3d(&particle->position) || !valid_real(particle->present_size))
+		{
+			glow_particle_left_out(glow);
+			continue;
+		}
 		build_sprite(
 			&sprite_data,
 			0,
@@ -828,19 +857,38 @@ static void get_particle_world_position(
 	short last_marker_index;
 	short index;
 
+	/* port: both segment searches and the spline must use the same point
+	on the trail, even when a trailing particle starts outside it */
+	real t = PIN(particle->t, 0.0f, glow->total_time);
+
 	for (marker_index = 0; marker_index < glow->number_of_markers - 1; marker_index++)
 	{
-		if (glow->marker_time_index[marker_index] <= particle->t &&
-			glow->marker_time_index[marker_index + 1] > particle->t)
+		/* port: the last segment also takes a time at the trail's end (the
+		boundary effects and a random start give exactly the total), which
+		failed the assert below and, with three markers, left the spline's
+		middle points unset */
+		if (glow->marker_time_index[marker_index] <= t &&
+			(glow->marker_time_index[marker_index + 1] > t ||
+			marker_index == glow->number_of_markers - 2))
 		{
 			break;
 		}
+	}
+	/* a particle at the final marker's end (t == end) belongs to the last segment */
+	if (marker_index == glow->number_of_markers - 1 && marker_index > 0 &&
+		glow->marker_time_index[marker_index] <= particle->t)
+	{
+		marker_index--;
 	}
 	match_vassert("c:\\halo\\SOURCE\\objects\\widgets\\glow.c", 1079, marker_index < glow->number_of_markers - 1, "marker_index<glow->number_of_markers-1");
 	particle->parent_marker_index = PIN(marker_index, 0, glow->number_of_markers - 1);
 
 	match_vassert("c:\\halo\\SOURCE\\objects\\widgets\\glow.c", 1083, glow->number_of_markers > 1, "glow->number_of_markers > 1");
 
+	/* port: the points and up vectors put between two or three markers take
+	their z from the marker's z; the original added its y to the z
+	(BUG in the original, in its line function), which bent the glow away from
+	its markers by the difference of the two */
 	switch (glow->number_of_markers)
 	{
 		case 2:
@@ -859,19 +907,23 @@ static void get_particle_world_position(
 			traversal_time_indices[0] = glow->marker_time_index[0];
 			traversal_time_indices[3] = glow->marker_time_index[1];
 
+			/* port: the points between two markers take each axis from its own
+			base. The original added the base's y to z and its j to k (here and
+			in the 3-marker case below; Halo PC 1.0.10 has it too), so a glow's
+			middle points sat at the wrong height. Inspired by OpenCE #959 */
 			traversal_points[1].x = (traversal_points[3].x - traversal_points[0].x) * 0.25f + traversal_points[0].x;
 			traversal_points[1].y = (traversal_points[3].y - traversal_points[0].y) * 0.25f + traversal_points[0].y;
-			traversal_points[1].z = (traversal_points[3].z - traversal_points[0].z) * 0.25f + traversal_points[0].y;
+			traversal_points[1].z = (traversal_points[3].z - traversal_points[0].z) * 0.25f + traversal_points[0].z;
 			traversal_points[2].x = (traversal_points[3].x - traversal_points[0].x) * 0.75f + traversal_points[0].x;
 			traversal_points[2].y = (traversal_points[3].y - traversal_points[0].y) * 0.75f + traversal_points[0].y;
-			traversal_points[2].z = (traversal_points[3].z - traversal_points[0].z) * 0.75f + traversal_points[0].y;
+			traversal_points[2].z = (traversal_points[3].z - traversal_points[0].z) * 0.75f + traversal_points[0].z;
 
 			ups[1].i = (ups[3].i - ups[0].i) * 0.25f + ups[0].i;
 			ups[1].j = (ups[3].j - ups[0].j) * 0.25f + ups[0].j;
-			ups[1].k = (ups[3].k - ups[0].k) * 0.25f + ups[0].j;
+			ups[1].k = (ups[3].k - ups[0].k) * 0.25f + ups[0].k;
 			ups[2].i = (ups[3].i - ups[0].i) * 0.75f + ups[0].i;
 			ups[2].j = (ups[3].j - ups[0].j) * 0.75f + ups[0].j;
-			ups[2].k = (ups[3].k - ups[0].k) * 0.75f + ups[0].j;
+			ups[2].k = (ups[3].k - ups[0].k) * 0.75f + ups[0].k;
 			sides[1].i = (sides[3].i - sides[0].i) * 0.25f + sides[0].i;
 			sides[1].j = (sides[3].j - sides[0].j) * 0.25f + sides[0].j;
 			sides[1].k = (sides[3].k - sides[0].k) * 0.25f + sides[0].k;
@@ -912,11 +964,11 @@ static void get_particle_world_position(
 
 					traversal_points[2].x = (traversal_points[3].x - traversal_points[1].x) * 0.5f + traversal_points[1].x;
 					traversal_points[2].y = (traversal_points[3].y - traversal_points[1].y) * 0.5f + traversal_points[1].y;
-					traversal_points[2].z = (traversal_points[3].z - traversal_points[1].z) * 0.5f + traversal_points[1].y;
+					traversal_points[2].z = (traversal_points[3].z - traversal_points[1].z) * 0.5f + traversal_points[1].z;
 
 					ups[2].i = (ups[3].i - ups[1].i) * 0.5f + ups[1].i;
 					ups[2].j = (ups[3].j - ups[1].j) * 0.5f + ups[1].j;
-					ups[2].k = (ups[3].k - ups[1].k) * 0.5f + ups[1].j;
+					ups[2].k = (ups[3].k - ups[1].k) * 0.5f + ups[1].k;
 					sides[2].i = (sides[3].i - sides[1].i) * 0.5f + sides[1].i;
 					sides[2].j = (sides[3].j - sides[1].j) * 0.5f + sides[1].j;
 					sides[2].k = (sides[3].k - sides[1].k) * 0.5f + sides[1].k;
@@ -934,11 +986,11 @@ static void get_particle_world_position(
 
 					traversal_points[1].x = (traversal_points[2].x - traversal_points[0].x) * 0.5f + traversal_points[0].x;
 					traversal_points[1].y = (traversal_points[2].y - traversal_points[0].y) * 0.5f + traversal_points[0].y;
-					traversal_points[1].z = (traversal_points[2].z - traversal_points[0].z) * 0.5f + traversal_points[0].y;
+					traversal_points[1].z = (traversal_points[2].z - traversal_points[0].z) * 0.5f + traversal_points[0].z;
 
 					ups[1].i = (ups[2].i - ups[0].i) * 0.5f + ups[0].i;
 					ups[1].j = (ups[2].j - ups[0].j) * 0.5f + ups[0].j;
-					ups[1].k = (ups[2].k - ups[0].k) * 0.5f + ups[0].j;
+					ups[1].k = (ups[2].k - ups[0].k) * 0.5f + ups[0].k;
 					sides[1].i = (sides[2].i - sides[0].i) * 0.5f + sides[0].i;
 					sides[1].j = (sides[2].j - sides[0].j) * 0.5f + sides[0].j;
 					sides[1].k = (sides[2].k - sides[0].k) * 0.5f + sides[0].k;
@@ -952,8 +1004,8 @@ static void get_particle_world_position(
 		default:
 			for (marker_index = 0; marker_index < glow->number_of_markers - 1; marker_index++)
 			{
-				if (glow->marker_time_index[marker_index] <= particle->t &&
-					particle->t <= glow->marker_time_index[marker_index + 1])
+				if (glow->marker_time_index[marker_index] <= t &&
+					t <= glow->marker_time_index[marker_index + 1])
 				{
 					break;
 				}
@@ -1004,7 +1056,7 @@ static void get_particle_world_position(
 		traversal_time_indices[1],
 		traversal_time_indices[2],
 		traversal_time_indices[3],
-		particle->t);
+		t);
 	nonuniform_cubic_spline_vector3d(
 		&up,
 		&ups[0],
@@ -1015,7 +1067,7 @@ static void get_particle_world_position(
 		traversal_time_indices[1],
 		traversal_time_indices[2],
 		traversal_time_indices[3],
-		particle->t);
+		t);
 	nonuniform_cubic_spline_vector3d(
 		&side,
 		&sides[0],
@@ -1026,13 +1078,13 @@ static void get_particle_world_position(
 		traversal_time_indices[1],
 		traversal_time_indices[2],
 		traversal_time_indices[3],
-		particle->t);
+		t);
 
 	particle->position.x = position.i;
 	particle->position.y = position.j;
 	particle->position.z = position.k;
 
-	angle = rotation_per_unit_t * particle->t + particle->initial_angle;
+	angle = rotation_per_unit_t * t + particle->initial_angle;
 	particle->position.x = (side.i * (real)cos(angle) + up.i * (real)sin(angle)) * particle->distance_to_object + particle->position.x;
 	particle->position.y = (side.j * (real)cos(angle) + up.j * (real)sin(angle)) * particle->distance_to_object + particle->position.y;
 	particle->position.z = (side.k * (real)cos(angle) + up.k * (real)sin(angle)) * particle->distance_to_object + particle->position.z;

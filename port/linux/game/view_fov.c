@@ -1,6 +1,13 @@
 /*
 VIEW_FOV.C
 
+(port, this fork: OpenCE's display.fov and display.viewmodel_fov are
+left out, ChupathingyCE's display.field_of_view and its kin, main.c, in
+their place: the view and the weapon's projection here stay the game's own;
+OpenCE's display.reticle_scale is ChupathingyCE's, the size main.c's
+first_person_reticle_scale gives, so render_reticle_scale here is the view's
+own scale only)
+
 The first-person view's field of view (display.fov, display.viewmodel_fov)
 and whether the weapon is drawn (display.viewmodel_visible), the local
 render view only: the observer, its transitions and what the network sends
@@ -61,7 +68,7 @@ static real render_fov_adjust(short local_player_index, real native_vertical_fie
 
 	if (!initialized || read_at != changes)
 	{
-		double degrees = config_real("display.fov");
+		double degrees = 0.0 /* (port, this fork: display.fov is not a setting here; ChupathingyCE's field of view is, main.c) */;
 
 		initialized = TRUE;
 		read_at = changes;
@@ -168,6 +175,15 @@ real render_fov_reticle_scale(short local_player_index)
 	return reticle_scales[local_player_index];
 }
 
+/* (this fork: OpenCE's own reticle size, display.reticle_scale at 0.25-4 and
+0 following the view, is left out: the setting is ChupathingyCE's multiple,
+already applied in first person by main.c's first_person_reticle_scale, so
+applying it here as well would scale the reticle twice) */
+real render_reticle_scale(short local_player_index)
+{
+	return render_fov_reticle_scale(local_player_index);
+}
+
 /* ---------- the first-person weapon's */
 
 /* how deep the weapon's passes nest, and whether the outermost changed the
@@ -186,7 +202,7 @@ static real viewmodel_vertical(void)
 
 	if (!initialized || read_at != changes)
 	{
-		double degrees = config_real("display.viewmodel_fov");
+		double degrees = 0.0 /* (port, this fork: display.viewmodel_fov is not a setting here; ChupathingyCE's field of view is, main.c) */;
 
 		angle = degrees >= 20.0 && degrees <= 150.0 ?
 			(real)(2.0 * atan(tan(degrees * _pi / 360.0) * (9.0 / 16.0))) : 0.0f;
@@ -260,23 +276,6 @@ boolean viewmodel_is_visible(void)
 	if (!initialized || read_at != changes)
 	{
 		visible = config_boolean("display.viewmodel_visible") != 0;
-		initialized = TRUE;
-		read_at = changes;
-	}
-	return visible;
-}
-
-/* ---------- whether the energy shield's flare is drawn on the arms */
-
-boolean viewmodel_shield_is_visible(void)
-{
-	static boolean initialized, visible;
-	static unsigned long read_at;
-	unsigned long changes = config_changes();
-
-	if (!initialized || read_at != changes)
-	{
-		visible = config_boolean("display.viewmodel_shield") != 0;
 		initialized = TRUE;
 		read_at = changes;
 	}

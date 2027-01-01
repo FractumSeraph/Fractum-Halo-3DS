@@ -280,7 +280,7 @@ void light_volume_render(
 			real parallel_factor;
 			boolean on_the_viewmodel; /* port: (light_volume_marker) */
 
-			on_the_viewmodel = light_volume_marker(object_index, definition->attachment_marker, &marker);
+			on_the_viewmodel = light_volume_marker(object_index, definition->attachment_marker, &marker); HALO2(extern boolean h2_scripts_level(void); if (h2_scripts_level_fast() && marker.matrix.scale > 0.f && marker.matrix.scale < 0.999f) { light_volume_globals.frame_storage = *frame; light_volume_globals.frame_storage.offset_from_marker *= marker.matrix.scale; light_volume_globals.frame_storage.length *= marker.matrix.scale; light_volume_globals.frame_storage.radius_hither *= marker.matrix.scale; light_volume_globals.frame_storage.radius_yon *= marker.matrix.scale; frame = &light_volume_globals.frame_storage; })
 			brightness = 1.f;
 			vector_from_points3d(&render.camera.position, &marker.matrix.position, &eye_to_marker_vector);
 			parallel_factor = ABS(dot_product3d(&render.camera.forward, &marker.matrix.forward));
@@ -329,6 +329,9 @@ void light_volume_render(
 					csstrcmp(definition->attachment_marker, "flashlight") != 0;
 #endif
 
+				/* port: (display.hdr: a light's volume is light, as a plasma
+				bolt's: port/linux/src/xgpu_tone_map.h) */
+				halo_hdr_draw_kind(HALO_HDR_KIND_LIGHT);
 				pass_count = on_the_gun ? 2 : 1;
 				for (pass = 0; pass < pass_count; pass++)
 				{
@@ -387,6 +390,7 @@ void light_volume_render(
 				}
 				if (on_the_gun)
 					rasterizer_set_stencil_mode(stencil_mode);
+				halo_hdr_draw_kind(HALO_HDR_KIND_NONE); /* port: (drawn) */
 			}
 		}
 	}

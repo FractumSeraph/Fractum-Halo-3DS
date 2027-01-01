@@ -29,6 +29,9 @@ struct network_advertised_game_summary
 	boolean dedicated;
 	word version;
 	byte kind;
+	/* port: the host's machine identifier (its XNADDR's abEnet), whose
+	internet play peer (p2p.c) tells a game over the tunnel from the LAN's */
+	byte machine_identifier[6];
 };
 
 struct network_advertised_game;
@@ -57,6 +60,9 @@ boolean network_game_client_join_first_available_game(
 boolean network_game_client_has_local_player(
 	struct network_game_client *client,
 	short local_player_index);
+/* port: the lobby's status on this connection: its join offered version
+46's lobby bit (network_map_vote.c reads the ballot's level names) */
+boolean network_game_client_lobby_status_enabled(void);
 boolean network_game_client_split_teams(void);
 boolean network_game_client_set_team(
 	char team_index);
@@ -66,17 +72,11 @@ boolean network_game_client_set_team(
 boolean network_game_client_advertised_game_in_progress(
 	struct network_game_client *client,
 	struct network_advertised_game const *game);
-/* port: the advertised game's kind (port/linux/game/game_modes.h's
-game_modes_kind) */
-byte network_game_client_advertised_game_kind(
+/* port: whether the advertised game is of this copy's title (titles.h): the
+System Link lists show those alone */
+boolean network_game_client_advertised_game_own_title(
 	struct network_game_client *client,
 	struct network_advertised_game const *game);
-#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
-/* port: whether the advertised game is an OpenCE dedicated server's (a label) */
-boolean network_game_client_advertised_game_opence_server(
-	struct network_game_client *client,
-	struct network_advertised_game const *game);
-#endif
 boolean network_game_client_advertised_game_compatible(
 	struct network_game_client *client,
 	struct network_advertised_game const *game,
@@ -87,7 +87,7 @@ screen shows the player */
 char const *network_game_client_refusal(void);
 #ifdef HALO_GAME_BROWSER
 /* the advertisement of the game an invite's host advertises (the game
-list's probe, server/src/probe.c) */
+list's probe, port/common/server/host/probe.c) */
 struct network_invite_advertisement
 {
 	/* (NETWORK_GAME_NAME_LENGTH's 16) */
@@ -116,11 +116,29 @@ network_game_client_join_invite_host joins it again by */
 void network_game_client_joined_host_identifier(
 	char *text,
 	long size);
+/* the address (IPv4, first byte highest; 0 for none) and port the game
+last joined was joined at: an invite's tunnel's address for an internet
+play host's, the host's own for one joined by its address
+(browser_client_report's key of a game joined without an invite) */
+void network_game_client_joined_host_address(
+	unsigned long *address,
+	unsigned short *port);
 /* 1: the game the invite's host advertises through the tunnel, written to
 advertisement; 0: not advertised yet; -1: not an invite */
 long network_game_client_invite_host_advertisement(
 	char const *invite,
 	struct network_invite_advertisement *advertisement);
+/* the roster preview of the game under way the invite's host advertises,
+from the host (an OpenCE host of 46, or one of ours, that says it answers
+previews): asked for while this is called each frame, written to roster;
+FALSE while none is known (opence_wire.h) */
+struct opence_wire_preview_roster;
+boolean network_game_client_invite_host_preview(
+	char const *invite,
+	struct opence_wire_preview_roster *roster);
+/* ... of the first game heard (the network test's) */
+boolean network_game_client_first_game_preview(
+	struct opence_wire_preview_roster *roster);
 /* a game of the game list (network.browser_url) picked: joins its invite,
 TRUE; FALSE for any other game (network_client_manager.c) */
 boolean network_game_client_browser_join(
@@ -140,6 +158,26 @@ boolean network_game_client_advertised_game_dedicated(
 boolean network_game_client_port_advertised_game_summary(
 	long index,
 	struct network_advertised_game_summary *summary);
+#ifdef HALO_GAME_BROWSER
+/* port: Direct IP (port/linux/game/direct_join.c): the game of the host at
+address (first byte highest), joined as the system link list joins it once
+its advertisement is heard, else, with direct, the host at that address and
+port without it; TRUE once the join is under way */
+boolean network_game_client_join_address(
+	unsigned long address,
+	word port,
+	boolean direct);
+/* ... whether that host's advertisement was heard */
+boolean network_game_client_address_advertised(
+	unsigned long address);
+/* ... the system link search also sent there (address 0: nowhere) */
+void network_game_client_search_address(
+	unsigned long address,
+	word port);
+/* ... where the advertisement about to be taken came from */
+void network_game_client_note_advertisement_source(
+	struct transport_address const *source_address);
+#endif
 boolean network_game_client_initiate_join_game(
 	struct network_game_client *client,
 	struct network_advertised_game *game,
@@ -177,6 +215,14 @@ boolean network_game_client_idle(
 boolean network_game_client_add_player(
 	struct network_game_client *client,
 	short local_player_index);
+/* port: a player of this machine's that no profile of its own names (the
+dedicated server's Custom Edition players: port/common/server/host/server_ce.c), asked
+for as network_game_client_add_player asks */
+boolean network_game_client_add_named_player(
+	struct network_game_client *client,
+	short local_player_index,
+	wchar_t const *name,
+	short primary_color_index);
 boolean network_game_client_address_matches_server(
 	struct network_game_client *client,
 	struct transport_address *address);
@@ -251,6 +297,14 @@ game takes: any map file name Halo PC takes, no path out of the maps folder */
 boolean network_game_client_map_name_is_valid(
 	char const *map_name,
 	long size);
+/* port: while this machine plays in a host's game, milliseconds since the
+host was last heard; NONE otherwise (the ping meter, latency_meter.c) */
+long network_game_client_silent_milliseconds(
+	void);
+/* port: whether the game just left was a Delta match's, closed by its server
+after the game (taken once): its end, said by no error (main.c) */
+boolean network_game_client_match_end_take(
+	void);
 
 /* ---------- globals */
 

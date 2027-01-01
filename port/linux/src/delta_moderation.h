@@ -1,9 +1,9 @@
 /*
 DELTA_MODERATION.H
 
-Delta Peer's moderation, as the game sees it (docs/delta.md, Moderation;
+Delta Peer's moderation, as the game sees it (docs/delta/peer.md, Moderation;
 delta_peer_game.c): plain types only, so the dedicated server's units
-(server/src) and the game's screens both call it.
+(port/linux/host) and the game's screens both call it.
 
 The host's side is the dedicated server's: it gives its moderation
 (struct delta_peer_moderation_host, delta_peer.h) and Delta Peer offers
@@ -50,6 +50,9 @@ struct delta_peer_game_moderation
 	int role;
 	unsigned int permissions;
 	unsigned int ban_minutes;
+	/* MOD_STATE's DELTA_WIRE_MOD_STATE_*: the host takes lock and unlock,
+	and whether joins are locked now (0 from an older host) */
+	int actions;
 	/* the last action's result, and how many have come */
 	delta_u32 result_count;
 	int result_ok;

@@ -58,6 +58,13 @@ void cinematic_start(
 	void);
 boolean cinematic_can_be_skipped(
 	void);
+/* port: a skippable cutscene's checkpoint held (cinematics.c) */
+boolean cinematic_port_skip_holds_saves(
+	void);
+void cinematic_port_skip_note_saved(
+	void);
+void cinematic_port_skip_note_loaded(
+	void);
 void cinematic_show_letterbox(
 	boolean show);
 void cinematic_force_title(
@@ -76,8 +83,17 @@ void cinematic_render(
 void draw_quad(
 	rectangle2d *rectangle,
 	pixel32 color);
+/* port: the lobby's horizontal and vertical fades */
+void draw_gradient_quad(rectangle2d const *rectangle, pixel32 start, pixel32 end, boolean vertical);
+/* port: a display pixel can cover a fraction of a menu unit */
+void draw_screen_quad(real_rectangle2d const *rectangle, pixel32 start, pixel32 end, boolean vertical);
 void cinematic_set_title(
 	unsigned short title_index);
+boolean cinematic_title_get_times(
+	short title_index,
+	real *fade_in_time,
+	real *up_time,
+	real *fade_out_time);
 
 /* ---------- globals */
 

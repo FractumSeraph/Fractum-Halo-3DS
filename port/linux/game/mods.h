@@ -2,7 +2,7 @@
 MODS.H
 
 The mods' tags played over a map's (mods.c), and the files they come from
-(port/linux/src/port_mods.c).
+(port/common/content/host/port_mods.c).
 */
 
 #ifndef __MODS_H
@@ -40,9 +40,11 @@ long port_mods_scan(void);
 unsigned long port_mods_scans(void);
 long port_mods_played(void);
 long port_mods_file_find(char const *tag_file, char const *map_name);
+long port_mods_file_sibling(long file, const char *extension);
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2]);
 int port_mods_file_read(long file, unsigned long offset, void *buffer, unsigned long size);
 long port_mods_file_order(long file);
+int port_mods_file_flag_team_permutations(long file);
 char const *port_mods_file_mod(long file);
 char const *port_mods_file_path(long file);
 long port_mods_count(void);
@@ -86,8 +88,7 @@ byte *mods_tag_file_read(long file, unsigned long *size, char const **reason);
 boolean mods_memory_take(unsigned long size);
 void mods_memory_give(unsigned long size);
 unsigned long mods_memory_left(void);
-/* the map loaded's name ("a10"), and whether its tags are loaded */
-char const *mods_map_name(void);
+/* whether the map loaded's tags are loaded */
 boolean mods_map_loaded(void);
 /* (this fork's) the memory a group's tags made that the map's tags name (a
 block's elements, a tag data's bytes), listed as it is played and no longer
@@ -123,6 +124,11 @@ boolean mod_bitmaps_contain(struct bitmap_data const *bitmap);
 its channels in, as Halo PC does where it draws it: 1 a model shader's
 multipurpose map's, 2 a HUD meter's; 0 the game's (and any other bitmap's) */
 short mod_bitmaps_channel_order(struct bitmap_data const *bitmap);
+/* The map's bitmap flags before an active mod replaced them. */
+unsigned short mod_bitmaps_map_flags(long tag_index);
+/* The current picture of a resident first bitmap at a guest virtual address. */
+long mod_bitmaps_hires_file_at(void const *pixels);
+boolean mod_bitmaps_have_flag_teams(long tag_index);
 
 /* ---------- prototypes/MOD_STRINGS.C */
 

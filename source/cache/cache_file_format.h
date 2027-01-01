@@ -4,16 +4,7 @@ cache reader (port/n3ds/include/cache_reader.h). */
 #ifndef HALO_CACHE_FILE_FORMAT_H
 #define HALO_CACHE_FILE_FORMAT_H
 
-struct cache_file_tag_instance
-{
-	long group_tag;
-	long parent_group_tags[2];
-	long tag_index;
-	/* read from the cache file: Xbox addresses */
-	XPTR(char) name;
-	XPTR(void) base_address;
-	unsigned long unused[2];
-};
+#include "tag_files/tag_groups.h" /* (struct cache_file_tag_instance) */
 
 struct cache_file_tag_header
 {
@@ -41,19 +32,17 @@ struct cache_file_structure_bsp_header
 };
 
 #ifdef HALO_CUSTOM_EDITION
-/* port: Custom Edition maps (Halo PC's): their version, their tag cache
-(platform.h), and their tag header, which has the models' vertices and
-indices in one block of the file rather than Direct3D buffers */
-#define CACHE_FILE_CE_VERSION 609
-/* (and Halo PC retail's, version 7: HaloMD's maps, played as <name>@md and
-read as Custom Edition's are, their stock bitmaps' and sounds' data from
-Custom Edition's resource maps, port/linux/game/ce_resources.c) */
-#define CACHE_FILE_RETAIL_VERSION 7
-#define CACHE_FILE_VERSION_IS_PC(version) \
-	((version) == CACHE_FILE_CE_VERSION || (version) == CACHE_FILE_RETAIL_VERSION)
-#define CE_TAG_CACHE_BASE 0x40440000U
+/* (a Halo PC map's tag cache as Custom Edition has it, which the 3DS's loader
+also goes by: port/n3ds/src/engine_ce_cache.inl) */
+#include "../../port/linux/game/content_map_header.h"
+#ifdef HALO_N3DS
+#define CE_TAG_CACHE_BASE CONTENT_MAP_TAG_BASE_HALO_PC
 #define CE_TAG_CACHE_SIZE 0x01700000U
+#define CACHE_FILE_VERSION_IS_PC(version) content_map_version_is_halo_pc((uint32_t)(version))
+#endif
 
+/* port: a Custom Edition map's (Halo PC's) tag header, which has the models'
+vertices and indices in one block of the file rather than Direct3D buffers */
 struct cache_file_ce_tag_header
 {
 	XPTR(struct cache_file_tag_instance) tag_instances;
@@ -67,9 +56,6 @@ struct cache_file_ce_tag_header
 	long model_data_size;
 	unsigned long signature;
 };
-
-/* (whether the map being loaded, or loaded, is one: tag_groups.c) */
-extern boolean cache_file_is_ce;
 
 #endif
 

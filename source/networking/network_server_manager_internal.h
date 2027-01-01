@@ -42,12 +42,22 @@ boolean network_game_server_game_is_loading(
 /* joining a distributed game in progress (network_server_manager.c) */
 boolean network_game_server_accepts_late_joins(
 	struct network_game_server *server);
+/* port: (Shadowrun) a log line when the game's capacity or its open state
+changes (network_server_manager.c) */
+void network_game_server_capacity_log(
+	struct network_game_server *server);
 boolean network_game_server_client_machine_is_loaded(
 	struct network_game_server *server,
 	struct network_game_server_client_machine *machine);
 void network_game_server_late_joiner_loaded(
 	struct network_game_server *server,
 	struct network_game_server_client_machine *machine);
+/* a player of a machine joining the game in progress, still in its pregame
+screen, changes their settings; FALSE if the machine is not such a one */
+boolean network_game_server_late_joiner_player_settings(
+	struct network_game_server *server,
+	struct network_game_server_client_machine *machine,
+	struct network_player const *player);
 /* the machine was heard from (its timeout, network_server_manager.c) */
 void network_game_server_client_machine_heard(
 	struct network_game_server *server,
@@ -130,6 +140,19 @@ struct network_game_server_client_machine *network_game_server_get_client_machin
 struct network_game_server_client_machine *network_game_server_get_client_machine_at_address(
 	struct network_game_server *server,
 	unsigned long address);
+struct network_game_server_client_machine *network_game_server_get_client_machine_at_datagram_source(
+	struct network_game_server *server,
+	unsigned long address,
+	word port);
+boolean network_game_server_datagram_update_in_band(
+	struct network_game_server *server,
+	struct network_game_server_client_machine *machine,
+	unsigned long update_number);
+struct network_game_server_client_machine *network_game_server_take_datagram_port(
+	struct network_game_server *server,
+	unsigned long address,
+	word port,
+	unsigned long update_number);
 void network_game_server_note_datagram_port(
 	struct network_game_server *server,
 	struct network_game_server_client_machine *client_machine,

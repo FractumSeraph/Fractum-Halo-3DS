@@ -61,6 +61,24 @@ real point_physics_definition_get_mass(
 	return definition->runtime_mass_over_radius_cubed * radius * radius * radius;
 }
 
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+/* (port) point_physics_update, its point named by a key (point_leaf_cache.h:
+a particle's or contrail point's datum) for the collision test, whose leaf or
+cell may be known already (point_leaf_cache.c); NONE: none */
+unsigned long point_physics_update_keyed(
+	long key,
+	unsigned long flags,
+	struct point_physics_definition const *definition,
+	struct location *location,
+	short force_weather_palette_index,
+	real_point3d *position,
+	real_vector3d *translational_velocity,
+	real_vector3d const *translational_force,
+	real_vector3d *collision_normal,
+	short *collision_material_type,
+	real radius,
+	real dt)
+#else
 unsigned long point_physics_update(
 	unsigned long flags,
 	struct point_physics_definition const *definition,
@@ -73,8 +91,9 @@ unsigned long point_physics_update(
 	short *collision_material_type,
 	real radius,
 	real dt)
+#endif
 {
-	unsigned long result = 0;
+	unsigned long result = 0; HALO2(if (__extension__ ({ boolean halo2_mode_active(void); halo2_mode_active(); }) && (position->x != position->x || position->y != position->y || position->z != position->z || translational_velocity->i != translational_velocity->i || translational_velocity->j != translational_velocity->j || translational_velocity->k != translational_velocity->k)) { static long halo2_nan_points; if (halo2_nan_points++ < 4) platform_log("h2 point physics: a point not a number let go (%ld)", halo2_nan_points); return 0; })
 
 	match_assert_valid_real_point3d("c:\\halo\\SOURCE\\physics\\point_physics.c", 185, position);
 	match_assert_valid_real_vector3d("c:\\halo\\SOURCE\\physics\\point_physics.c", 186, translational_velocity);
@@ -188,7 +207,11 @@ unsigned long point_physics_update(
 			delta.j = translational_velocity->j * dt;
 			delta.k = translational_velocity->k * dt;
 
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+			if (!collision_test_vector_keyed(collision_flags, position, &delta, NONE, &collision, key))
+#else
 			if (!collision_test_vector(collision_flags, position, &delta, NONE, &collision))
+#endif
 			{
 				if (collision.location.leaf_index != NONE)
 				{
@@ -249,6 +272,25 @@ unsigned long point_physics_update(
 	return result;
 }
 
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+unsigned long point_physics_update(
+	unsigned long flags,
+	struct point_physics_definition const *definition,
+	struct location *location,
+	short force_weather_palette_index,
+	real_point3d *position,
+	real_vector3d *translational_velocity,
+	real_vector3d const *translational_force,
+	real_vector3d *collision_normal,
+	short *collision_material_type,
+	real radius,
+	real dt)
+{
+	return point_physics_update_keyed(NONE, flags, definition, location, force_weather_palette_index, position,
+		translational_velocity, translational_force, collision_normal, collision_material_type, radius, dt);
+}
+#endif
+
 struct point_physics_definition *point_physics_definition_interpolate(
 	struct point_physics_definition const *physics1,
 	struct point_physics_definition const *physics2,
@@ -290,4 +332,22 @@ static void render_debug_point_physics(
 	render_debug_point(TRUE, position, radius, color);
 
 	return;
+}
+
+/* port: the point physics of a definition, or for NONE (a particle, flag or
+antenna whose tag names none) zeros: what tag_get gave for NONE, the empty
+tag's data, without zeroing its 64 KB on every call, which a particle's
+update and its creation each made. Any other index as before */
+struct point_physics_definition *point_physics_definition_get_or_zero(
+	long index)
+{
+	static struct point_physics_definition none;
+
+	if (index == NONE)
+	{
+		csmemset(&none, 0, sizeof(none));
+		return &none;
+	}
+
+	return (struct point_physics_definition *)tag_get(POINT_PHYSICS_DEFINITION_TAG, index);
 }

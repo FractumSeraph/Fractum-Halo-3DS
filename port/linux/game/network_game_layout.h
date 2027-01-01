@@ -3,11 +3,12 @@ NETWORK_GAME_LAYOUT.H
 
 The game settings record (struct network_game, source/networking/
 network_game_manager.h) between the PC builds' layout (128 machines, 128
-players: 13,136 bytes since network version 35, 13,120 before) and the
-console's (16 and 16: 1,936 bytes, 1,920 before), byte for byte
-(docs/cross-play.md). The record is slot-indexed: machines[i] is the
-machine in slot i (its machine_index, i, or NONE), players[i] the player in
-slot i (player_list_index i, or NONE). Folding to fewer slots is exact only
+players: 13,200 bytes since network version 42 (the MCC digests after the
+local data), 13,136 from 35, 13,120 before) and the console's (16 and 16:
+1,936 bytes, 1,920 before), byte for byte. The record is slot-indexed:
+machines[i] is the machine in slot i (its machine_index, i, or NONE),
+players[i] the player in slot i (player_list_index i, or NONE). Folding
+to fewer slots is exact only
 while every used slot, and every index a used entry names, fits; else it
 fails and nothing is guessed. Widening fills the new slots as the game
 leaves an empty one (network_game_invalidate_player).
@@ -19,7 +20,7 @@ folds them the same way, field by field.
 Plain C on bytes, little-endian, built on the host too (port/xbox/tests).
 A build with the console's limits (HALO_PORT_CONSOLE_LIMITS) folds what a
 PC host sends with these (network_client_message_handler.c,
-game_engine_slayer.c).
+game_engine.c's game_engine_network_state_fold).
 */
 
 #ifndef __NETWORK_GAME_LAYOUT_H
@@ -84,7 +85,8 @@ error leaves to unspecified. */
 int network_game_layout_convert(const unsigned char *from, int from_machines, int from_players,
 	unsigned char *to, int to_machines, int to_players, int *clamped);
 
-/* ... and the same, a player who names a machine past to_machines that has
+/* ... and the same, a machine in a slot past to_machines (its entry moved
+into that slot) and a player who names a machine past to_machines that has
 no entry in the record given a free machine index of to's, the highest
 first, the one kept gave it before while it is still free; kept (may be
 NULL) is updated */

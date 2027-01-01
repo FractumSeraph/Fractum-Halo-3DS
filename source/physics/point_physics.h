@@ -51,8 +51,10 @@ enum
 
 /* ---------- macros */
 
-#define point_physics_definition_get(index) \
-	((struct point_physics_definition *)tag_get(POINT_PHYSICS_DEFINITION_TAG, (index)))
+/* port: a definition with no point physics (NONE) reads zeros, as the
+empty tag's data gave it, without that data's 64 KB zeroed on each call
+(point_physics.c) */
+#define point_physics_definition_get(index) point_physics_definition_get_or_zero(index)
 
 /* ---------- structures */
 
@@ -75,6 +77,9 @@ typedef char point_physics_definition_size_assert[
 	sizeof(struct point_physics_definition) == 0x40 ? 1 : -1];
 
 /* ---------- prototypes/POINT_PHYSICS.C */
+
+struct point_physics_definition *point_physics_definition_get_or_zero(
+	long index);
 
 void point_physics_initialize_for_new_map(
 	void);
@@ -102,6 +107,22 @@ unsigned long point_physics_update(
 	short *collision_material_type,
 	real radius,
 	real dt);
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+/* (port) the same, the point named by a key (point_leaf_cache.h; NONE: none) */
+unsigned long point_physics_update_keyed(
+	long key,
+	unsigned long flags,
+	struct point_physics_definition const *definition,
+	struct location *location,
+	short force_weather_palette_index,
+	real_point3d *position,
+	real_vector3d *translational_velocity,
+	real_vector3d const *translational_force,
+	real_vector3d *collision_normal,
+	short *collision_material_type,
+	real radius,
+	real dt);
+#endif
 
 /* ---------- globals */
 

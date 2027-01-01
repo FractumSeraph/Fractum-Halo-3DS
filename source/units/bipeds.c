@@ -250,6 +250,7 @@ symbols in this file:
 #include "game/cheats.h"
 #include "game/game.h"
 #include "game/game_engine.h"
+#include "game/game_modes.h" /* port: the game modes layer (docs/modes.md) */
 #include "game/game_globals.h"
 #include "game/player_rumble.h"
 #include "game/players.h"
@@ -264,6 +265,7 @@ symbols in this file:
 #include "units/bipeds.h"
 #include "units/vehicle_definitions.h"
 #include "units/vehicles.h"
+#include "vehicle_riding_bipeds.h" /* port: port/linux/game/vehicle_riding_bipeds.c */
 #include "physics/breakable_surfaces.h"
 #include "physics/collision_bsp.h"
 #include "physics/collision_bsp_definitions.h"
@@ -277,15 +279,33 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "structures/structure_bsp_definitions.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "mcc_seats.h" /* port: port/common/mcc/game/mcc_seats.c */
+#include "opensauce_units.h" /* port: port/common/modes/opensauce/game/opensauce_units.c */
+#include "mcc_script_effects.h" /* port: MCC campaign effects and host-owned possession */
+#include "mcc_movement.h" /* port: MCC weapon-authored movement penalties */
+#include "stubbs_mode.h" /* port: port/linux/game/stubbs_mode.c */
+#include "stubbs_player.h" /* port: port/linux/game/stubbs_player.c */
+#include "halo_perf_log.h" /* port: console.perf_log */
+#include "opensauce.h" /* port: port/common/modes/opensauce/game/opensauce_map.c */
+#include "shadowrun_abilities.h" /* port: port/common/modes/shadowrun/game/shadowrun_abilities.c */
+#include "shadowrun_grapple.h" /* port: port/common/modes/shadowrun/game/shadowrun_grapple.c */
 
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
 boolean network_objects_may_delete(long object_index);
+/* port: port/linux/game/network_distributed.c's (riders leave a vehicle on
+the ground whose up is below it: 0 but in a network game whose version's
+layout says another) */
+real network_distributed_rider_ejection_up(void);
+HALO2(int h2_vehicle_physics_rider_turnover(long vehicle_index);)
 
 /* port: an unarmed player's melee's length, in ticks (a weapon's is about
 this: its first person melee animation, sped up a quarter); a Bomb game
 type's only (ChupathingyCE's grifball: Open Pitch) */
 #define UNARMED_MELEE_TICKS 16
+
+/* port/linux/game/network_distributed.c's (this fork) */
+boolean network_distributed_rules_at_least(unsigned long version);
 
 /* ---------- constants */
 
@@ -310,32 +330,6 @@ enum
 	biped_state_moving,
 	biped_state_unknown,
 	NUMBER_OF_BIPED_STATES,
-};
-
-enum
-{
-	_biped_physics_in_airborne_bit = 0,
-	_biped_physics_in_slipping_bit,
-	_biped_physics_in_crouched_bit,
-	_biped_physics_in_trying_to_stand_bit,
-	_biped_physics_in_flying_bit,
-	_biped_physics_in_absolute_movement_bit,
-	_biped_physics_in_no_collision_bit,
-	_biped_physics_in_dead_bit,
-	_biped_physics_in_pass_through_bipeds_bit,
-	_biped_physics_in_climb_anything_bit,
-	/* port: a player's, in a co-op game without player collisions: the other
-	players' bipeds are not in its way (network_coop_player_collisions) */
-	_biped_physics_in_pass_through_players_bit,
-};
-
-enum
-{
-	_biped_physics_out_airborne_bit = 0,
-	_biped_physics_out_slipping_bit,
-	_biped_physics_out_cannot_stand_bit,
-	_biped_physics_out_splatter_bit,
-	_biped_physics_out_volatile_collision_bit,
 };
 
 enum
@@ -394,46 +388,6 @@ struct game_globals_falling_damage
 	real runtime_maximum_falling_velocity;
 	real runtime_minimum_damage_velocity;
 	real runtime_maximum_damage_velocity;
-};
-
-struct biped_physics
-{
-	long biped_index;
-	word in_flags;
-	word pad6;
-	real_point3d position;
-	real_vector3d forward;
-	real_vector3d aiming;
-	real_vector3d velocity;
-	real crouch_velocity;
-	real_vector3d movement_desired;
-	real movement_penalty;
-	real acceleration_maximum;
-	real airborne_acceleration_maximum;
-	real height;
-	real width;
-	real ground_tangential_velocity_max;
-	real ground_tangential_angle;
-	real minimum_normal_k;
-	real downhill_k0;
-	real downhill_k1;
-	real downhill_velocity_scale;
-	real uphill_k0;
-	real uphill_k1;
-	real uphill_velocity_scale;
-	real_plane3d ground_plane;
-	long existing_support_surface_index;
-	real gravity;
-	long bumped_object_index;
-	long elevator_object_index;
-	word out_flags;
-	word padA2;
-	long support_surface_index;
-	long stick_surface_index;
-	real_point3d new_position;
-	real_vector3d new_velocity;
-	real landing_velocity;
-	real collision_velocity;
 };
 
 struct animation_frame_info_dx_dy
@@ -535,6 +489,11 @@ static void biped_snap_facing(
 
 boolean debug_biped_physics = FALSE;
 boolean debug_biped_skip_update = FALSE;
+/* port: TRUE while a Custom Edition server's correction runs our biped's
+ticks again (port/linux/game/ce_replay.c): its movement only, none of what
+it did to the world (footsteps, falling damage, bumps, melee), as the
+retail Custom Edition client's replay does */
+boolean biped_replaying = FALSE;
 boolean debug_biped_skip_collision = FALSE;
 boolean debug_biped_limp_body_disable = FALSE;
 boolean rider_ejection = TRUE;
@@ -608,6 +567,9 @@ void bipeds_initialize(
 void bipeds_initialize_for_new_map(
 	void)
 {
+	/* port: (no biped exists yet: the settings only) */
+	vehicle_riding_latch();
+
 	return;
 }
 
@@ -648,6 +610,9 @@ void biped_reset(
 	csmemset(&biped->biped, 0, sizeof(biped->biped));
 	biped->biped.ground_plane = depths_of_hell;
 	biped->biped.last_falling_communication_time = NONE;
+	/* port: (vehicle_riding.c) */
+	biped->biped.riding_object_index = NONE;
+	biped->biped.riding_node_index = NONE;
 
 	return;
 }
@@ -721,7 +686,7 @@ void biped_start_limp_body_physics(
 		TEST_FLAG(biped->object.flags, _object_at_rest_bit) &&
 		!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) &&
 		!TEST_FLAG(biped->biped.flags, _biped_limp_body_physics_active_bit))
-	{
+	{ HALO2({ extern void h2_render_nodes_complete(long object_index); h2_render_nodes_complete(biped_index); })
 		biped->biped.limp_body_current_relaxation_iterations = 0;
 		biped->biped.limp_body_max_relaxation_iterations =
 			(byte)biped_limp_noodle_get_max_relaxation_iterations(biped_index);
@@ -785,7 +750,9 @@ static void biped_bumped_object(
 				biped->biped.bump_ticks++;
 				if (biped->biped.bump_ticks > 3)
 				{
-					if (object->object.type == _object_type_biped && cheat.bump_possession)
+					/* port: MCC handles local/remote ownership without the local-only helper. */
+					if (!mcc_script_effects_bump(biped_index, object_index) &&
+						object->object.type == _object_type_biped && cheat.bump_possession)
 					{
 						short local_player_index = unit_get_local_player_index(biped_index);
 
@@ -816,11 +783,18 @@ static void biped_falling_damage(
 		struct game_globals_falling_damage);
 	boolean immune =
 		TEST_FLAG(biped->unit.flags, _unit_no_falling_damage_bit) ||
-		TEST_FLAG(definition->biped.flags, _biped_immune_to_falling_damage_bit);
-	real falling_velocity = biped->object.translational_velocity.k;
+		TEST_FLAG(definition->biped.flags, _biped_immune_to_falling_damage_bit); HALO2({ boolean h3_spec_no_falling_damage(void); /* port: no falling damage in Halo 3 multiplayer */ if (h3_spec_no_falling_damage()) immune = TRUE; })
+	/* port: relative to the deck while riding or falling from it (vehicle_riding.c) */
+	real falling_velocity = biped_riding_falling_velocity(biped);
 
-	if (!cheat.jetpack || biped->unit.player_index == NONE)
+	/* (port: a replay's landing hurts no one: the server's did) */
+	if (biped_replaying)
+		return;
+	HALO2({ long h2_player_physics_fall_rule(void); /* port: Halo 2's falls: no landing damage; none at all in multiplayer (h2_player_physics.c) */ long h2_falls = h2_player_physics_fall_rule(); if (h2_falls == 2) return; if (h2_falls == 1) collision_velocity = 0.0f; })
+	/* port: MCC clients predict only the effect received from the host. */
+	if (!(cheat.jetpack || mcc_script_effect_enabled(MCC_EFFECT_JETPACK)) || biped->unit.player_index == NONE)
 	{
+		HALO2({ boolean h3_spec_player_fall(long, real, boolean); /* port: a player's landing, Halo 3 campaign */ if (h3_spec_player_fall(biped_index, collision_velocity, immune)) return; })
 		if (collision_velocity > falling_damage->runtime_minimum_damage_velocity)
 		{
 #ifdef HALO_GAME_BROWSER
@@ -916,6 +890,7 @@ static void biped_start_landing(
 	real velocity_range;
 	real recovery_time;
 
+	HALO2({ boolean h3_phys_landing(long, real *); /* port: a Halo 3 player's landing (h3_spec_physics.c) */ if (h3_phys_landing(biped_index, &landing_velocity)) return; })
 	if (landing_velocity < minimum_soft_landing_velocity)
 		return;
 
@@ -937,7 +912,7 @@ static void biped_start_landing(
 		landing_type = 1;
 	}
 
-	recovery_time *= TICKS_PER_SECOND;
+	recovery_time *= TICKS_PER_SECOND; HALO2(if (h2_player_physics_level_fast()) { if (velocity_range > 0.f) { long ticks = (long)floorf(recovery_time * PIN(velocity / velocity_range, 0.f, 1.f) + 0.5f); if (ticks > 0) { biped->biped.landing = landing_type; biped->biped.landing_recovery_counter = 0; biped->biped.landing_recovery_time = (char)MIN(ticks, SCHAR_MAX); } } return; })
 	if (velocity_range > 0.f)
 	{
 		velocity /= velocity_range;
@@ -1054,8 +1029,10 @@ void biped_get_sight_position(
 			break;
 		}
 
-		sight_position->z += (1.f-crouch)*definition->biped.standing_camera_height +
-			crouch*definition->biped.crouching_camera_height;
+		/* port: (Shadowrun mode) the height scaled by the biped's size,
+		as its prototypes do (shadowrun_abilities.c) */
+		sight_position->z += ((1.f-crouch)*definition->biped.standing_camera_height +
+			crouch*definition->biped.crouching_camera_height) * shadowrun_abilities_camera_height_scale(biped_index);
 	}
 
 	return;
@@ -1199,9 +1176,21 @@ boolean biped_fix_position(
 			(fix_below_new_position ? 0 : 9);
 		if (line_of_sight_object_index != NONE)
 		{
+#ifdef HALO_HALO2
+			/* port: an object of no collision model (Halo 3 mode's mounted
+			turrets) leaves the instance unset: no nodes to test, not the
+			stack's garbage (a bot getting off a turret crashed here) */
+			if (!collision_model_instance_new(
+				&line_of_sight_instance,
+				line_of_sight_object_index))
+			{
+				line_of_sight_instance.node_count = 0;
+			}
+#else
 			collision_model_instance_new(
 				&line_of_sight_instance,
 				line_of_sight_object_index);
+#endif
 		}
 
 		{
@@ -1577,8 +1566,9 @@ long biped_find_pathfinding_surface_index(
 			}
 
 			if (biped->biped.pathfinding_surface_index==NONE)
-				biped->biped.pathfinding_surface_index = biped_find_ground_surface(biped_index, global_down3d, 2.f, &point, NULL);
+				biped->biped.pathfinding_surface_index = biped_find_ground_surface(biped_index, global_down3d, 2.f, &point, NULL); HALO2(if (biped->biped.pathfinding_surface_index==NONE && h2_player_physics_level_fast()) biped->biped.pathfinding_surface_index = biped_find_ground_surface(biped_index, global_down3d, 4.f, &point, NULL);)
 
+			HALO2(if (biped->biped.pathfinding_surface_index==NONE && __extension__ ({ boolean h3_level_direct_loaded(void); h3_level_direct_loaded(); })) { long h3_nav_actor_ground_surface(real_point3d const *, real_point3d *); real_point3d biped_origin; /* port: a Halo 3 biped on an instanced floor, the added surface under it (ai_nav.h) */ object_get_origin(biped_index, &biped_origin); biped->biped.pathfinding_surface_index = h3_nav_actor_ground_surface(&biped_origin, &point); })
 			if (biped->biped.pathfinding_surface_index!=NONE)
 			{
 				biped->biped.pathfinding_point = point;
@@ -1597,7 +1587,18 @@ static void biped_verify_object_vectors(
 	long biped_index,
 	char const *state)
 {
-	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_datum *biped;
+
+	/* port: a console's release-style build (HALO_ASSERTS_COMPILED_OUT)
+	doesn't check: the check only asserts, nine times a tick for each biped,
+	and the retail game has neither the check nor its message */
+#ifdef HALO_ASSERTS_COMPILED_OUT
+	(void)biped_index;
+	(void)state;
+	return;
+#endif
+
+	biped = biped_get(biped_index);
 
 	if (!valid_real_vector3d_axes2(&biped->object.forward, &biped->object.up))
 	{
@@ -1844,6 +1845,7 @@ static void biped_vehicle_speech(
 	return;
 }
 
+HALO2(boolean h2_spec_late_jump(long biped_index);)
 static boolean biped_jump(
 	long biped_index)
 {
@@ -1851,12 +1853,15 @@ static boolean biped_jump(
 	struct biped_definition *definition = biped_definition_get(biped->definition_index);
 	boolean jumped = FALSE;
 
-	if (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) &&
+	if ((!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) HALO2(|| h2_spec_late_jump(biped_index))) &&
 		biped->biped.landing!=1)
 	{
 		long actor_index;
 		real_vector3d jump_velocity;
 		real jump_magnitude;
+		/* port: (vehicle_riding.c) */
+		struct vehicle_riding_state riding;
+		real_vector3d jump_frame;
 
 		jumped = TRUE;
 		jump_magnitude = definition->biped.jump_velocity;
@@ -1868,33 +1873,50 @@ static boolean biped_jump(
 					0,
 					struct game_globals_player_information);
 
+			/* port: an OpenSauce map may ask for the stun jumping penalty
+			Halo's own code passes over for the turning one (opensauce_map.c);
+			any other map's jump is cut by the turning one, as Halo's is */
 			jump_magnitude *=
-				1.f - biped->unit.body_stun*player_information->stun_turning_penalty;
+				1.f - biped->unit.body_stun*(opensauce_map_stun_jumping_penalty() ?
+					player_information->stun_jumping_penalty : player_information->stun_turning_penalty);
 		}
-		if (cheat.super_jump && biped->unit.player_index!=NONE)
+		/* port: MCC's host-approved jump also applies to client prediction. */
+		if ((cheat.super_jump || mcc_script_effect_enabled(MCC_EFFECT_SUPER_JUMP)) && biped->unit.player_index!=NONE)
 			jump_magnitude *= 4.f;
 #ifdef HALO_GAME_BROWSER
-		/* port: a Bomb game type's jump trait (game_engine_bomb.c) */
+		/* port: the traits' jump (game_modes.c: a Bomb game type's) */
 		if (biped->unit.player_index!=NONE)
-			jump_magnitude *= game_engine_traits_jump_multiplier(biped->unit.player_index);
+			jump_magnitude *= game_mode_jump_multiplier(biped->unit.player_index);
 #endif
 
+		/* port: the jump is above the deck the biped stands on (vehicle_riding.c;
+		the state the recording of this tick left) */
+		biped_riding_get(biped, &riding);
+		vehicle_riding_jump_frame(&riding, &jump_frame);
 		jump_velocity = biped->object.translational_velocity;
+		subtract_vectors3d(&jump_velocity, &jump_frame, &jump_velocity);
 		{
-			real upward_velocity =
-				jump_velocity.i*biped->object.up.i +
-				(jump_velocity.k*biped->object.up.k +
-				jump_velocity.j*biped->object.up.j);
+			/* port: the Shadowrun prototype jumps off a wall along the
+			wall's normal (shadowrun_abilities.c; Shadowrun mode only) */
+			real_vector3d up = biped->object.up;
+			real upward_velocity;
 
+			shadowrun_abilities_biped_jump(biped_index, &biped->biped.ground_plane, &up);
+			upward_velocity =
+				jump_velocity.i*up.i +
+				(jump_velocity.k*up.k +
+				jump_velocity.j*up.j);
 			if (upward_velocity<jump_magnitude)
 			{
-				point_from_line3d(
-					(real_point3d *)&jump_velocity,
-					&biped->object.up,
-					jump_magnitude-upward_velocity,
-					(real_point3d *)&jump_velocity);
+				real velocity_delta = jump_magnitude-upward_velocity;
+
+				jump_velocity.i += up.i*velocity_delta;
+				jump_velocity.j += up.j*velocity_delta;
+				jump_velocity.k += up.k*velocity_delta;
 			}
 		}
+
+		add_vectors3d(&jump_velocity, &jump_frame, &jump_velocity);
 
 		actor_index = biped->unit.swarm_actor_index;
 		if (actor_index==NONE)
@@ -1916,8 +1938,10 @@ static boolean biped_jump(
 		{
 			biped->object.translational_velocity = jump_velocity;
 			SET_FLAG(biped->biped.flags, _biped_airborne_bit, TRUE);
-			biped->biped.jump_recovery_timer = 0;
+			biped->biped.jump_recovery_timer = 0; HALO2({ void h3_phys_jumped(long); /* port: a jump's landing (h3_spec_physics.c) */ h3_phys_jumped(biped_index); })
 			biped->biped.support_surface_index = NONE;
+			/* port: a rider's jump leaves its deck at its next tick, even against a steep wall of an enclosed vehicle */
+			biped_riding_take_off(biped_index, biped, &riding);
 			biped_make_footstep(biped_index, _material_effect_biped_jump, 0);
 			biped_make_footstep(biped_index, _material_effect_biped_jump, 1);
 		}
@@ -1925,6 +1949,33 @@ static boolean biped_jump(
 
 	return jumped;
 }
+
+#ifdef HALO_CONSOLE_CLIENT_RELAX_BUDGET
+/* port: whether this tick's settling is spent on a network client
+(HALO_CONSOLE_CLIENT_RELAX_BUDGET): the first bodies to ask in a tick settle,
+the rest wait for a later one. Not in the game state: a client's bodies'
+poses are its own drawing, and the host's game never waits */
+static boolean biped_relax_budget_spent(
+	void)
+{
+	static long budget_tick = NONE;
+	static long budget_used = 0;
+	long now;
+
+	if (game_connection() != _game_connection_network_client)
+		return FALSE;
+	now = game_time_get();
+	if (now != budget_tick)
+	{
+		budget_tick = now;
+		budget_used = 0;
+	}
+	if (budget_used >= HALO_CONSOLE_CLIENT_RELAX_BUDGET)
+		return TRUE;
+	budget_used++;
+	return FALSE;
+}
+#endif
 
 static void biped_update_dead(
 	long biped_index,
@@ -1937,6 +1988,17 @@ static void biped_update_dead(
 		biped->biped.limp_body_current_relaxation_iterations <
 			biped->biped.limp_body_max_relaxation_iterations)
 	{
+#ifdef HALO_CONSOLE_CLIENT_RELAX_BUDGET
+		/* port: past this tick's budget on a console's client, the body keeps
+		its pose and settles in a later tick */
+		if (biped_relax_budget_spent())
+		{
+			animation->crouching = FALSE;
+			return;
+		}
+#endif
+		/* port: counted for the perf log (halo_perf_log.h) */
+		HALO_PERF_COUNT(_halo_perf_bipeds_limp_relaxing, 1);
 		if (!debug_biped_limp_body_disable)
 			biped_limp_noodle_relax_nodes_onto_environment(biped_index);
 		biped_verify_object_vectors(biped_index, "post-limp-noodle");
@@ -1945,9 +2007,11 @@ static void biped_update_dead(
 		return;
 	}
 
-	if (biped->biped.airborne_ticks>=3 &&
-		!TEST_FLAG(definition->biped.flags, _biped_has_no_dying_airborne_bit))
+	if ((biped->biped.airborne_ticks>=3 HALO2(|| __extension__ ({ boolean h3_level_direct_loaded(void); /* port: a Halo 3 body thrown as it dies is in the air from the first tick, not on the ground until the third */ biped->biped.airborne_ticks>=1 && biped->unit.animation.state==_unit_state_dying_airborne && h3_level_direct_loaded(); }))) &&
+		!TEST_FLAG(definition->biped.flags, _biped_has_no_dying_airborne_bit) HALO2(&& __extension__ ({ boolean unit_halo3_dying_airborne_animated(long); unit_halo3_dying_airborne_animated(biped_index); })))
 	{
+		/* (port, Halo 3: not without the seat's airborne_dead - units.c
+		unit_halo3_dying_airborne_animated) */
 		if (biped->unit.animation.state==_unit_state_dying_airborne)
 			biped_apply_rotation(biped_index);
 		animation->state_desired = _unit_state_dying_airborne;
@@ -1977,6 +2041,9 @@ static void biped_make_footstep(
 	struct biped_datum *biped = biped_get(biped_index);
 	struct biped_definition *definition = biped_definition_get(biped->definition_index);
 
+	/* (port: a replay's steps make none) */
+	if (biped_replaying)
+		return;
 	match_assert("c:\\halo\\SOURCE\\units\\bipeds.c", 3965, global_current_collision_user_depth < MAXIMUM_COLLISION_USER_STACK_DEPTH);
 	global_current_collision_users[global_current_collision_user_depth++] = _collision_user_bipeds;
 
@@ -1992,6 +2059,7 @@ static void biped_make_footstep(
 
 		if (object_get_marker_by_name(biped_index, contact_point->marker_name, &marker, 1))
 		{
+			HALO2({ boolean h3_level_direct_loaded(void); void h3_sound1_footstep(long, short, real_point3d const *); /* port: a Halo 3 level's step plays its own biped's material effect sounds for the surface (h3_sound1.c) */ if (h3_level_direct_loaded()) h3_sound1_footstep(biped_index, event_index, &marker.matrix.position); })
 			material_effect_new_from_point(
 				definition->biped.material_effects.index,
 				event_index,
@@ -2172,7 +2240,7 @@ static void biped_update_landing(
 	biped_definition_get(biped->definition_index);
 
 	if (++biped->biped.landing_recovery_counter>=biped->biped.landing_recovery_time)
-		biped->biped.landing = NONE;
+		biped->biped.landing = NONE; HALO2(if (h2_player_physics_level_fast() && biped->biped.landing == 0 && animation->state_desired >= _unit_state_move_front && animation->state_desired <= _unit_state_move_right && biped->biped.landing_recovery_counter >= (biped->biped.landing_recovery_time >> 1)) { biped->biped.landing = NONE; })
 
 	if (!cinematic_in_progress() &&
 		(biped->biped.landing_recovery_counter==2 ||
@@ -2183,6 +2251,7 @@ static void biped_update_landing(
 		biped_make_footstep(biped_index, _material_effect_biped_jump_land, 1);
 	}
 
+	HALO2(if (__extension__ ({ boolean h3_phys_landing_animation(long, char *); /* port: land_hard, idle, then the move cycle (h3_spec_physics.c) */ h3_phys_landing_animation(biped_index, &animation->state_desired); })) { } else)
 	animation->state_desired = biped->biped.landing==1
 		? _unit_state_land_hard
 		: _unit_state_land_soft;
@@ -2197,11 +2266,15 @@ static void biped_update_slipping(
 	struct unit_animation_update_data *animation)
 {
 	struct biped_datum *biped = biped_get(biped_index);
+	/* port: (vehicle_riding.c) */
+	real_vector3d sliding_velocity;
 
 	biped_definition_get(biped->definition_index);
 
+	/* port: (relative to the deck it rides, vehicle_riding.c) */
+	biped_riding_relative_velocity(biped_index, &sliding_velocity);
 	if (biped->biped.slipping_ticks>3 &&
-		magnitude_squared3d(&biped->object.translational_velocity)>MINIMUM_SLIPPING_FOOTSTEP_VELOCITY_SQUARED)
+		magnitude_squared3d(&sliding_velocity)>MINIMUM_SLIPPING_FOOTSTEP_VELOCITY_SQUARED)
 	{
 		biped_make_footstep(biped_index, _material_effect_biped_sliding, 0);
 		biped_make_footstep(biped_index, _material_effect_biped_sliding, 1);
@@ -2212,6 +2285,7 @@ static void biped_update_slipping(
 	return;
 }
 
+HALO2(extern boolean h2_rules_jump_pressed(long player_index, boolean test); extern void h2_rules_jumped(long player_index);)
 static void biped_update_jumping(
 	long biped_index,
 	struct unit_animation_update_data *animation)
@@ -2219,20 +2293,25 @@ static void biped_update_jumping(
 	struct biped_datum *biped = biped_get(biped_index);
 
 	biped_definition_get(biped->definition_index);
-	if (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) &&
+	/* (port: on a Halo 2 level a player just off a ledge may still jump - h2_spec_play.c) */
+	if ((!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) HALO2(|| h2_spec_late_jump(biped_index))) &&
 		biped->biped.landing != 1)
 	{
-		if (biped->biped.jump_recovery_timer < CHAR_MAX)
+		if (biped->biped.jump_recovery_timer < SCHAR_MAX && !TEST_FLAG(biped->biped.flags, _biped_airborne_bit))
 			++biped->biped.jump_recovery_timer;
 
 		if (TEST_FLAG(biped->unit.control_flags, _unit_control_jump_bit) &&
-			biped->biped.jump_recovery_timer > 5)
+			(biped->biped.jump_recovery_timer > 5 HALO2(|| __extension__ ({ extern boolean h2_rules_jump_ready(long player_index); /* port: Halo 2 times a player's next jump from his last takeoff (h2_rules.c) */ h2_rules_jump_ready(biped->unit.player_index); }))) HALO2(&& h2_rules_jump_pressed(biped->unit.player_index, TRUE)))
 		{
-			biped_jump(biped_index);
+			HALO2_ELSE({ if (biped_jump(biped_index)) h2_rules_jumped(biped->unit.player_index); }, biped_jump(biped_index));
 		}
 	}
+	/* port: a Halo 2 level's player jumps on a press, not for as long as the
+	button is held (h2_rules.c): how long it has been held, every update */
+	HALO2(h2_rules_jump_pressed(biped->unit.player_index, FALSE);)
 
-	if (cheat.jetpack && biped->unit.player_index != NONE)
+	/* port: MCC clients use replicated campaign state, not local cheat permissions. */
+	if ((cheat.jetpack || mcc_script_effect_enabled(MCC_EFFECT_JETPACK)) && biped->unit.player_index != NONE)
 	{
 		struct player_datum *player = player_get(biped->unit.player_index);
 		/* inferred, descriptive names (not recovered Bungie identifiers): no PDB records the locals of this block */
@@ -2370,7 +2449,7 @@ static real biped_trait_gravity(
 
 	if (biped->unit.player_index==NONE)
 		return 1.f;
-	return game_engine_traits_gravity_multiplier(biped->unit.player_index);
+	return game_mode_gravity_multiplier(biped->unit.player_index) HALO2(* __extension__ ({ extern real h3_gametypes_gravity_scale(long player_index); h3_gametypes_gravity_scale(biped->unit.player_index); /* port: Halo 3's Infection, a zombie's gravity (h3_gametypes.c) */ }));
 }
 #endif
 
@@ -2383,12 +2462,12 @@ static void biped_update_physics(
 	real_point3d position;
 	real_vector3d velocity;
 	real_point3d clipped_position;
-	real_vector3d clipped_velocity;
+	real_vector3d clipped_velocity; HALO2(real_vector3d machine_left_velocity = { 0.0f, 0.0f, 0.0f };)
 	struct collision_plane collisions[16];
 	short collision_count;
 	unsigned long collision_flags;
 
-	match_assert_valid_real_point3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCC, &physics->position);
+	match_assert_valid_real_point3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCC, &physics->position); HALO2(if (__extension__ ({ boolean halo2_mode_active(void); halo2_mode_active(); }) && (physics->velocity.i != physics->velocity.i || physics->velocity.j != physics->velocity.j || physics->velocity.k != physics->velocity.k)) { static long halo2_nan_count; if (halo2_nan_count++ < 8) platform_log("h2 bipeds: biped %08lx moved with no velocity (not a number): stopped", (unsigned long)physics->biped_index); physics->velocity.i = physics->velocity.j = physics->velocity.k = 0.0f; })
 	match_assert_valid_real_vector3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCD, &physics->velocity);
 
 	in_flags = physics->in_flags;
@@ -2447,6 +2526,11 @@ static void biped_update_physics(
 		desired_velocity.j = physics->movement_desired.j * physics->forward.i +
 			physics->movement_desired.i * physics->forward.j;
 		scale_vector2d(&desired_velocity, 1.f - physics->movement_penalty, &desired_velocity);
+		/* port: relative to the air frame of the vehicle the biped just left
+		(vehicle_riding.c), so without input it keeps the deck's motion rather
+		than braking toward the world's rest; zero, the original game */
+		desired_velocity.i += physics->air_frame_velocity.i;
+		desired_velocity.j += physics->air_frame_velocity.j;
 		acceleration.i = desired_velocity.i - physics->velocity.i;
 		acceleration.j = desired_velocity.j - physics->velocity.j;
 		direction = acceleration;
@@ -2461,6 +2545,19 @@ static void biped_update_physics(
 #else
 		physics->new_velocity.k = physics->velocity.k - global_gravity;
 #endif
+		/* port: the Shadowrun prototype's Glider scales the fall (its
+		0x152E1A, the object's 0x1A4) and, while it does, holds a rise to
+		0.07 a tick (0x152E3C; shadowrun_abilities.c, Shadowrun mode only) */
+		{
+			real glide = shadowrun_abilities_gravity_scale(physics->biped_index);
+
+			if (glide != 1.f)
+			{
+				physics->new_velocity.k = physics->velocity.k - global_gravity*glide;
+				if (glide < 1.f && physics->new_velocity.k >= 0.07f)
+					physics->new_velocity.k = 0.07f;
+			}
+		}
 		physics->out_flags = TEST_FLAG(in_flags, _biped_physics_in_slipping_bit) ?
 			FLAG(_biped_physics_out_slipping_bit) : 0;
 	}
@@ -2475,6 +2572,33 @@ static void biped_update_physics(
 			real_vector3d forward = physics->aiming;
 			real_vector3d left;
 
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			/* port: Stubbs's hand on a wall goes where the player looks: into
+			the wall means up it, else along the wall the way he aims
+			(Halo's frame below would make "forward" run along the wall
+			and "left" up it: Stubbs mode only, port/linux/game/stubbs_engine.c) */
+			if (stubbs_mode_active() && object_get(physics->biped_index)->object.owner_player_index != NONE &&
+				ground_normal->k < 0.5f && ground_normal->k > -0.5f)
+			{
+				real into = dot_product3d(&physics->aiming, ground_normal);
+				real_vector3d in_plane;
+
+				if (into < -0.5f)
+					in_plane = *global_up3d;
+				else
+					in_plane = physics->aiming;
+				point_from_line3d((real_point3d *)&in_plane, ground_normal, -dot_product3d(&in_plane, ground_normal),
+					(real_point3d *)&in_plane);
+				if (normalize3d(&in_plane) > 0.f)
+				{
+					forward = in_plane;
+					cross_product3d(ground_normal, &forward, &left);
+					normalize3d(&left);
+					/* (left = n x forward, so forward x n is the right; Halo's
+					frame has left = n x forward too) */
+				}
+			}
+#endif
 			cross_product3d(ground_normal, &forward, &left);
 			if (normalize3d(&left) == 0.f)
 			{
@@ -2835,6 +2959,7 @@ static void biped_update_physics(
 			}
 		}
 	}
+	HALO2(if (collision_count < 16 && __extension__ ({ boolean h2_player_physics_ground_hold(long, boolean, unsigned long, real, real, real, real_point3d *, real_vector3d *, struct collision_plane *, short); /* port: Halo 2's walking held to the ground over a rise and along a wall (h2_player_physics.c) */ h2_player_physics_ground_hold(physics->biped_index, !(physics->in_flags & (FLAG(_biped_physics_in_airborne_bit) | FLAG(_biped_physics_in_flying_bit) | FLAG(_biped_physics_in_dead_bit) | FLAG(_biped_physics_in_no_collision_bit) | FLAG(_biped_physics_in_absolute_movement_bit) | FLAG(_biped_physics_in_climb_anything_bit))), collision_flags, physics->height, physics->width, physics->minimum_normal_k, &clipped_position, &clipped_velocity, collisions, collision_count); })) collision_count++;)
 
 	{
 		real magnitude_squared = facing.j * facing.j + facing.i * facing.i;
@@ -2852,6 +2977,7 @@ static void biped_update_physics(
 		short best_collision_index = NONE;
 		boolean best_walkable = FALSE;
 		boolean best_stuck = FALSE;
+		boolean climber_wall = FALSE; /* port: (Stubbs's hand on a wall, below) */
 		real best_normal_k = -REAL_MAX;
 		real best_velocity_dot = -REAL_MAX;
 
@@ -2882,6 +3008,30 @@ static void biped_update_physics(
 						better = FALSE;
 					else
 						better = velocity_dot > best_velocity_dot;
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+					/* port: Stubbs's hand climbs the wall it is pushed against:
+					a climbing player's wall (a steep plane his movement goes
+					into) is his ground over the floor he stands on, which
+					Halo's choice by velocity never leaves, his velocity into
+					the wall being clipped away (Stubbs mode only:
+					port/linux/game/stubbs_engine.c) */
+					if (climbing && stubbs_mode_active() &&
+						object_get(physics->biped_index)->object.owner_player_index != NONE &&
+						physics->movement_desired.i > 0.f)
+					{
+						boolean steep = collision->plane.n.k < 0.5f && collision->plane.n.k > -0.5f;
+						boolean on_wall = physics->ground_plane.n.k < 0.5f && physics->ground_plane.n.k > -0.5f;
+						/* (the wall in front of him, or the one he is already on) */
+						boolean wall = steep &&
+							(collision->plane.n.i * facing.i + collision->plane.n.j * facing.j < -0.3f ||
+							(on_wall && dot_product3d(&collision->plane.n, &physics->ground_plane.n) > 0.9f));
+
+						if (wall)
+							better = TRUE, climber_wall = TRUE;
+						else if (climber_wall)
+							better = FALSE;
+					}
+#endif
 				}
 				else
 				{
@@ -2944,10 +3094,20 @@ static void biped_update_physics(
 				SET_FLAG(physics->out_flags, _biped_physics_out_airborne_bit, FALSE);
 				physics->ground_plane = collision->plane;
 				physics->support_surface_index = collision->surface_index;
+				/* port: (vehicle_riding.c: the ridden vehicle keeps its rider while it holds it up) */
+				biped_riding_support(physics,
+					&collisions[biped_riding_claimed_support(physics, collisions, collision_count, best_collision_index)]);
+				physics->no_material = collision->material_index == NONE;
 				if (physics->support_surface_index == NONE ||
 					physics->support_surface_index != physics->stick_surface_index)
 				{
-					physics->landing_velocity = -dot_product3d(&velocity, &physics->ground_plane.n);
+					/* port: measured against what it lands on (the original's
+					while nothing rides: no frame, no support velocity) */
+					physics->landing_velocity = vehicle_riding_landing_velocity(
+						&velocity,
+						&physics->riding_frame_velocity,
+						&physics->support_velocity,
+						&physics->ground_plane.n);
 				}
 				else
 				{
@@ -2960,6 +3120,7 @@ static void biped_update_physics(
 				physics->ground_plane = depths_of_hell;
 				physics->support_surface_index = NONE;
 				physics->landing_velocity = 0.f;
+				physics->no_material = TRUE;
 			}
 		}
 		else
@@ -2968,8 +3129,14 @@ static void biped_update_physics(
 			physics->ground_plane = depths_of_hell;
 			physics->support_surface_index = NONE;
 			physics->landing_velocity = 0.f;
+			physics->no_material = TRUE;
 		}
 	}
+
+	/* port: (vehicle_riding.c: an enclosed rider's steep vehicle still
+	carries it, whatever ground its physics chose) */
+	if (physics->cabin_object_index != NONE)
+		biped_riding_cabin_carrier(physics, collisions, collision_count);
 
 	{
 		long bumped_object_index = NONE;
@@ -3037,7 +3204,7 @@ static void biped_update_physics(
 				}
 			}
 		}
-	}
+	} HALO2(if (__extension__ ({ boolean halo2_mode_active(void); halo2_mode_active(); })) { extern void h2_machine_rider_contact(long biped_index, long machine_index, real_point3d const *point, real_vector3d const *normal); extern void h2_machine_rider_no_contact(long biped_index, real_vector3d *velocity); short collision_index; boolean riding = FALSE; for (collision_index = 0; collision_index < collision_count && !riding; collision_index++) { long object_index = collisions[collision_index].object_index; if (object_index != NONE && collisions[collision_index].plane.n.k > 0.5f && object_try_and_get_and_verify_type(object_index, _object_mask_machine)) { h2_machine_rider_contact(physics->biped_index, object_index, &collisions[collision_index].point, &collisions[collision_index].plane.n); riding = TRUE; } } set_real_vector3d(&machine_left_velocity, 0.0f, 0.0f, 0.0f); if (!riding) h2_machine_rider_no_contact(physics->biped_index, &machine_left_velocity); })
 
 	physics->new_position = clipped_position;
 	physics->new_velocity = clipped_velocity;
@@ -3049,7 +3216,10 @@ static void biped_update_physics(
 		velocity_delta.k = clipped_velocity.k - velocity.k;
 		physics->collision_velocity = magnitude3d(&velocity_delta);
 	}
-	physics->new_velocity.k -= physics->crouch_velocity;
+	/* port: a machine's carried move added only in Halo 2 and Halo 3 games, and only when there is one (adding a
+	zero turned a velocity of -0 into +0 in every game, Halo 1's too, so a Halo 1 replay hashed apart from a build
+	without Halo 2 mode) */
+	HALO2(if (__extension__ ({ boolean halo2_mode_active(void); halo2_mode_active(); }) && (machine_left_velocity.i != 0.0f || machine_left_velocity.j != 0.0f || machine_left_velocity.k != 0.0f)) { physics->new_velocity.i += machine_left_velocity.i; physics->new_velocity.j += machine_left_velocity.j; physics->new_velocity.k += machine_left_velocity.k; }) physics->new_velocity.k -= physics->crouch_velocity;
 
 	if (TEST_FLAG(physics->in_flags, _biped_physics_in_crouched_bit) &&
 		TEST_FLAG(physics->in_flags, _biped_physics_in_trying_to_stand_bit))
@@ -3539,6 +3709,7 @@ static void biped_update_turning(
 				TEST_FLAG(biped->unit.control_flags, _unit_control_exact_facing_bit) ?
 				0.99000001f : definition->biped.runtime_cosine_stationary_turning_threshold;
 
+			HALO2({ boolean h3_anim_turn_threshold(long, real *); /* port: the Spartan turns in place past 80 degrees */ h3_anim_turn_threshold(biped_index, &stationary_turning_threshold); })
 			if (facing_alignment<stationary_turning_threshold &&
 				!TEST_FLAG(definition->unit.flags, _unit_is_special_bit))
 			{
@@ -3562,6 +3733,8 @@ static void biped_update_moving(
 	struct biped_datum *biped;
 	real movement_scale;
 	word in_flags;
+	/* port: port/linux/game/vehicle_riding_bipeds.c */
+	struct biped_riding_tick riding_tick;
 
 	biped = biped_get(biped_index);
 
@@ -3575,6 +3748,7 @@ static void biped_update_moving(
 	definition = biped_definition_get(biped->definition_index);
 	physics.biped_index = biped_index;
 	physics.in_flags = 0;
+	physics.no_material = NONE;
 	physics.forward = biped->object.forward;
 	if (TEST_FLAG(definition->unit.flags, _unit_simple_creature_bit))
 		physics.aiming = biped->object.forward;
@@ -3590,6 +3764,8 @@ static void biped_update_moving(
 		&physics.position,
 		&physics.height,
 		&physics.width);
+	/* port: carry and seed before the native movement (vehicle_riding_bipeds.c) */
+	biped_riding_prepare(biped_index, biped, definition, &physics, &riding_tick);
 	physics.minimum_normal_k = definition->biped.runtime_minimum_normal_k;
 	physics.downhill_k0 = definition->biped.runtime_downhill_k0;
 	physics.downhill_k1 = definition->biped.runtime_downhill_k1;
@@ -3654,6 +3830,9 @@ static void biped_update_moving(
 					animation->state_desired = throttle_y >= 0.f ?
 						movement_base + 2 : movement_base + 3;
 				}
+				/* port: Stubbs mode's sprint (port/linux/game/stubbs_player.c) */
+				if (stubbs_mode_active())
+					stubbs_player_sprint(biped_index, &animation->state_desired);
 			}
 		}
 		else
@@ -3827,15 +4006,15 @@ static void biped_update_moving(
 				if (biped->unit.player_index != NONE)
 				{
 					body_stun_scale =
-						player_get(biped->unit.player_index)->speed_multiplier;
+						player_get(biped->unit.player_index)->speed_multiplier; HALO2({ real h3_gameplay_powerup_speed(long, long); /* port: a Halo 3 level's custom powerup (h3_gameplay.c) */ body_stun_scale *= h3_gameplay_powerup_speed(biped->unit.player_index, biped_index); })
 				}
 
-				crouch = biped->biped.crouch;
+				crouch = biped->biped.crouch; HALO2({ real h2_spec_speed_crouch(long, real); /* port: Halo 2's crouch speed (h2_spec_play.c) */ crouch = h2_spec_speed_crouch(biped_index, crouch); })
 				uncrouch = 1.f - crouch;
 				stun_scale =
 					-(player_information->stun_movement_penalty *
 						biped->unit.body_stun - 1.f) *
-					body_stun_scale * movement_scale;
+					body_stun_scale * movement_scale; HALO2({ extern real h2_ai_spec_speed_scale(long unit_index, real run_forward_speed); stun_scale *= h2_ai_spec_speed_scale(biped_index, player_information->run_forward_speed); })
 				if (biped->unit.throttle.i <= 0.f)
 				{
 					forward_speed = player_information->sneak_backward_speed;
@@ -3858,6 +4037,7 @@ static void biped_update_moving(
 						0.f : player_information->walking_speed;
 					sideways_speed = 0.f;
 				}
+				HALO2({ void h3_anim_ai_move_speeds(long, real *, real *); /* port: Halo 3's AI move at their animation's own speed */ h3_anim_ai_move_speeds(biped_index, &forward_speed, &sideways_speed); }) HALO2({ void h2_spec_player_move(long, real, real, real *, real *, real *); /* port: a Halo 2 player's move speeds (h2_spec_play.c) */ h2_spec_player_move(biped_index, crouch, player_information->run_sideways_speed, &forward_speed, &sideways_speed, &acceleration); })
 
 				physics.acceleration_maximum = acceleration / TICKS_PER_SECOND;
 				physics.movement_desired.i =
@@ -3867,6 +4047,8 @@ static void biped_update_moving(
 					biped->unit.throttle.j * stun_scale * sideways_speed /
 					TICKS_PER_SECOND;
 				physics.movement_desired.k = 0.f;
+				/* port: MCC-only input scaling; legacy player physics is unchanged. */
+				mcc_movement_apply(biped_index, &physics.movement_desired); HALO2({ extern void h3_water_biped_movement(long, void *); h3_water_biped_movement(biped_index, &physics.movement_desired); })
 				physics.airborne_acceleration_maximum =
 					player_information->airborne_acceleration / TICKS_PER_SECOND;
 				if (!TEST_FLAG(
@@ -3942,6 +4124,7 @@ static void biped_update_moving(
 
 		physics.movement_penalty = 0.f;
 	}
+	HALO2({ void h3_phys_movement(long, real_vector3d *, real *); /* port: the stick off after a fall's landing (h3_spec_physics.c) */ h3_phys_movement(biped_index, &physics.movement_desired, &physics.acceleration_maximum); })
 
 	{
 		real crouch_delta;
@@ -4015,9 +4198,35 @@ static void biped_update_moving(
 	{
 		SET_FLAG(in_flags, _biped_physics_in_climb_anything_bit, TRUE);
 	}
+	/* port: the Shadowrun prototype's Gecko climbs walls, and its stuns
+	(a Gust's, a jump's off a wall) take the climbing away for their ticks
+	(shadowrun_abilities.c; Shadowrun mode only) */
+	{
+		boolean climbs = TEST_FLAG(in_flags, _biped_physics_in_climb_anything_bit);
+
+		shadowrun_abilities_biped_physics(biped_index, TEST_FLAG(in_flags, _biped_physics_in_airborne_bit), &climbs);
+		SET_FLAG(in_flags, _biped_physics_in_climb_anything_bit, climbs);
+	}
+	/* port: (Shadowrun mode) its 2005 Grapple pulls the biped as it flies
+	(shadowrun_grapple.c) */
+	if (shadowrun_grapple_biped_physics(biped_index, TEST_FLAG(in_flags, _biped_physics_in_airborne_bit),
+		&physics.velocity, &physics.movement_desired))
+	{
+		SET_FLAG(in_flags, _biped_physics_in_flying_bit, TRUE);
+	}
 	physics.in_flags = in_flags;
 
+	/* port: the bipeds' physics, which is the tick's physics too
+	(halo_perf_log.h: the vehicles' alone read 0 in a game with none) */
+	HALO_PERF_BEGIN(_halo_perf_tick_physics);
+	HALO_PERF_BEGIN(_halo_perf_bipeds_physics);
 	biped_update_physics(&physics);
+	HALO_PERF_END(_halo_perf_bipeds_physics);
+	HALO_PERF_END(_halo_perf_tick_physics);
+	/* port: (Shadowrun mode) where Gecko may climb next tick, from the
+	ground it stood on before this one */
+	shadowrun_abilities_biped_physics_done(biped_index, biped->biped.ground_plane.n.k,
+		TEST_FLAG(physics.in_flags, _biped_physics_in_airborne_bit), physics.no_material);
 
 	if (physics.elevator_object_index == NONE)
 	{
@@ -4040,6 +4249,9 @@ static void biped_update_moving(
 		physics.velocity = *global_zero_vector3d;
 	}
 
+	/* port: settle and record after the native movement (vehicle_riding_bipeds.c) */
+	biped_riding_finish(biped_index, biped, definition, &physics, &riding_tick);
+
 	{
 		real_point3d new_biped_position = physics.new_position;
 		word out_flags = physics.out_flags;
@@ -4050,6 +4262,7 @@ static void biped_update_moving(
 		{
 			new_biped_position.z -= physics.width;
 		}
+		HALO2({ void h3_phys_push_clip(long, real_point3d *); /* port: a Halo 3 biped's move stops at the level (h3_spec_physics.c, #4464) */ h3_phys_push_clip(biped_index, &new_biped_position); })
 		object_translate(biped_index, &new_biped_position, NULL);
 
 		biped->biped.support_surface_index = physics.support_surface_index;
@@ -4077,13 +4290,14 @@ static void biped_update_moving(
 				definition->biped.flags,
 				_biped_passes_through_bipeds_bit));
 
-		biped->biped.ground_plane = physics.ground_plane;
+		biped->biped.ground_plane = physics.ground_plane; HALO2({ void h3_phys_crouch_velocity(long, real); /* port: the stance's share of the landing speed (h3_spec_physics.c) */ h3_phys_crouch_velocity(biped_index, physics.crouch_velocity); })
 		if (physics.landing_velocity > 0.f)
 			biped_start_landing(biped_index, physics.landing_velocity);
 		if (!TEST_FLAG(out_flags, _biped_physics_out_cannot_stand_bit))
 			biped_update_jumping(biped_index, animation);
 
-		if (biped->unit.melee_attack_state == _unit_melee_attack_impact &&
+		if (!biped_replaying &&
+			biped->unit.melee_attack_state == _unit_melee_attack_impact &&
 			biped->biped.impact_target_object_index != NONE)
 		{
 			struct object_datum *target = object_get(
@@ -4162,10 +4376,13 @@ static void biped_update_moving(
 			--global_current_collision_user_depth;
 		}
 
-		biped_bumped_object(
-			biped_index,
-			physics.bumped_object_index,
-			&physics.velocity);
+		if (!biped_replaying)
+		{
+			biped_bumped_object(
+				biped_index,
+				physics.bumped_object_index,
+				&physics.velocity);
+		}
 		biped_falling_damage(biped_index, physics.landing_velocity);
 
 		SET_FLAG(
@@ -4206,6 +4423,8 @@ boolean biped_new(
 	biped_snap_facing(biped_index);
 	biped->biped.elevator_object_index = NONE;
 	biped->biped.elevator_ticks = 0;
+	/* port: (vehicle_riding.c) */
+	biped_riding_clear(biped);
 
 	return TRUE;
 }
@@ -4274,18 +4493,33 @@ boolean biped_update(
 	if (biped->object.parent_object_index!=NONE)
 	{
 		struct object_datum *parent = object_get(biped->object.parent_object_index);
+		/* port: (vehicle_riding.c) */
+		biped_riding_seated(biped_index, biped);
 
-		if (parent->object.type==_object_type_vehicle)
+		/* port: OpenSauce lets bipeds have seats: on an OpenSauce map a
+		biped's rider is updated as a vehicle's, as OpenSauce has it
+		(port/common/modes/opensauce/game/opensauce_units.c) */
+		if (parent->object.type==_object_type_vehicle || opensauce_units_rides_biped(biped_index))
 		{
-			struct unit_datum *vehicle = vehicle_get(biped->object.parent_object_index);
+			struct unit_datum *vehicle = parent->object.type==_object_type_vehicle ?
+				vehicle_get(biped->object.parent_object_index) : unit_get(biped->object.parent_object_index);
 
-			biped_vehicle_speech(biped_index);
+			/* (a vehicle's passengers' dialogue: a biped's riders have none) */
+			if (parent->object.type==_object_type_vehicle)
+				biped_vehicle_speech(biped_index);
 			if (TEST_FLAG(biped->unit.control_flags, _unit_control_action_bit))
 				unit_try_and_exit_seat(biped_index);
 
-			if (rider_ejection &&
-				vehicle->object.up.k<0.f &&
-				TEST_FLAG(vehicle->object.flags, _object_on_ground_bit))
+			/* port: a vehicle on its side throws its riders too, as the retail
+			game does (vehicle_is_flipped: up.k below 0.2). This build threw
+			them only once the vehicle was upside down (up.k below 0). */
+			/* (port, this fork: a client of a host before 43 as its host does,
+			network_distributed_rules_at_least) */
+			if (rider_ejection HALO2(&& __extension__ ({ /* port: a Halo 3 vehicle's riders thrown out by its own rule (spec h3/vehicles.md V2-F1, V2-F2: flyers and the Chopper never; the rest after the seat's turnover time) */ boolean h3_spec_vehicle_ejection_own(long vehicle_index); !h3_spec_vehicle_ejection_own(biped->object.parent_object_index); })) &&
+				(HALO2(h2_vehicle_physics_rider_turnover(biped->object.parent_object_index) >= 0 ? h2_vehicle_physics_rider_turnover(biped->object.parent_object_index) > 0 : /* port: a Halo 2 vehicle's riders after its seat's turnover time upside down (h2_vehicle_physics.c) */)
+				((network_distributed_rules_at_least(HALO_PORT_RIDING_NETWORK_VERSION) ?
+					vehicle_is_flipped(biped->object.parent_object_index) : vehicle->object.up.k < 0.f) &&
+				TEST_FLAG(vehicle->object.flags, _object_on_ground_bit))))
 			{
 				unit_exit_seat_end(biped_index);
 			}
@@ -4294,6 +4528,9 @@ boolean biped_update(
 		{
 			animation.state_desired =
 				(char)((parent->object.damage_flags & FLAG(_object_dead_bit)) | 0x20);
+			/* port: MCC seats use seat animations, not infection attachment. */
+			if (mcc_seat_update(biped_index))
+				animation.state_desired = _unit_state_idle;
 		}
 	}
 	else
@@ -4328,7 +4565,7 @@ boolean biped_update(
 			break;
 		}
 
-		if (magnitude_squared3d(&biped->unit.throttle)<0.1f*0.1f)
+		if (magnitude_squared3d(&biped->unit.throttle)<0.1f*0.1f HALO2(&& !__extension__ ({ boolean h3_phys_small_throttle(long, real); /* port: the first fifteenth moves (h3_spec_physics.c) */ h3_phys_small_throttle(biped_index, magnitude3d(&biped->unit.throttle)); })))
 			biped->unit.throttle = *global_zero_vector3d;
 
 		if (TEST_FLAG(biped->biped.flags, _biped_airborne_bit))
@@ -4358,6 +4595,8 @@ boolean biped_update(
 
 		CHARACTER_STAGE(0);
 		biped_verify_object_vectors(biped_index, "pre-turning");
+		/* port: the movement's time (halo_perf_log.h) */
+		HALO_PERF_BEGIN(_halo_perf_bipeds_movement);
 		if (!TEST_FLAG(biped->object.damage_flags, _object_dead_bit))
 		{
 			biped_update_turning(biped_index, &animation);
@@ -4386,12 +4625,20 @@ boolean biped_update(
 			biped_update_slipping(biped_index, &animation);
 		}
 
+		HALO_PERF_END(_halo_perf_bipeds_movement);
 		biped_verify_object_vectors(biped_index, "post-dead/air/land/slip");
 
-		if (!biped->biped.player_melee_ticks)
+		/* (port: not in a replay: its melee, footsteps and danger were the
+		first run's) */
+		if (biped_replaying)
+			goto movement_done;
+		if (!biped->biped.player_melee_ticks HALO2(|| __extension__ ({ boolean h2_spec_play_melee_ready(long); /* port: Halo 2's next strike from the last one's end frame (h2_spec_play.c) */ h2_spec_play_melee_ready(biped_index); })))
 		{
 			if (biped->unit.player_index!=NONE &&
-				TEST_FLAG(biped->unit.control_flags, _unit_control_use_equipment_bit))
+				(TEST_FLAG(biped->unit.control_flags, _unit_control_use_equipment_bit) ||
+				/* port: Stubbs mode's combo, his melee pressed during his
+				last blow (port/linux/game/stubbs_player.c) */
+				(stubbs_mode_active() && stubbs_player_melee_queued(biped_index))))
 			{
 				long weapon_index = unit_inventory_get_weapon(
 					biped_index,
@@ -4435,7 +4682,7 @@ boolean biped_update(
 #endif
 					first_person_weapon_message_from_unit(
 						biped_index,
-						_first_person_weapon_message_melee);
+						_first_person_weapon_message_melee); HALO2({ extern void h3_sound1_unit_event(long, short); /* port: a Halo 3 weapon's own melee sound (h3_sound1.c, spec h3/sound.md S-5) */ h3_sound1_unit_event(weapon_index, 11); }) HALO2({ extern void h3_gameplay_camo_ding(long, int) __attribute__((weak)); if (h3_gameplay_camo_ding) h3_gameplay_camo_ding(biped_index, 0); /* port: a Halo 3 player's melee costs camouflage (h3_gameplay.c) */ })
 					biped->biped.player_melee_ticks = weapon_get_first_person_animation_time(
 						weapon_index,
 						_weapon_first_person_animation_time_frame_count,
@@ -4448,9 +4695,21 @@ boolean biped_update(
 							_first_person_weapon_animation_melee,
 							NONE);
 
-					melee_speedup_ticks = biped->biped.player_melee_ticks >> 2;
+					melee_speedup_ticks = biped->biped.player_melee_ticks >> 2; HALO2({ boolean h3_spec_rules(void); /* port: Halo 3's melee runs its whole first-person animation (AR: ready again 31 ticks after the press), not 3/4 of it */ if (h3_spec_rules()) melee_speedup_ticks = 0; })
 					biped->biped.player_melee_ticks -= melee_speedup_ticks;
 					biped->biped.player_melee_attack_tick -= melee_speedup_ticks;
+					HALO2({ void h3_anim_player_melee(long, long, char *, char *); /* port: ready again when both strikes are over */ h3_anim_player_melee(biped_index, weapon_index, &biped->biped.player_melee_ticks, &biped->biped.player_melee_attack_tick); }) HALO2({ void h2_spec_play_melee_strike(long, long, char *, char *); /* port: a Halo 2 player's melee strike (h2_spec_play.c) */ h2_spec_play_melee_strike(biped_index, weapon_index, &biped->biped.player_melee_ticks, &biped->biped.player_melee_attack_tick); })
+					}
+				}
+				/* port: Stubbs mode's melee, his hands (port/linux/game/stubbs_player.c) */
+				else if (stubbs_mode_active())
+				{
+					short ticks, attack_tick;
+
+					if (stubbs_player_melee_begin(biped_index, &ticks, &attack_tick))
+					{
+						biped->biped.player_melee_ticks = (char)ticks;
+						biped->biped.player_melee_attack_tick = (char)attack_tick;
 					}
 				}
 			}
@@ -4459,17 +4718,33 @@ boolean biped_update(
 		{
 			if (biped->biped.player_melee_ticks==biped->biped.player_melee_attack_tick)
 				unit_cause_player_melee_damage(biped_index);
+			/* port: (and Stubbs's melee pressed again once his blow has
+			landed, Stubbs mode only: port/linux/game/stubbs_player.c) */
+			if (stubbs_mode_active())
+			{
+				stubbs_player_melee_during_blow(biped_index,
+					TEST_FLAG(biped->unit.control_flags, _unit_control_use_equipment_bit),
+					biped->biped.player_melee_ticks<=biped->biped.player_melee_attack_tick);
+			}
 			--biped->biped.player_melee_ticks;
 		}
 
 		biped_try_to_make_footsteps(biped_index);
 		biped_falling_danger(biped_index);
 		biped_check_discard(biped_index);
+	movement_done:;
 	}
 
 	CHARACTER_STAGE(3);
+	/* port: a seated player's melee from a seat that allows it, OpenSauce's
+	(only on an OpenSauce map: port/common/modes/opensauce/game/opensauce_units.c) */
+	if (!biped_replaying)
+		opensauce_units_biped_seated_melee(biped_index);
+
+	HALO_PERF_BEGIN(_halo_perf_bipeds_animation);
 	if (unit_update_animation(biped_index, &animation)==1)
 		biped_jump(biped_index);
+	HALO_PERF_END(_halo_perf_bipeds_animation);
 
 	if (TEST_FLAG(biped->object.damage_flags, _object_dead_bit) &&
 		TEST_FLAG(biped->object.flags, _object_at_rest_bit))

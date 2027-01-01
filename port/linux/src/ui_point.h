@@ -9,8 +9,7 @@ wide screen draws the menus' 640 columns in its middle). The pointer's
 clicks and taps (halo_ui_pointer_update) and debug.test_input's scripted
 clicks go through it.
 
-No SDL or game types, so that the build machine can test it
-(port/linux/tests/ui_point_test.c).
+No SDL or game types, so that the build machine can build it alone.
 */
 
 #ifndef UI_POINT_H
@@ -27,6 +26,10 @@ struct ui_point_view
 	int gl_width, gl_height;
 	/* the game's screen width: 640, or more for a wide screen */
 	long screen_width;
+	/* the part of the window's pixels the picture is shown in, from the
+	top left (platform_video_present_area); a width or height of 0 is the
+	whole window */
+	int area_left, area_top, area_width, area_height;
 };
 
 /* a point of the window in the menus' coordinates; 0 and -1, -1 when the

@@ -96,6 +96,7 @@ symbols in this file:
 #include "bitmaps/bitmap_group.h"
 #include "cseries/errors.h"
 #include "interface/hud_draw.h"
+#include "mcc_hud_draw.h" /* port: port/common/mcc/game/mcc_hud_draw.c */
 #include "bitmaps/bitmaps_inlines.h"
 #include "main/main.h"
 #include "math/integer_math.h"
@@ -112,6 +113,7 @@ symbols in this file:
 #ifdef HALO_64BIT
 #include "cseries/cseries_windows.h" /* (declared: its result is not an int) */
 #endif
+#include "mcc_campaign.h" /* port: MCC scripted fades survive damage-flash suppression */
 
 /* ---------- constants */
 
@@ -169,6 +171,39 @@ enum
 
 /* ---------- macros */
 
+/* port: a screen effect bitmap's size on the screen and the scale from it to
+the texture's coordinates. The Xbox addresses a linear texture in texels; a
+Custom Edition map's linear bitmap is sampled from 0 to 1, as Halo PC samples
+every texture (the renderers keep a Halo PC-layout texture's coordinates:
+xbox_texture_cache.c's D3DCOMMON_PORT_PC_LAYOUT), as a swizzled one is. The
+screen's own copy (viewport_map, not from the map) stays in texels. A Custom
+Edition map's zoom mask is drawn at its bitmap group's high resolution scale,
+smaller on the screen than its size (hud_screen_effect_mask_scale, hud_draw.c):
+mask_scale, 1 for every other bitmap */
+static void rasterizer_screen_effect_bitmap_scale(
+	boolean linear,
+	boolean screen_copy,
+	boolean custom_edition_map,
+	real mask_scale,
+	real *size_i,
+	real *size_j,
+	real *scale_i,
+	real *scale_j)
+{
+	*size_i *= mask_scale;
+	*size_j *= mask_scale;
+	if (linear && (screen_copy || !custom_edition_map))
+	{
+		*scale_i = 1.0f / mask_scale;
+		*scale_j = 1.0f / mask_scale;
+	}
+	else
+	{
+		*scale_i = 1.0f / *size_i;
+		*scale_j = 1.0f / *size_j;
+	}
+}
+
 /* ---------- structures */
 
 typedef char rasterizer_screen_effect_debug_options_flashes_offset_assert[
@@ -199,6 +234,23 @@ typedef char rasterizer_screen_effect_pixel_shader_size_assert[
 	sizeof(struct pixel_shader_definition) == 0xF0 ? 1 : -1];
 
 /* ---------- globals */
+
+#ifdef HALO_XBOX_CONSOLE
+/* port: the convolution's passes read the last pass's picture from a
+swizzled texture of their own (see rasterizer_screen_effect_swizzled_targets) */
+enum
+{
+	RASTERIZER_SCREEN_EFFECT_SCREEN_WIDTH = 640,
+	RASTERIZER_SCREEN_EFFECT_SCREEN_HEIGHT = 480,
+	RASTERIZER_SCREEN_EFFECT_SWIZZLED_WIDTH = 1024,
+	RASTERIZER_SCREEN_EFFECT_SWIZZLED_HEIGHT = 512,
+	RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN = 8
+};
+
+static boolean screen_effect_source_swizzled = FALSE;
+/* (with a mask, stage 0 reads the mask, not the picture) */
+static boolean screen_effect_source_masked = FALSE;
+#endif
 
 
 /* ---------- private code */
@@ -269,6 +321,8 @@ static void rasterizer_screen_effect_set_texture_transforms(
 		struct bitmap_data const *convolution_bitmap;
 		short x_offset;
 		short y_offset;
+		/* (port: the mask's columns for each pixel's) */
+		real mask_aspect = 1.0f;
 
 		if (parameters->convolution_mask &&
 			(pass > 0 ||
@@ -300,36 +354,31 @@ static void rasterizer_screen_effect_set_texture_transforms(
 		default_scale.i = 1.0f;
 		default_scale.j = 1.0f;
 
-		convolution_scale = TEST_FLAG(convolution_bitmap->flags, _bitmap_linear_bit) ?
-			default_scale : vector2d_reciprocal(&convolution_size);
-#ifdef HALO_CUSTOM_EDITION
-		/* port: a Custom Edition map's zoom mask at its bitmap group's high
-		resolution scale, smaller on the screen than its size
-		(hud_screen_effect_mask_scale, hud_draw.c) */
-		if (convolution_bitmap == parameters->convolution_mask)
 		{
-			real mask_scale = hud_screen_effect_mask_scale(parameters->convolution_mask);
+			boolean custom_edition_map = FALSE;
+			real mask_scale = 1.0f;
 
-			if (mask_scale != 1.0f)
+#ifdef HALO_CUSTOM_EDITION
 			{
-				convolution_size.i *= mask_scale;
-				convolution_size.j *= mask_scale;
-				if (TEST_FLAG(convolution_bitmap->flags, _bitmap_linear_bit))
-				{
-					convolution_scale.i = 1.0f / mask_scale;
-					convolution_scale.j = 1.0f / mask_scale;
-				}
-				else
-					convolution_scale = vector2d_reciprocal(&convolution_size);
+				extern boolean cache_file_tags_are_ce(void);
+
+				custom_edition_map = cache_file_tags_are_ce();
 			}
-		}
+			if (convolution_bitmap == parameters->convolution_mask)
+				mask_scale = hud_screen_effect_mask_scale(parameters->convolution_mask);
 #endif
-
-		scanline_scale = TEST_FLAG(scanline_bitmap->flags, _bitmap_linear_bit) ?
-			default_scale : vector2d_reciprocal(&scanline_size);
-
-		noise_scale = TEST_FLAG(noise_bitmap->flags, _bitmap_linear_bit) ?
-			default_scale : vector2d_reciprocal(&noise_size);
+			rasterizer_screen_effect_bitmap_scale(TEST_FLAG(convolution_bitmap->flags, _bitmap_linear_bit),
+				convolution_bitmap == &viewport_map, custom_edition_map, mask_scale,
+				&convolution_size.i, &convolution_size.j, &convolution_scale.i, &convolution_scale.j);
+			rasterizer_screen_effect_bitmap_scale(TEST_FLAG(scanline_bitmap->flags, _bitmap_linear_bit),
+				scanline_bitmap == &viewport_map, custom_edition_map, 1.0f,
+				&scanline_size.i, &scanline_size.j, &scanline_scale.i, &scanline_scale.j);
+			rasterizer_screen_effect_bitmap_scale(TEST_FLAG(noise_bitmap->flags, _bitmap_linear_bit),
+				noise_bitmap == &viewport_map, custom_edition_map, 1.0f,
+				&noise_size.i, &noise_size.j, &noise_scale.i, &noise_scale.j);
+			/* port: MCC HUD masks retain texels but honor their bitmap size flags. */
+			mcc_hud_mask_transform(convolution_bitmap, &convolution_size, &convolution_scale);
+		}
 
 		screen_scale = TEST_FLAG(viewport_map.flags, _bitmap_linear_bit) ?
 			default_scale : vector2d_reciprocal(&screen_size);
@@ -367,6 +416,21 @@ static void rasterizer_screen_effect_set_texture_transforms(
 		constants[7][2] = 0.0f;
 		constants[7][3] = (screen_size.j + 1.0f - viewport_map.height) * screen_scale.j * 0.5f;
 
+#ifdef HALO_CONSOLE_ANAMORPHIC_SCREEN
+		/* port: the zoom's mask (the sniper rifle's and the pistol's scope)
+		is laid out texel for pixel. A 16:9 television stretches the 640
+		pixels, so the mask is read that much wider across them, narrower on
+		the screen, and round again once stretched; the sides past its
+		texels repeat its edge (clamped), as on the desktop's wide screen */
+		if (convolution_bitmap == parameters->convolution_mask)
+		{
+			mask_aspect = rasterizer_screen_pixel_aspect();
+			constants[0][0] *= mask_aspect;
+			constants[0][3] = (convolution_size.i + 1.0f - viewport_map.width * mask_aspect) *
+				convolution_scale.i * 0.5f;
+		}
+#endif
+
 		x_offset = (global_window_parameters.camera.viewport_bounds.x0 +
 			global_window_parameters.camera.viewport_bounds.x1) / 2 -
 			(global_window_parameters.camera.window_bounds.x1 +
@@ -383,7 +447,7 @@ static void rasterizer_screen_effect_set_texture_transforms(
 		}
 		else if (convolution_bitmap == parameters->convolution_mask)
 		{
-			constants[0][3] += x_offset * convolution_scale.i;
+			constants[0][3] += x_offset * convolution_scale.i * mask_aspect;
 			constants[1][3] += y_offset * convolution_scale.j;
 		}
 
@@ -467,7 +531,7 @@ static void rasterizer_screen_effect_set_texture_transforms(
 				223,
 				main_get_window_count()<=1);
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			/* The native builds draw several frames per tick
 			(port/linux/game/render_interpolation.c): move the noise 30 times
 			a second, as the Xbox did once a frame, not every frame. */
@@ -491,6 +555,23 @@ static void rasterizer_screen_effect_set_texture_transforms(
 #endif
 		}
 
+#ifdef HALO_XBOX_CONSOLE
+		/* (a swizzled texture is addressed from 0 to 1 across its
+		width and height, not in texels as the screen's linear one is) */
+		if (screen_effect_source_swizzled)
+		{
+			short row;
+			short column;
+
+			for (row = screen_effect_source_masked ? 2 : 0; row < 8; row++)
+			{
+				for (column = 0; column < 4; column++)
+					constants[row][column] *= (row & 1) ?
+						1.0f / RASTERIZER_SCREEN_EFFECT_SWIZZLED_HEIGHT :
+						1.0f / RASTERIZER_SCREEN_EFFECT_SWIZZLED_WIDTH;
+			}
+		}
+#endif
 #ifdef HALO_SWITCH_CONSOLE
 		/* port: or handed back (rasterizer_screen_effect_port_texture_transforms) */
 		if (rasterizer_screen_effect_port_constants)
@@ -549,6 +630,139 @@ static real rasterizer_screen_effect_pass_radius(
 	return radius;
 }
 
+#ifdef HALO_XBOX_CONSOLE
+/* port: on the original Xbox a convolution (the CE+ menu's warp, 32
+passes of four taps each) costs the graphics chip 1.75 ms a pass, of which
+1.1 ms is the four reads of the last pass's picture: a linear texture
+(the back buffer, or the depth buffer's memory as the second target), which
+the chip's texture cache reads poorly. Read once, the picture costs 0.8 ms a
+pass. So the even passes, which wrote the depth buffer's memory, write a
+swizzled 1024x512 target instead (2 MB the port sets aside at the start,
+xbox_memory_screen_effect_target), and the odd ones read it: the passes
+still alternate with the back buffer, the first still reads it and the last
+still writes it with the same blend, so the picture is the same.
+A linear texture clamps its reads at the screen's last row and column; the
+swizzled one's last are far past them, so each pass into it also copies
+its last column and row into a margin beside the picture (the margin's
+pixels are that edge's own: the same pass, its texture coordinates held at
+the edge), and a read past the edge finds what the clamp would have given
+it. */
+void *xbox_memory_screen_effect_target(unsigned long *size);
+
+static D3DTexture screen_effect_swizzled_texture;
+static D3DSurface *screen_effect_swizzled_surface = NULL;
+static boolean screen_effect_swizzled_tried = FALSE;
+
+enum
+{
+	/* the texture's format: in Direct3D's first DMA context, its border
+	from the border color, two-dimensional, A8R8G8B8 swizzled, one level,
+	1024 (2^10) by 512 (2^9) */
+	RASTERIZER_SCREEN_EFFECT_SWIZZLED_FORMAT = 0x00000029 | (D3DFMT_A8R8G8B8 << 8) | (1 << 16) | (10 << 20) | (9 << 24),
+	RASTERIZER_SCREEN_EFFECT_SWIZZLED_COMMON = 0x00040001
+};
+
+static boolean rasterizer_screen_effect_swizzled_target(
+	void)
+{
+	void *memory;
+	unsigned long size;
+
+	if (screen_effect_swizzled_tried)
+		return screen_effect_swizzled_surface != NULL;
+	screen_effect_swizzled_tried = TRUE;
+	memory = xbox_memory_screen_effect_target(&size);
+	if (!memory || size < RASTERIZER_SCREEN_EFFECT_SWIZZLED_WIDTH * RASTERIZER_SCREEN_EFFECT_SWIZZLED_HEIGHT * 4)
+		return FALSE;
+	csmemset(&screen_effect_swizzled_texture, 0, sizeof(screen_effect_swizzled_texture));
+	screen_effect_swizzled_texture.Common = RASTERIZER_SCREEN_EFFECT_SWIZZLED_COMMON;
+	screen_effect_swizzled_texture.Format = RASTERIZER_SCREEN_EFFECT_SWIZZLED_FORMAT;
+	D3DResource_Register((D3DResource *)&screen_effect_swizzled_texture, memory);
+	if (IDirect3DTexture8_GetSurfaceLevel(&screen_effect_swizzled_texture, 0, &screen_effect_swizzled_surface) < 0)
+		screen_effect_swizzled_surface = NULL;
+	if (!screen_effect_swizzled_surface)
+		error(_error_silent, "### ERROR the screen effect's swizzled target could not be used; it draws as the Xbox did");
+	return screen_effect_swizzled_surface != NULL;
+}
+
+/* whether this effect's passes may go through the swizzled target: a
+convolution of the whole 640x480 screen, not the video effect, whose reads
+stay within the margin past the screen's edge (a warp reads up to half its
+radius past it, a blur its radius) */
+static boolean rasterizer_screen_effect_uses_swizzled_targets(
+	struct rasterizer_cinematic_screen_effect_parameters const *parameters,
+	short pass_count)
+{
+	return pass_count >= 2 &&
+		parameters->convolution_type != _rasterizer_screen_effect_convolution_type_none &&
+		!parameters->video_on &&
+		parameters->convolution_radius >= 0.0f &&
+		parameters->convolution_radius + 2.0f <= (real)RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN &&
+		main_get_window_count() == 1 &&
+		global_window_parameters.camera.viewport_bounds.x0 == 0 &&
+		global_window_parameters.camera.viewport_bounds.y0 == 0 &&
+		global_window_parameters.camera.viewport_bounds.x1 == RASTERIZER_SCREEN_EFFECT_SCREEN_WIDTH &&
+		global_window_parameters.camera.viewport_bounds.y1 == RASTERIZER_SCREEN_EFFECT_SCREEN_HEIGHT &&
+		rasterizer_screen_effect_swizzled_target();
+}
+
+static void rasterizer_screen_effect_set_viewport(
+	DWORD x,
+	DWORD y,
+	DWORD width,
+	DWORD height)
+{
+	D3DVIEWPORT8 viewport;
+
+	viewport.X = x;
+	viewport.Y = y;
+	viewport.Width = width;
+	viewport.Height = height;
+	viewport.MinZ = 0.0f;
+	viewport.MaxZ = 1.0f;
+	IDirect3DDevice8_SetViewport(global_d3d_device, &viewport);
+}
+
+/* the viewport's quad, its texture coordinates s0 to s1 left to right and
+t0 to t1 top to bottom, in the screen's texels as the passes' are */
+static void rasterizer_screen_effect_draw_margin(
+	real s0,
+	real s1,
+	real t0,
+	real t1)
+{
+	IDirect3DDevice8_Begin(global_d3d_device, D3DPT_TRIANGLEFAN);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, s0, t1);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, _rasterizer_vertex_register_position, -1.0f, -1.0f);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, s1, t1);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, _rasterizer_vertex_register_position, 1.0f, -1.0f);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, s1, t0);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, _rasterizer_vertex_register_position, 1.0f, 1.0f);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, s0, t0);
+	IDirect3DDevice8_SetVertexData2f(global_d3d_device, _rasterizer_vertex_register_position, -1.0f, 1.0f);
+	IDirect3DDevice8_End(global_d3d_device);
+}
+
+/* the last column and row of the pass just drawn into a swizzled target,
+again past the screen's edge: the right margin, the bottom one and their
+corner, each pixel the edge pixel beside it (its texture coordinates are
+those of the edge pixels' centers) */
+static void rasterizer_screen_effect_draw_margins(
+	short width,
+	short height)
+{
+	real last_s = (real)width - 0.5f;
+	real last_t = (real)height - 0.5f;
+
+	rasterizer_screen_effect_set_viewport(width, 0, RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN, height);
+	rasterizer_screen_effect_draw_margin(last_s, last_s, 0.0f, (real)height);
+	rasterizer_screen_effect_set_viewport(0, height, width, RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN);
+	rasterizer_screen_effect_draw_margin(0.0f, (real)width, last_t, last_t);
+	rasterizer_screen_effect_set_viewport(width, height, RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN,
+		RASTERIZER_SCREEN_EFFECT_SWIZZLED_MARGIN);
+	rasterizer_screen_effect_draw_margin(last_s, last_s, last_t, last_t);
+}
+#endif
 #ifdef HALO_SWITCH_CONSOLE
 /* port: a pass's constants, as rasterizer_screen_effect_set_texture_transforms
 sets them, handed back instead of set (rasterizer_screen_effect_port_constants) */
@@ -566,8 +780,9 @@ static void rasterizer_screen_effect_port_texture_transforms(
 /* port: the zoom's warp (a convolution mask and the warp convolution, as the
 sniper rifle's and the pistol's zoom draw) drawn small on the Switch, unless
 debug.original_zoom is set (halo_screen_fast_warp). The game's passes each read the whole
-screen four times and write it once, and the native builds draw several
-times the passes (the steps in _rasterizer_screen_effect): 5 ms of a 720p
+screen four times and write it once, and the native builds drew several
+times the passes (the steps _rasterizer_screen_effect drew before its extra
+passes): 5 ms of a 720p
 frame's GPU time. Here the screen is copied to a target of about 360 lines,
 the game's own passes (as many as the Xbox drew, with its own spread) blur
 that copy, and one pass over the screen blends the blur over it
@@ -888,7 +1103,8 @@ static boolean rasterizer_screen_effect_port_fast_warp(
 on the Switch, unless debug.original_blur is set (halo_screen_fast_blur).
 Each of its passes averages four copies of the screen, apart diagonally by
 its radius; the native builds drew several times the passes at the
-display's resolution (the steps in _rasterizer_screen_effect), up to 24
+display's resolution (the steps _rasterizer_screen_effect drew before its
+extra passes), up to 24
 passes of 1080p in a cutscene, 39 ms of a frame. Here the game's own passes,
 as many as the Xbox drew with its radius, go through the targets of the
 zoom's warp (about 360 lines): the first reads the screen and writes a small
@@ -1036,6 +1252,45 @@ static boolean rasterizer_screen_effect_video_borders(
 	return success;
 }
 
+/* port: the shader translator turns Direct3D's pixel centers (on integers)
+into OpenGL's (on halves) by moving every vertex half a pixel right and down,
+a pixel of the game's 480 lines (nv2a_vsh.c). The screen is drawn at several
+of the display's pixels to one of those (halo_screen_scale), so a pass's quad
+started half a game pixel inside its target's left and top edges, and the
+display's pixels there were never drawn: each pass of a scope's zoom warp read
+their stale contents and drew them farther in, a dark band down the left of
+the blur and along its top (the right and bottom edges are clamped to drawn
+pixels). Move the quad back by that half pixel, a pixel of the viewport it
+draws into (the whole surface for the second render-primary surface, the
+window for the primary: rasterizer_set_target), and return how far its
+texture coordinates, in the viewport's pixels, move with it, so that every
+pixel samples where it did and the quad covers the whole viewport. */
+static real rasterizer_screen_effect_cover_target(
+	short destination_target,
+	short viewport_width,
+	short viewport_height,
+	real_rectangle2d *vertex_bounds)
+{
+	real half_pixel_x;
+	real half_pixel_y;
+
+	if (destination_target == _rasterizer_target_screen_effect)
+	{
+		half_pixel_x = 1.0f / (real)halo_screen_width();
+		half_pixel_y = 1.0f / 480.0f;
+	}
+	else
+	{
+		half_pixel_x = 1.0f / (real)viewport_width;
+		half_pixel_y = 1.0f / (real)viewport_height;
+	}
+	vertex_bounds->x0 -= half_pixel_x;
+	vertex_bounds->x1 -= half_pixel_x;
+	vertex_bounds->y0 += half_pixel_y;
+	vertex_bounds->y1 += half_pixel_y;
+
+	return 0.5f;
+}
 /* ---------- public code */
 
 #ifndef HALO_N3DS /* port: (Halo3DS) its native code has this */
@@ -1148,14 +1403,15 @@ void _rasterizer_screen_effect(
 #endif
 		short source_target;
 		short destination_target;
+#ifdef HALO_XBOX_CONSOLE
+		boolean swizzled_passes;
+#endif
 		short stage;
 		short viewport_width;
 		short viewport_height;
-		short pixel_x0;
-		short pixel_y0;
-		short pixel_x1;
-		short pixel_y1;
 		real_rectangle2d vertex_bounds;
+		/* port: rasterizer_screen_effect_cover_target */
+		real texel_shift;
 		unsigned long light_enhancement_input;
 		unsigned long desaturation_input;
 		struct rasterizer_cinematic_screen_effect_parameters scaled_parameters;
@@ -1233,6 +1489,9 @@ void _rasterizer_screen_effect(
 			_rasterizer_vertex_type_screen,
 			_rasterizer_vertex_shader_permutation_default);
 		HALO_PERF_COUNT(_halo_perf_screen_effect_passes, pass_count);
+#ifdef HALO_XBOX_CONSOLE
+		swizzled_passes = rasterizer_screen_effect_uses_swizzled_targets(parameters, pass_count);
+#endif
 
 		for (pass = 0; pass < pass_count; pass++)
 		{
@@ -1349,6 +1608,13 @@ void _rasterizer_screen_effect(
 					{
 						if (stage == 0)
 							rasterizer_set_texture_bitmap_data(0, parameters->convolution_mask);
+#ifdef HALO_XBOX_CONSOLE
+						else if (swizzled_passes && (pass & 1))
+							IDirect3DDevice8_SetTexture(
+								global_d3d_device,
+								stage,
+								(D3DBaseTexture *)&screen_effect_swizzled_texture);
+#endif
 						else if (stage == 1)
 							rasterizer_set_target_as_texture(1, source_target, FALSE);
 						else if (stage == 2)
@@ -1360,6 +1626,14 @@ void _rasterizer_screen_effect(
 					}
 					else
 					{
+#ifdef HALO_XBOX_CONSOLE
+						if (swizzled_passes && (pass & 1))
+							IDirect3DDevice8_SetTexture(
+								global_d3d_device,
+								stage,
+								(D3DBaseTexture *)&screen_effect_swizzled_texture);
+						else
+#endif
 						if (stage == 0)
 							rasterizer_set_target_as_texture(0, source_target, FALSE);
 						else if (stage == 1)
@@ -1415,6 +1689,10 @@ void _rasterizer_screen_effect(
 					pass,
 					stock_pass_count);
 			}
+#ifdef HALO_XBOX_CONSOLE
+			screen_effect_source_swizzled = swizzled_passes && (pass & 1);
+			screen_effect_source_masked = parameters->convolution_mask != NULL;
+#endif
 #ifdef HALO_SWITCH_CONSOLE
 			/* port: a blur drawn small reads the small target the pass before
 			wrote, its coordinates in that target's texels, and draws into the
@@ -1445,7 +1723,26 @@ void _rasterizer_screen_effect(
 			}
 			else
 #endif
-			rasterizer_screen_effect_set_texture_transforms(parameters, pass, pass_count);
+			{
+				rasterizer_screen_effect_set_texture_transforms(parameters, pass, pass_count);
+			}
+
+#ifdef HALO_XBOX_CONSOLE
+			screen_effect_source_swizzled = FALSE;
+			if (swizzled_passes && !(pass & 1))
+			{
+				IDirect3DDevice8_SetRenderTarget(
+					global_d3d_device,
+					screen_effect_swizzled_surface,
+					NULL);
+				rasterizer_screen_effect_set_viewport(
+					0,
+					0,
+					RASTERIZER_SCREEN_EFFECT_SCREEN_WIDTH,
+					RASTERIZER_SCREEN_EFFECT_SCREEN_HEIGHT);
+			}
+			else
+#endif
 
 #ifdef HALO_SWITCH_CONSOLE
 			if (port_blur && pass < pass_count - 1)
@@ -1747,33 +2044,14 @@ void _rasterizer_screen_effect(
 				vertex_bounds.x1 = vertex_bounds.y0 = 1.0f;
 			}
 
-			pixel_x0 = 0;
-			pixel_y0 = 0;
-			pixel_x1 = viewport_width;
-			pixel_y1 = viewport_height;
-#ifndef HALO_XBOX_CONSOLE
-			/* port: the native builds move each screen-space vertex half a
-			pixel of the game's right and down (nv2a_vsh.c), as the HUD's
-			quads are offset half a pixel left and up to meet the Xbox's
-			pixel centers. This quad covers the whole view and is not
-			offset, so with the screen drawn at several pixels to the
-			Xbox's one, its top row and left column of pixels were left
-			out: the zoom's scope mask and blur did not reach them. A pixel
-			of the game more on each side covers them; the view's bounds
-			clip the rest, and the texture coordinates keep to the same
-			pixels. */
-			if (!(pass == 0 && main_get_window_count() > 1 && pass_count != 1))
-			{
-				vertex_bounds.x0 -= 2.0f / (real)viewport_width;
-				vertex_bounds.x1 += 2.0f / (real)viewport_width;
-				vertex_bounds.y0 += 2.0f / (real)viewport_height;
-				vertex_bounds.y1 -= 2.0f / (real)viewport_height;
-				pixel_x0 -= 1;
-				pixel_y0 -= 1;
-				pixel_x1 += 1;
-				pixel_y1 += 1;
-			}
-#endif
+			/* port: the quad covers its whole viewport on a screen drawn at
+			more pixels than the Xbox's; its texture coordinates are floats,
+			moved with it (rasterizer_screen_effect_cover_target) */
+			texel_shift = rasterizer_screen_effect_cover_target(
+				destination_target,
+				viewport_width,
+				viewport_height,
+				&vertex_bounds);
 
 			if (IDirect3DDevice8_Begin(
 				global_d3d_device,
@@ -1789,11 +2067,11 @@ void _rasterizer_screen_effect(
 					"IDirect3DDevice8_Begin(global_d3d_device, D3DPT_TRIANGLEFAN)");
 			}
 
-			if (IDirect3DDevice8_SetVertexData2s(
+			if (IDirect3DDevice8_SetVertexData2f(
 				global_d3d_device,
 				4,
-				pixel_x0,
-				pixel_y1) >= 0 && success)
+				-texel_shift,
+				(real)viewport_height - texel_shift) >= 0 && success)
 			{
 				success = TRUE;
 			}
@@ -1802,7 +2080,7 @@ void _rasterizer_screen_effect(
 				success = FALSE;
 				rasterizer_error(
 					0,
-					"IDirect3DDevice8_SetVertexData2s(global_d3d_device, 4, pixel_x0, pixel_y1)");
+					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, -texel_shift, viewport_height - texel_shift)");
 			}
 
 			if (IDirect3DDevice8_SetVertexData2f(
@@ -1821,11 +2099,11 @@ void _rasterizer_screen_effect(
 					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, VSDE_VERTEX, vertex_bounds.x0, vertex_bounds.y1)");
 			}
 
-			if (IDirect3DDevice8_SetVertexData2s(
+			if (IDirect3DDevice8_SetVertexData2f(
 				global_d3d_device,
 				4,
-				pixel_x1,
-				pixel_y1) >= 0 && success)
+				(real)viewport_width - texel_shift,
+				(real)viewport_height - texel_shift) >= 0 && success)
 			{
 				success = TRUE;
 			}
@@ -1834,7 +2112,7 @@ void _rasterizer_screen_effect(
 				success = FALSE;
 				rasterizer_error(
 					0,
-					"IDirect3DDevice8_SetVertexData2s(global_d3d_device, 4, pixel_x1, pixel_y1)");
+					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, viewport_width - texel_shift, viewport_height - texel_shift)");
 			}
 
 			if (IDirect3DDevice8_SetVertexData2f(
@@ -1853,11 +2131,11 @@ void _rasterizer_screen_effect(
 					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, VSDE_VERTEX, vertex_bounds.x1, vertex_bounds.y1)");
 			}
 
-			if (IDirect3DDevice8_SetVertexData2s(
+			if (IDirect3DDevice8_SetVertexData2f(
 				global_d3d_device,
 				4,
-				pixel_x1,
-				pixel_y0) >= 0 && success)
+				(real)viewport_width - texel_shift,
+				-texel_shift) >= 0 && success)
 			{
 				success = TRUE;
 			}
@@ -1866,7 +2144,7 @@ void _rasterizer_screen_effect(
 				success = FALSE;
 				rasterizer_error(
 					0,
-					"IDirect3DDevice8_SetVertexData2s(global_d3d_device, 4, pixel_x1, pixel_y0)");
+					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, viewport_width - texel_shift, -texel_shift)");
 			}
 
 			if (IDirect3DDevice8_SetVertexData2f(
@@ -1885,11 +2163,11 @@ void _rasterizer_screen_effect(
 					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, VSDE_VERTEX, vertex_bounds.x1, vertex_bounds.y0)");
 			}
 
-			if (IDirect3DDevice8_SetVertexData2s(
+			if (IDirect3DDevice8_SetVertexData2f(
 				global_d3d_device,
 				4,
-				pixel_x0,
-				pixel_y0) >= 0 && success)
+				-texel_shift,
+				-texel_shift) >= 0 && success)
 			{
 				success = TRUE;
 			}
@@ -1898,7 +2176,7 @@ void _rasterizer_screen_effect(
 				success = FALSE;
 				rasterizer_error(
 					0,
-					"IDirect3DDevice8_SetVertexData2s(global_d3d_device, 4, pixel_x0, pixel_y0)");
+					"IDirect3DDevice8_SetVertexData2f(global_d3d_device, 4, -texel_shift, -texel_shift)");
 			}
 
 			if (IDirect3DDevice8_SetVertexData2f(
@@ -1928,6 +2206,10 @@ void _rasterizer_screen_effect(
 					0,
 					"IDirect3DDevice8_End(global_d3d_device)");
 			}
+#ifdef HALO_XBOX_CONSOLE
+			if (swizzled_passes && !(pass & 1))
+				rasterizer_screen_effect_draw_margins(viewport_width, viewport_height);
+#endif
 		}
 
 		success = rasterizer_screen_effect_video_borders(parameters->video_on, viewport_width, viewport_height) && success;
@@ -1968,7 +2250,8 @@ void _rasterizer_screen_flash(
 
 	rasterizer_profile_begin(_rasterizer_profile_screen_flash);
 
-	if (rasterizer_debug_options.screen_flash_enabled &&
+	/* port: MCC separates a loading fade from ordinary damage flashes. */
+	if ((rasterizer_debug_options.screen_flash_enabled || mcc_campaign_fade_active()) &&
 		global_window_parameters.screen_flash.type != _render_screen_flash_type_none)
 	{
 		flash_color.alpha = global_window_parameters.screen_flash.intensity *

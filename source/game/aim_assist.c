@@ -44,7 +44,6 @@ symbols in this file:
 
 #include "cseries.h"
 #include "game/aim_assist.h"
-#include "game_modes.h" /* port: port/linux/game/game_modes.c */
 
 #include "camera/director.h"
 #include "camera/observer.h"
@@ -68,6 +67,8 @@ symbols in this file:
 #include "units/bipeds.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "mcc_skulls.h" /* port: MCC's skulls on MCC maps */
+#include "game_modes.h" /* port: Hardcore's aim (docs/modes.md) */
 
 /* ---------- constants */
 
@@ -180,6 +181,10 @@ static boolean unit_get_aim_assist_parameters(
 		struct unit_datum *unit= unit_get(unit_index);
 		long weapon_index= unit_inventory_get_weapon(unit_index, unit->unit.current_weapon_index);
 
+		/* port: none for a player under MCC's Eye Patch skull, "Auto aim
+		features disabled for all weapons" (mcc_skulls.c) */
+		if (weapon_index!=NONE && unit->unit.player_index!=NONE && mcc_skull_active(MCC_SKULL_EYE_PATCH))
+			return FALSE;
 		if (weapon_index!=NONE)
 		{
 			struct weapon_datum *weapon= weapon_get(weapon_index);
@@ -195,7 +200,7 @@ static boolean unit_get_aim_assist_parameters(
 				parameters->magnetism_angle= weapon_definition->weapon.aim_assist_parameters.magnetism_angle*inverse_magnification;
 				parameters->magnetism_distance= weapon_definition->weapon.aim_assist_parameters.magnetism_distance*magnification;
 				parameters->deviation_angle= MAX(weapon_definition->weapon.aim_assist_parameters.deviation_angle,
-					weapon_definition->weapon.aim_assist_parameters.autoaim_angle)*inverse_magnification;
+					weapon_definition->weapon.aim_assist_parameters.autoaim_angle)*inverse_magnification; HALO2({ void h3_spec_aim_weapon(long weapon_definition_index, real magnification, struct aim_assist_parameters const *parameters); /* port: a Halo 3 weapon's own aim assist falloff distances (h3_spec_weapons.c) */ h3_spec_aim_weapon(weapon->definition_index, magnification, parameters); })
 
 				return TRUE;
 			}
@@ -203,6 +208,26 @@ static boolean unit_get_aim_assist_parameters(
 	}
 
 	return FALSE;
+}
+
+/* port: reusable target query; MCC ray construction stays in mcc_projectiles.c. */
+long player_get_aim_assist_target(long player_index, real_point3d const *position,
+	real_vector3d const *direction, real_point3d *target_position, real *autoaim_level)
+{
+	struct player_datum *player = player_get(player_index);
+	long unit_index = unit_get_aiming_unit_index(player->unit_index);
+	struct aim_assist_parameters parameters;
+	struct aim_assist_target target;
+
+	*autoaim_level = 0.0f;
+	if (unit_get_aim_assist_parameters(unit_index, unit_get_zoom_level(unit_index), &parameters) &&
+		aim_assist(&parameters, position, direction, player->unit_index, player->team_index, &target))
+	{
+		*target_position = target.position;
+		*autoaim_level = target.autoaim_level;
+		return target.object_index;
+	}
+	return NONE;
 }
 
 static int compare_targets(
@@ -353,7 +378,7 @@ boolean aim_assist_compute_target(
 		target->autoaim_level= compute_composite_attenuation(target->distance, parameters->autoaim_distance,
 			angle, parameters->autoaim_angle);
 		target->magnetism_level= compute_composite_attenuation(target->distance, parameters->magnetism_distance,
-			angle, parameters->magnetism_angle);
+			angle, parameters->magnetism_angle); HALO2({ void h3_spec_aim_levels(struct aim_assist_parameters const *parameters, real distance, real angle, real *autoaim_level, real *magnetism_level); /* port: with a Halo 3 weapon, full to its own falloff distances (h3_spec_weapons.c) */ h3_spec_aim_levels(parameters, target->distance, angle, &target->autoaim_level, &target->magnetism_level); })
 		if (target->magnetism_level>0.f)
 		{
 			struct unit_datum *unit= unit_get(target->object_index);
@@ -402,6 +427,34 @@ boolean autoaim_compute_target(
 	return result;
 }
 
+/* port: autoaim_compute_target(...) && fabs(target_angle) < maximum_angle,
+the angle tested before the line of sight. The line of sight is a ray
+through the structure and the objects; it is now cast only for a target
+inside the cone. The target point, direction and angle are worked out as
+autoaim_compute_target works them out, so the answer is the same. */
+boolean autoaim_target_within_angle(
+	long object_index,
+	real_point3d const *position,
+	real_vector3d const *direction,
+	long unit_index,
+	double maximum_angle)
+{
+	real_point3d target_position;
+	real_vector3d target_direction;
+	real target_distance;
+	real target_angle;
+
+	object_compute_autoaim_target(object_index, position, direction, &target_position);
+	vector_from_points3d(position, &target_position, &target_direction);
+	target_distance= normalize3d(&target_direction);
+	if (target_distance==0.f)
+		return FALSE;
+	target_angle= arccosine(PIN(dot_product3d(direction, &target_direction), -1.f, 1.f));
+	if (!(fabs(target_angle) < maximum_angle))
+		return FALSE;
+	return aim_assist_clear_line_of_sight(position, &target_position, unit_index, object_index);
+}
+
 static short find_aim_assist_targets_recursive(
 	struct aim_assist_parameters const *parameters,
 	long object_index,
@@ -423,7 +476,7 @@ static short find_aim_assist_targets_recursive(
 
 		if (TEST_FLAG(_object_mask_unit, object->object.type) &&
 			!TEST_FLAG(object->object.flags, _object_invisible_bit) &&
-			unit_get(object_index)->unit.active_camouflage<1.f &&
+			unit_get(object_index)->unit.active_camouflage<HALO2_ELSE(__extension__ ({ boolean halo3_mode_active(void); /* port: Halo 3 passes over a target 0.9 or more camouflaged (tu/blamlibxbox/aim_assist.cpp:391, Aaron Summers' decomp f0728e3) */ halo3_mode_active() ? 0.9f : 1.f; }), 1.f) &&
 			sphere_intersects_cone3d(&object->object.bounding_sphere_center, object->object.bounding_sphere_radius,
 				position, direction, distance, angle_sine, angle_cosine))
 		{
@@ -508,10 +561,7 @@ boolean aim_assist(
 	short ignore_team_index,
 	struct aim_assist_target *target)
 {
-	/* port: Hardcore has no aim assist: no autoaim, no magnetism */
-	if (game_modes_aim_assist_off())
-		return FALSE;
-	if (scenario_leaf_index_from_point(position)!=NONE)
+	HALO2({ int h2_aim_find(struct aim_assist_parameters const *parameters, real_point3d const *position, real_vector3d const *direction, long ignore_object_index, short ignore_team_index, long *object_index, real_point3d *point, real *autoaim_level, real *magnetism_level); /* port: on a Halo 2 level Halo 2's search: capsule and model targets, three scores (h2_aim.c) */ int found= h2_aim_find(parameters, position, direction, ignore_object_index, ignore_team_index, &target->object_index, &target->position, &target->autoaim_level, &target->magnetism_level); if (found>=0) { if (found) { vector_from_points3d(position, &target->position, &target->vector); target->direction= target->vector; target->distance= normalize3d(&target->direction); target->angle= arccosine(PIN(dot_product3d(direction, &target->direction), -1.f, 1.f)); } return found!=0; } }) if (scenario_leaf_index_from_point(position)!=NONE)
 	{
 		short cluster_index= TAG_BLOCK_GET_ELEMENT(
 			&global_structure_bsp_get()->leaves,
@@ -568,7 +618,12 @@ long player_aim_projectile_preview(
 		global_current_collision_user_depth < MAXIMUM_COLLISION_USER_STACK_DEPTH);
 	global_current_collision_users[global_current_collision_user_depth++] = _collision_user_aim_assist;
 
-	if (unit_get_aim_assist_parameters(aiming_unit_index, unit_get_zoom_level(aiming_unit_index), &parameters))
+	if (
+#ifdef HALO_GAME_MODES
+		/* port: Hardcore: no autoaim (game_modes.c) */
+		!game_mode_no_aim_assist() &&
+#endif
+		unit_get_aim_assist_parameters(aiming_unit_index, unit_get_zoom_level(aiming_unit_index), &parameters))
 	{
 		real_point3d camera_position;
 		real_vector3d camera_direction;
@@ -585,6 +640,7 @@ long player_aim_projectile_preview(
 
 			if (aim_assist(&parameters, &camera_position, &camera_direction, player->unit_index, player->team_index, &target))
 			{
+				HALO2({ extern void h3_spec_aim_point(long unit_index, long target_object_index, real_point3d const *from, real_vector3d const *direction, real_point3d *point, real *autoaim_level); /* port: a Halo 3 weapon's autoaim pulls to the target's head or pelvis (h3_spec_weapons.c) */ h3_spec_aim_point(player->unit_index, target.object_index, &camera_position, &camera_direction, &target.position, &target.autoaim_level); })
 				vector_from_points3d(position, &target.position, &target_direction);
 				if (normalize3d(&target_direction)==0.f)
 				{
@@ -592,7 +648,7 @@ long player_aim_projectile_preview(
 				}
 
 				autoaim_level= target.autoaim_level;
-				target_object_index= target.object_index;
+				target_object_index= target.object_index; HALO2({ long h3_spec_aim_target(long target_object_index, real autoaim_level); /* port: a Halo 3 weapon's round is guided to what its autoaim reaches only (h3_spec_weapons.c) */ target_object_index= h3_spec_aim_target(target_object_index, autoaim_level); })
 			}
 		}
 
@@ -623,7 +679,7 @@ long player_aim_projectile_preview(
 			}
 		}
 
-		/* Blend toward the autoaim target, then pin inside the deviation cone. */
+		/* Blend toward the autoaim target, then pin inside the deviation cone. */ HALO2(if (!__extension__ ({ boolean h2_aim_bend(long player_index, long target_object_index, real_vector3d const *from, real_vector3d const *to, real level, real deviation_angle, real_vector3d *direction); h2_aim_bend(player_index, target_object_index, &collision_direction, &target_direction, autoaim_level, parameters.deviation_angle, direction); }))) /* port: on a Halo 2 level on foot no deviation cone (h2_aim.c) */
 		{
 			real_vector3d desired_direction;
 
@@ -674,7 +730,13 @@ long local_player_aim_assist(
 		long aiming_unit_index= unit_get_aiming_unit_index(player->unit_index);
 		struct aim_assist_parameters parameters;
 
-		if (unit_get_aim_assist_parameters(aiming_unit_index, player_control_get_zoom_level(local_player_index), &parameters))
+		if (
+#ifdef HALO_GAME_MODES
+			/* port: Hardcore: no autoaim and no magnetism, for every input
+			device (game_modes.c) */
+			!game_mode_no_aim_assist() &&
+#endif
+			unit_get_aim_assist_parameters(aiming_unit_index, player_control_get_zoom_level(local_player_index), &parameters))
 		{
 			struct observer_result const *camera= observer_get_camera(local_player_index);
 			struct aim_assist_target target;

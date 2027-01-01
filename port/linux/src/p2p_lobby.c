@@ -18,10 +18,16 @@ false details:
 	password's key, 56: p2p_seal_token; a tombstone's zero), players, most
 	players, the gametype's engine (1 each), the game's name,
 	map and gametype (a length byte, then up to 32, 32 and 24 characters of
-	printable ASCII), a stamp (8: the game's kind, an OpenCE gametype's mode
-	and Hardcore, port/linux/game/game_modes.h's game_modes_kind; the rest
-	reserved, zero), and the signature (64) of "hceu-lobby-1" and all before
-	it.
+	printable ASCII), a stamp (8: its first byte the game's kind, an OpenCE
+	gametype's mode and Hardcore, port/linux/game/game_modes.h's
+	game_modes_kind; OpenCE's network version 46: its second byte the
+	population's format, 1 when the players byte counts people alone and the
+	third byte the bots, and its fourth the map's format, 0 not said, 1 Xbox,
+	2 Custom Edition, 3 MCC, both whatever number the host announces, none in
+	a tombstone; the rest reserved, zero), and the signature (64) of
+	"hceu-lobby-1" and all before it. A browser of OpenCE's 46 turns away a
+	listing whose people and bots are more than its most players (or whose
+	most is 0 or over 128), so a host says the bots only when they fit.
 
 Each host has a slot, hceu/3/lobby/s/<its key's hash in hex>: its listing,
 retained on every broker (and expiring there after LISTING_EXPIRY seconds
@@ -40,7 +46,9 @@ one deletes or keeps is no authority, so
   left it, and a live one only within LIVE_WINDOW, so an old listing
   published again by someone else does not list a game long gone), takes
   a host's closing listing (a tombstone) as its end, and ignores an
-  emptied slot (a wipe is not a delete).
+  emptied slot (a wipe is not a delete);
+- on Refresh, a browser drops a game not heard within REFRESH_WAIT of its
+  query going out, unless a master server lists it.
 A host that stops publishes a tombstone, then clears its slot. Going private
 makes a new invite (p2p.c), so a listing seen before lets no one in.
 
@@ -55,14 +63,21 @@ going private does.
 Checking signatures takes work, and anyone can send listings: at most
 VERIFY_BUDGET milliseconds of it each pass of the p2p thread, from a queue
 of MAXIMUM_QUEUED; the rest is dropped (hosts publish again). A listing that
-could not be shown (another network version's, or one outside its time
-window) is dropped before it takes a place there (listing_wanted): on
-subscribing, a broker sends every slot it keeps, and on a public one most
-are games long gone, which filled the queue and crowded out live games.
+could not be shown (one outside its time window) is dropped before it takes
+a place there (listing_wanted), and when the queue is full one this build
+joins takes the place of one it does not: on subscribing, a broker sends
+every slot it keeps, and on a public one most are games long gone or of
+other versions, which filled the queue and crowded out live games
+(tools/p2p_lobby_check.c's burst, ChupathingyCE's d98e604c2).
 
 Each game's host is probed for its ping (p2p_probe_start: the tunnel to it
-timed, p2p.c), a few at once, again each PROBE_REFRESH and on Refresh. A
-game with a password is not: its token is sealed.
+timed, p2p.c), a few at once, in the order the browser shows the games
+(p2p_lobby_shown), those it does not show last, again each PROBE_REFRESH
+and on Refresh. A game with a password is not: its token is sealed. The
+probes wait for the listings queued to be shown first, so that they start
+in the order shown, but at most PROBE_HOLD after the browser opens or
+Refresh: anyone can send listings, and a queue kept full would hold them
+back for good.
 */
 
 #include "platform.h"
@@ -74,6 +89,7 @@ game with a password is not: its token is sealed.
 #include "server_master.h"
 #include "master_list.h"
 #include "delta_compat.h"
+#include "titles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +122,19 @@ enum
 	both) */
 	_listing_chupa_dedicated = 128,
 	STAMP_SIZE = 8,
+	/* the stamp's bytes from OpenCE's version 46 (STAMP_KIND is version
+	37's): the population's format, the bots, the map's format */
+	STAMP_KIND = 0,
+	STAMP_POPULATION = 1,
+	STAMP_BOTS = 2,
+	STAMP_MAP_FORMAT = 3,
+	/* (ours: a Halo 2 or Halo 3 host's title, its number, its last byte;
+	0 from every other host, OpenCE's included: titles.h) */
+	STAMP_TITLE = TITLES_LISTING_STAMP_TITLE,
+	/* the population's formats: the players byte is everyone, or people
+	alone with the bots in their own byte */
+	STAMP_POPULATION_TOGETHER = 0,
+	STAMP_POPULATION_SEPARATE_BOTS = 1,
 	/* the signed part's end: everything but the signature */
 	MAXIMUM_LISTING_SIZE = 2 + 1 + 2 + 1 + 4 + 4 + P2P_KEY_SIZE + P2P_SEALED_TOKEN_SIZE + 3 +
 		(1 + P2P_LISTING_NAME_SIZE) + (1 + P2P_LISTING_MAP_SIZE) + (1 + P2P_LISTING_GAMETYPE_SIZE) + STAMP_SIZE +
@@ -120,6 +149,9 @@ enum
 	MAXIMUM_GAMES = 256,
 	MAXIMUM_TOMBSTONES = 256,
 #endif
+	/* (a burst of current listings, as a broker's on subscribing: 292 bytes
+	each, 37 KB in all on every platform; the original Xbox builds no
+	public games, port/xbox/src/xbox_p2p.c) */
 	MAXIMUM_QUEUED = 128,
 
 	/* milliseconds */
@@ -127,7 +159,11 @@ enum
 	TRIGGER_INTERVAL = 5000,
 	QUERY_JITTER = 2000,
 	GAME_EXPIRY = 90000,
+	/* (a host asked publishes within QUERY_JITTER, or TRIGGER_INTERVAL after
+	its last publish) */
+	REFRESH_WAIT = TRIGGER_INTERVAL + QUERY_JITTER,
 	PROBE_REFRESH = 120000,
+	PROBE_HOLD = 1000,
 	TOMBSTONE_TIME = 600000,
 	VERIFY_BUDGET = 2,
 	/* seconds */
@@ -170,11 +206,20 @@ struct listing
 	unsigned char sealed_token[P2P_SEALED_TOKEN_SIZE];
 	int player_count, maximum_player_count, engine_type;
 	char name[P2P_LISTING_NAME_SIZE + 1];
+	/* (as sent, for the blocked-names check: struct p2p_listing's) */
+	char name_utf8[P2P_LISTING_NAME_SIZE + 1];
 	char map[P2P_LISTING_MAP_SIZE + 1];
 	char gametype[P2P_LISTING_GAMETYPE_SIZE + 1];
 	/* the stamp's first byte: the game's kind (version 37; the rest of the
 	stamp is reserved, and whatever it holds is signed over and kept) */
 	unsigned char kind;
+	/* the stamp's bots (-1: not said, or said wrong: more than fit) and map
+	format (P2P_MAP_*: P2P_MAP_UNKNOWN for one not known) */
+	int bot_count;
+	int map_format;
+	/* the title its host says (TITLE_UNKNOWN: none, Halo 1 unless its
+	engine is the Shadowrun prototype's: titles_of_listing) */
+	int title;
 	/* the signed part's size */
 	int signed_size;
 };
@@ -192,12 +237,16 @@ struct game
 	/* its invite's token (none: a password's game); its host's ping
 	(-1: not known), whether it is being probed, and when it last was (0:
 	due; else odd, and never ahead of the clock, which elapsed reads as
-	long past) */
+	long past); whether Refresh asked for it to be timed again, until that
+	probe ends */
 	int has_token;
 	unsigned char token[P2P_TOKEN_SIZE];
 	int ping;
 	int probing;
 	unsigned long probed_time;
+	int refreshing;
+	/* its place in the browser's list, from 1 (0: not shown) */
+	int shown;
 	/* listed by a master server (master_list.c) lately: not probed (the
 	player's address is not told to every server listed), and when */
 	int master;
@@ -231,10 +280,21 @@ static struct
 	char map[P2P_LISTING_MAP_SIZE + 1];
 	char gametype[P2P_LISTING_GAMETYPE_SIZE + 1];
 	int engine_type;
+	/* the game's kind (version 37: the game modes layer's mode and
+	Hardcore), the stamp's first byte to a host announcing 37 or later */
 	int kind;
+	/* the hosted game's bots among its players (said: population_said,
+	else not known) and its map's format (P2P_MAP_*), the stamp's
+	(p2p_set_game_population) */
+	int population_said;
+	int bot_count;
+	int map_format;
 	int flags;
 	/* a dedicated server hosts (p2p_set_hosting_dedicated) */
 	int dedicated;
+	/* the version the game's server advertises (p2p_set_game_listing's:
+	network_game_server_advertised_version, 0 until it says one) */
+	unsigned int version;
 	int player_count, maximum_player_count;
 	/* the counts the last publish was made with (a change publishes again) */
 	int published_player_count, published_maximum_player_count;
@@ -262,7 +322,13 @@ static struct
 
 	/* browsing */
 	int browsing;
+	/* when the browser opened or was refreshed (the probes wait at most
+	PROBE_HOLD from it for the queue) */
+	unsigned long browse_time;
 	int query_wanted;
+	int refresh_wanted;
+	/* when Refresh's query went out; 0 while no wait runs */
+	unsigned long refresh_time;
 	struct queued queue[MAXIMUM_QUEUED];
 	int queue_count;
 	struct game games[MAXIMUM_GAMES];
@@ -346,14 +412,44 @@ static int put_text(unsigned char *bytes, const char *text, int maximum)
 	return 1 + length;
 }
 
+/* (p2p.h: the host's advertisement's version, and its listing's. Port, this
+fork: the number its host announces, delta_legacy_announce (Delta's: a legacy
+table may raise it), unless network.advertise_version chooses another this
+build plays with) */
+unsigned int network_version_advertised(int mcc)
+{
+	long chosen = config_integer("network.advertise_version");
+	unsigned int version = (unsigned int)delta_legacy_announce();
+
+	if (chosen > 0 && chosen <= 0xFFFF && HALO_PORT_NETWORK_VERSION_PLAYS(chosen, 0))
+		version = (unsigned int)chosen;
+	if (mcc && !HALO_PORT_NETWORK_VERSION_PLAYS(version, 1))
+		version = HALO_PORT_NETWORK_VERSION_OLDEST_MCC;
+	return version;
+}
+
+/* the version the listing says: the game's server's, which it chooses by
+the level's path (the listing's map may be an MCC map's title: OpenCE's
+799a12478) and says 45 while a round needs one of OpenCE's join features,
+as OpenCE's hosts do; else the number advertised */
+static int listing_version(void)
+{
+	/* (another title's game with the closed bit: no Halo build lists it,
+	titles.h) */
+	return (int)title_advertised_version(lobby.version ? lobby.version : network_version_advertised(0));
+}
+
 /* the listing of the game hosted, signed: flags (_listing_closed for a
 tombstone), with the invite's token */
 static int listing_make_token(unsigned char *bytes, int flags, const unsigned char *token)
 {
 	unsigned char *signed_part = bytes;
 	unsigned char data[sizeof(signature_label) - 1 + MAXIMUM_LISTING_SIZE];
+	/* (the version advertised: the game's server's, network.advertise_version's
+	unless a round needs one of OpenCE's 45 features: listing_version) */
+	int version = listing_version();
 	int size = 0;
-	int version = delta_legacy_announce();
+	int players_at;
 
 	if (lobby.has_password && !(flags & _listing_closed))
 		flags |= _listing_password;
@@ -388,6 +484,7 @@ static int listing_make_token(unsigned char *bytes, int flags, const unsigned ch
 			memcpy(bytes + size, token, P2P_TOKEN_SIZE);
 		size += P2P_TOKEN_SIZE;
 	}
+	players_at = size;
 	bytes[size++] = (unsigned char)(lobby.player_count > 255 ? 255 : lobby.player_count);
 	bytes[size++] = (unsigned char)(lobby.maximum_player_count > 255 ? 255 : lobby.maximum_player_count);
 	bytes[size++] = (unsigned char)lobby.engine_type;
@@ -395,7 +492,25 @@ static int listing_make_token(unsigned char *bytes, int flags, const unsigned ch
 	size += put_text(bytes + size, lobby.map, P2P_LISTING_MAP_SIZE);
 	size += put_text(bytes + size, lobby.gametype, P2P_LISTING_GAMETYPE_SIZE);
 	memset(bytes + size, 0, STAMP_SIZE);
-	bytes[size] = (unsigned char)lobby.kind;
+	if (version >= HALO_PORT_ADVERTISED_KIND_VERSION && !(flags & _listing_closed))
+		bytes[size + STAMP_KIND] = (unsigned char)lobby.kind;
+	if (!(flags & _listing_closed))
+	{
+		int players = lobby.player_count > 255 ? 255 : lobby.player_count;
+
+		/* (people and bots apart, when the bots are said and fit: the
+		players byte is then the people's) */
+		if (lobby.population_said && p2p_listing_population_fits(players - lobby.bot_count, lobby.bot_count, lobby.maximum_player_count))
+		{
+			bytes[size + STAMP_POPULATION] = STAMP_POPULATION_SEPARATE_BOTS;
+			bytes[size + STAMP_BOTS] = (unsigned char)lobby.bot_count;
+			bytes[players_at] = (unsigned char)(players - lobby.bot_count);
+		}
+		bytes[size + STAMP_MAP_FORMAT] = (unsigned char)(lobby.map_format >= P2P_MAP_UNKNOWN &&
+			lobby.map_format <= P2P_MAP_MCC ? lobby.map_format : P2P_MAP_UNKNOWN);
+		/* (a Halo 2 or Halo 3 host says its title; Halo 1's 0, as ever) */
+		bytes[size + STAMP_TITLE] = (unsigned char)titles_said_number(title_current());
+	}
 	size += STAMP_SIZE;
 	memcpy(data, signature_label, sizeof(signature_label) - 1);
 	memcpy(data + sizeof(signature_label) - 1, signed_part, (size_t)size);
@@ -420,6 +535,21 @@ static int get_text(const unsigned char *bytes, int size, int *offset, char *tex
 	sanitize(text, maximum, (const char *)bytes + *offset, length);
 	*offset += length;
 	return 1;
+}
+
+/* a text field as sent (UTF-8), control bytes as spaces, cut to size: the
+blocked-names check's copy of a name (struct p2p_listing's name_utf8) */
+static void copy_utf8(char *destination, int size, const char *source, int source_size)
+{
+	int index;
+
+	for (index = 0; index < size && index < source_size && source[index]; index++)
+	{
+		unsigned char character = (unsigned char)source[index];
+
+		destination[index] = character < 0x20 || character == 0x7F ? ' ' : (char)character;
+	}
+	destination[index] = 0;
 }
 
 /* reads a listing (not its signature); 0 if it is malformed */
@@ -459,6 +589,11 @@ static int listing_read(const unsigned char *bytes, int size, struct listing *li
 	listing->player_count = bytes[offset++];
 	listing->maximum_player_count = bytes[offset++];
 	listing->engine_type = bytes[offset++];
+	/* (the name's bytes as sent, before get_text makes them ASCII) */
+	if (offset < size && bytes[offset] <= P2P_LISTING_NAME_SIZE && offset + 1 + bytes[offset] <= size)
+		copy_utf8(listing->name_utf8, P2P_LISTING_NAME_SIZE, (const char *)bytes + offset + 1, bytes[offset]);
+	else
+		listing->name_utf8[0] = 0;
 	if (!get_text(bytes, size, &offset, listing->name, P2P_LISTING_NAME_SIZE) ||
 		!get_text(bytes, size, &offset, listing->map, P2P_LISTING_MAP_SIZE) ||
 		!get_text(bytes, size, &offset, listing->gametype, P2P_LISTING_GAMETYPE_SIZE))
@@ -467,7 +602,20 @@ static int listing_read(const unsigned char *bytes, int size, struct listing *li
 	}
 	if (offset + STAMP_SIZE > size)
 		return 0;
-	listing->kind = bytes[offset];
+	listing->kind = bytes[offset + STAMP_KIND];
+	/* (OpenCE's 46: the bots apart, taken only when they fit; the map's
+	format, an unknown one none) */
+	listing->bot_count = bytes[offset + STAMP_POPULATION] == STAMP_POPULATION_SEPARATE_BOTS &&
+		p2p_listing_population_fits(listing->player_count, bytes[offset + STAMP_BOTS], listing->maximum_player_count) ?
+		bytes[offset + STAMP_BOTS] : -1;
+	listing->map_format = bytes[offset + STAMP_MAP_FORMAT] <= P2P_MAP_MCC ? bytes[offset + STAMP_MAP_FORMAT] :
+		P2P_MAP_UNKNOWN;
+	/* (the title its host says, else none; another title's game is closed
+	to this copy, and its own title's open, by that, else by the engine it
+	says, never by its map: titles.h) */
+	listing->title = titles_said_title(bytes[offset + STAMP_TITLE]);
+	listing->version = (int)titles_version_for((unsigned int)listing->version,
+		titles_of_listing(listing->title, listing->engine_type, 0), title_current());
 	offset += STAMP_SIZE;
 	if (offset + P2P_SIGNATURE_SIZE != size)
 		return 0;
@@ -574,7 +722,8 @@ static void update_hosting(const unsigned char *token, int player_count, int max
 		return;
 	}
 	if ((lobby.republish_wanted && (long)(p2p_now() - lobby.republish_time) >= 0) ||
-		elapsed(lobby.published_time, REPUBLISH_INTERVAL) || delta_legacy_announce() != lobby.listing_version)
+		elapsed(lobby.published_time, REPUBLISH_INTERVAL) ||
+		listing_version() != lobby.listing_version)
 	{
 		publish();
 	}
@@ -666,6 +815,12 @@ static int queued_joinable(const unsigned char *payload, int size)
 
 static int listing_wanted(const unsigned char *payload, int size, int retained, const unsigned char *key_hash);
 
+/* (tools/p2p_lobby_check.c builds the lobby without the intake's checks too,
+to show what they keep: 1 the time, 2 the version, 3 both) */
+#ifndef P2P_LOBBY_INTAKE_CHECKS
+#define P2P_LOBBY_INTAKE_CHECKS 3
+#endif
+
 void p2p_lobby_slot_heard(const char *hash_text, const unsigned char *payload, int size, int retained)
 {
 	unsigned char key_hash[P2P_KEY_HASH_SIZE];
@@ -699,7 +854,8 @@ void p2p_lobby_slot_heard(const char *hash_text, const unsigned char *payload, i
 		game->heard_time = p2p_now();
 		return;
 	}
-	if (!listing_wanted(payload, size, retained, key_hash))
+	/* (one out of its window takes no place in the queue) */
+	if ((P2P_LOBBY_INTAKE_CHECKS & 1) && !listing_wanted(payload, size, retained, key_hash))
 		return;
 	for (index = 0; index < lobby.queue_count; index++)
 	{
@@ -709,7 +865,7 @@ void p2p_lobby_slot_heard(const char *hash_text, const unsigned char *payload, i
 	if (lobby.queue_count == MAXIMUM_QUEUED)
 	{
 		/* (full: a joinable listing takes the place of one that is not) */
-		if (!queued_joinable(payload, size))
+		if (!(P2P_LOBBY_INTAKE_CHECKS & 2) || !queued_joinable(payload, size))
 			return;
 		for (index = lobby.queue_count - 1; index >= 0 && queued_joinable(lobby.queue[index].payload, lobby.queue[index].size);
 			index--)
@@ -833,12 +989,16 @@ static void listing_take(const struct queued *queued, const struct listing *list
 	}
 	p2p_identifier_from_hash(queued->key_hash, shown->identifier);
 	memcpy(shown->name, listing->name, sizeof(shown->name));
+	memcpy(shown->name_utf8, listing->name_utf8, sizeof(shown->name_utf8));
 	memcpy(shown->map, listing->map, sizeof(shown->map));
 	memcpy(shown->gametype, listing->gametype, sizeof(shown->gametype));
 	shown->player_count = (unsigned char)listing->player_count;
 	shown->maximum_player_count = (unsigned char)listing->maximum_player_count;
 	shown->engine_type = (unsigned char)listing->engine_type;
 	shown->kind = listing->kind;
+	shown->bot_count = (short)listing->bot_count;
+	shown->map_format = (unsigned char)listing->map_format;
+	shown->title = (unsigned char)listing->title;
 	shown->open = (listing->flags & _listing_open) != 0;
 	shown->in_progress = (listing->flags & _listing_in_progress) != 0;
 	shown->has_teams = (listing->flags & _listing_has_teams) != 0;
@@ -855,30 +1015,52 @@ static void listing_take(const struct queued *queued, const struct listing *list
 	shown->network_version = (unsigned short)listing->version;
 }
 
-/* the hosts' pings: those not known lately probed, while there is room (a
-few refused, and the rest wait for a later pass) */
+/* the game as the browser shows it */
+static void game_listed(const struct game *game, struct p2p_listing *listing)
+{
+	*listing = game->listing;
+	listing->failed = (unsigned char)identifier_failed(listing->identifier);
+	listing->ping = (short)game->ping;
+	listing->probing = (unsigned char)game->probing;
+	listing->refreshing = (unsigned char)game->refreshing;
+}
+
+/* the hosts' pings: those not known lately probed, in the order shown,
+while there is room (a few refused, and the rest wait for a later pass) */
 static void update_probes(void)
 {
+	unsigned char started[MAXIMUM_GAMES] = { 0 };
 	int refused = 0;
-	int index;
 
-	for (index = 0; index < MAXIMUM_GAMES && refused < P2P_MAXIMUM_PROBES; index++)
+	while (refused < P2P_MAXIMUM_PROBES)
 	{
-		struct game *game = &lobby.games[index];
+		struct game *next = NULL;
+		int index;
 
-		if (!game->used || !game->has_token || game->probing || game->master ||
-			(game->probed_time && !elapsed(game->probed_time, PROBE_REFRESH)))
+		for (index = 0; index < MAXIMUM_GAMES; index++)
 		{
-			continue;
+			struct game *game = &lobby.games[index];
+
+			if (!game->used || !game->has_token || game->probing || game->master || started[index] ||
+				(game->probed_time && !elapsed(game->probed_time, PROBE_REFRESH)))
+			{
+				continue;
+			}
+			if (!next || (game->shown && (!next->shown || game->shown < next->shown)))
+				next = game;
 		}
+		if (!next)
+			break;
+		/* (each game once a pass: a refused one stays wanted) */
+		started[next - lobby.games] = 1;
 		/* (set first: a probe that needs no tunnel ends at once,
 		p2p_lobby_probed) */
-		game->probing = 1;
-		game->probed_time = (p2p_now() - 1) | 1;
-		if (!p2p_probe_start(game->key_hash, game->token))
+		next->probing = 1;
+		next->probed_time = (p2p_now() - 1) | 1;
+		if (!p2p_probe_start(next->key_hash, next->token))
 		{
-			game->probing = 0;
-			game->probed_time = 0;
+			next->probing = 0;
+			next->probed_time = 0;
 			refused++;
 		}
 	}
@@ -930,12 +1112,14 @@ static int listing_wanted(const unsigned char *payload, int size, int retained, 
 static void update_browsing(void)
 {
 	unsigned long start = p2p_now();
-	int index;
+	int index, refresh_over;
 
 	if (lobby.query_wanted)
 	{
 		lobby.query_wanted = 0;
-		p2p_signal_lobby_query();
+		/* (nothing was asked, so no game may be dropped) */
+		if (!p2p_signal_lobby_query())
+			lobby.refresh_wanted = 0;
 	}
 	/* the queue, within the budget (one at least) */
 	while (lobby.queue_count && (p2p_now() == start || !elapsed(start, VERIFY_BUDGET)))
@@ -971,9 +1155,14 @@ static void update_browsing(void)
 	}
 	if (lobby.queue_count && !lobby.browsing)
 		lobby.queue_count = 0;
+	refresh_over = lobby.refresh_time && elapsed(lobby.refresh_time, REFRESH_WAIT);
 	for (index = 0; index < MAXIMUM_GAMES; index++)
 	{
-		if (lobby.games[index].used && elapsed(lobby.games[index].heard_time, GAME_EXPIRY))
+		/* (a master's game is heard on the master's round, which can take
+		longer) */
+		if (lobby.games[index].used && (elapsed(lobby.games[index].heard_time, GAME_EXPIRY) ||
+			(refresh_over && !lobby.games[index].master &&
+			(long)(lobby.games[index].heard_time - lobby.refresh_time) < 0)))
 		{
 			lobby.games[index].used = 0;
 			lobby_generation++;
@@ -987,7 +1176,11 @@ static void update_browsing(void)
 		if (lobby.newer[index].used && elapsed(lobby.newer[index].heard_time, GAME_EXPIRY))
 			lobby.newer[index].used = 0;
 	}
-	if (lobby.browsing)
+	if (refresh_over)
+		lobby.refresh_time = 0;
+	/* (the listings still waiting are shown before the probes start, which
+	then start in the order shown, unless they keep coming) */
+	if (lobby.browsing && (!lobby.queue_count || elapsed(lobby.browse_time, PROBE_HOLD)))
 		update_probes();
 }
 
@@ -1004,12 +1197,20 @@ void p2p_lobby_probed(const unsigned char *identifier, int ping)
 		if (game->used && !memcmp(game->listing.identifier, identifier, P2P_IDENTIFIER_SIZE))
 		{
 			game->probing = 0;
+			game->refreshing = 0;
 			game->probed_time = (p2p_now() - 1) | 1;
 			/* (one not reached this time keeps the last it had) */
 			if (ping >= 0)
 				game->ping = ping;
 		}
 	}
+}
+
+void p2p_lobby_query_sent(void)
+{
+	if (lobby.refresh_wanted && (!lobby.refresh_time || elapsed(lobby.refresh_time, REFRESH_WAIT)))
+		lobby.refresh_time = p2p_now() ? p2p_now() : 1;
+	lobby.refresh_wanted = 0;
 }
 
 /* ---------- the master servers' (master_list.c, server_master.c) */
@@ -1217,8 +1418,48 @@ void p2p_set_hosting_password(const char *password)
 	memset(join_key, 0, sizeof(join_key));
 }
 
+/* (ChupathingyCE's: the kind alone; this fork's hosts also give it with the
+listing, p2p_set_game_listing) */
+void p2p_set_game_kind(int kind)
+{
+	kind &= 0xFF;
+	if (kind == lobby.kind)
+		return;
+	pthread_mutex_lock(&p2p_lock);
+	lobby.kind = kind;
+	if (lobby.listed)
+		republish_soon(0);
+	pthread_mutex_unlock(&p2p_lock);
+}
+
+int p2p_listing_population_fits(int people, int bots, int maximum)
+{
+	return bots >= 0 && people >= 0 && maximum > 0 && maximum <= P2P_LISTING_MAXIMUM_PLAYERS &&
+		people + bots <= maximum;
+}
+
+void p2p_set_game_population(int bot_count, int map_format)
+{
+	int said = bot_count >= 0;
+
+	bot_count = !said ? 0 : bot_count > 255 ? 255 : bot_count;
+	if (map_format < P2P_MAP_UNKNOWN || map_format > P2P_MAP_MCC)
+		map_format = P2P_MAP_UNKNOWN;
+	/* (only the game's server writes these: unchanged, it need not wait
+	for the lock) */
+	if (said == lobby.population_said && bot_count == lobby.bot_count && map_format == lobby.map_format)
+		return;
+	pthread_mutex_lock(&p2p_lock);
+	lobby.population_said = said;
+	lobby.bot_count = bot_count;
+	lobby.map_format = map_format;
+	if (lobby.listed)
+		republish_soon(0);
+	pthread_mutex_unlock(&p2p_lock);
+}
+
 void p2p_set_game_listing(const char *name, const char *map, const char *gametype, int engine_type, int kind,
-	int open, int in_progress, int has_teams)
+	int open, int in_progress, int has_teams, unsigned int version)
 {
 	char new_name[P2P_LISTING_NAME_SIZE + 1];
 	char new_map[P2P_LISTING_MAP_SIZE + 1];
@@ -1233,7 +1474,8 @@ void p2p_set_game_listing(const char *name, const char *map, const char *gametyp
 	/* (only the game's server writes these: unchanged, it need not wait for
 	the lock) */
 	if (!strcmp(new_name, lobby.name) && !strcmp(new_map, lobby.map) && !strcmp(new_gametype, lobby.gametype) &&
-		engine_type == lobby.engine_type && (kind & 0xFF) == lobby.kind && flags == lobby.flags)
+		engine_type == lobby.engine_type && (kind & 0xFF) == lobby.kind && flags == lobby.flags &&
+		version == lobby.version)
 	{
 		return;
 	}
@@ -1244,6 +1486,7 @@ void p2p_set_game_listing(const char *name, const char *map, const char *gametyp
 	lobby.engine_type = engine_type;
 	lobby.kind = kind & 0xFF;
 	lobby.flags = flags;
+	lobby.version = version;
 	if (lobby.listed)
 		republish_soon(0);
 	pthread_mutex_unlock(&p2p_lock);
@@ -1257,6 +1500,7 @@ void p2p_lobby_browse(int on)
 	if (on != lobby.browsing)
 	{
 		lobby.browsing = on;
+		lobby.browse_time = p2p_now();
 		if (!on)
 		{
 			memset(lobby.games, 0, sizeof(lobby.games));
@@ -1277,12 +1521,20 @@ void p2p_lobby_refresh(void)
 
 	pthread_mutex_lock(&p2p_lock);
 	if (lobby.browsing)
+	{
 		lobby.query_wanted = 1;
-	/* (the pings timed again) */
+		lobby.refresh_wanted = 1;
+		lobby.browse_time = p2p_now();
+	}
+	/* (the pings timed again, a probe under way included; a master
+	server's game is not timed) */
 	for (index = 0; index < MAXIMUM_GAMES; index++)
 	{
-		if (!lobby.games[index].probing)
-			lobby.games[index].probed_time = 0;
+		struct game *game = &lobby.games[index];
+
+		if (!game->probing)
+			game->probed_time = 0;
+		game->refreshing = game->used && game->has_token && !game->master;
 	}
 	pthread_mutex_unlock(&p2p_lock);
 	master_list_refresh();
@@ -1328,11 +1580,9 @@ int p2p_lobby_games(struct p2p_listing *games, int maximum_count)
 		{
 			if (!lobby.games[index].used || version_joinable(lobby.games[index].listing.version) != (pass == 0))
 				continue;
-			games[count] = lobby.games[index].listing;
-			games[count].failed = (unsigned char)identifier_failed(games[count].identifier);
+			/* (its host's ping once probed, and whether it is being: game_listed) */
+			game_listed(&lobby.games[index], &games[count]);
 			heard_times[count] = lobby.games[index].heard_time;
-			/* (port (this fork): its host's ping, once probed) */
-			games[count].ping = (short)lobby.games[index].ping;
 			count++;
 		}
 	}
@@ -1349,6 +1599,26 @@ int p2p_lobby_games(struct p2p_listing *games, int maximum_count)
 	}
 	qsort(games, (size_t)kept, sizeof(*games), listing_order);
 	return kept;
+}
+
+void p2p_lobby_shown(const struct p2p_listing *games, int count)
+{
+	int place, index;
+
+	pthread_mutex_lock(&p2p_lock);
+	for (index = 0; index < MAXIMUM_GAMES; index++)
+		lobby.games[index].shown = 0;
+	for (place = 0; place < count; place++)
+	{
+		for (index = 0; index < MAXIMUM_GAMES; index++)
+		{
+			struct game *game = &lobby.games[index];
+
+			if (game->used && !memcmp(game->listing.identifier, games[place].identifier, P2P_IDENTIFIER_SIZE))
+				game->shown = place + 1;
+		}
+	}
+	pthread_mutex_unlock(&p2p_lock);
 }
 
 int p2p_listing_unlock(struct p2p_listing *listing, const char *password)
@@ -1429,7 +1699,7 @@ int p2p_lobby_brokers_reached(void)
 
 static const char *const sort_names[NUMBER_OF_P2P_LOBBY_SORTS] =
 {
-	"servers", "players", "name", "map", "type", "locked",
+	"dedicated", "players", "name", "map", "type", "locked",
 };
 
 int p2p_lobby_filter(struct p2p_listing *games, int count, const struct p2p_lobby_choices *choices,
@@ -1498,7 +1768,7 @@ static int sort_order(const struct p2p_listing *first, const struct p2p_listing 
 	case P2P_LOBBY_SORT_LOCKED:
 		difference = second->locked - first->locked;
 		break;
-	case P2P_LOBBY_SORT_SERVERS:
+	case P2P_LOBBY_SORT_DEDICATED:
 		/* (as p2p_lobby_games has them: then those joining has not failed,
 		and the open ones) */
 		difference = second->dedicated - first->dedicated;
@@ -1552,12 +1822,12 @@ int p2p_lobby_sort_parse(const char *text, int *reverse)
 			return order;
 	}
 	*reverse = 0;
-	return P2P_LOBBY_SORT_SERVERS;
+	return P2P_LOBBY_SORT_PLAYERS;
 }
 
 void p2p_lobby_sort_text(int order, int reverse, char *text, int size)
 {
 	if (order < 0 || order >= NUMBER_OF_P2P_LOBBY_SORTS)
-		order = P2P_LOBBY_SORT_SERVERS;
+		order = P2P_LOBBY_SORT_PLAYERS;
 	snprintf(text, (size_t)size, "%s%s", reverse ? "-" : "", sort_names[order]);
 }

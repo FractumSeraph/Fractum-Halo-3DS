@@ -34,24 +34,12 @@ symbols in this file:
 #include "shaders/shader_definitions.h"
 #include <stddef.h>
 
-/* The January translation unit retains the XDK's out-of-line D3D wrappers.
- * Keep the stock D3DINLINE definition: the real calls below make VC7 emit
- * the target's complete wrapper bodies. */
-#include <xtl.h>
+#include "rasterizer/render_device_d3d8.h"
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
 #include "rasterizer/rasterizer_console_vars.h"
-#include "view_fov.h" /* port: port/linux/game/view_fov.c */
+#include "viewmodel_shield.h" /* port: port/linux/game/viewmodel_shield.c */
 
 /* ---------- constants */
-
-/* port: rasterizer_xbox_transparent_geometry.c's
-_rasterizer_geometry_first_person_bit */
-#define PLASMA_GEOMETRY_FIRST_PERSON_BIT 7
-/* port: the farthest the shield's flare is pushed out from the first-person
-arms (display.viewmodel_shield), in world units: a body's shield stands off
-much farther than an arm's radius, which so close to the camera fills the
-view */
-#define PLASMA_FIRST_PERSON_MAXIMUM_OFFSET 0.0075f
 
 /* ---------- macros */
 
@@ -90,8 +78,7 @@ typedef char plasma_group_runtime_offset_assert[
 #else
 struct rasterizer_transparent_geometry_group_plasma
 {
-	unsigned long geometry_flags; /* port: (the first-person bit) */
-	byte reserved04[8];
+	byte reserved00[0xC];
 	struct shader *shader;
 	short bitmap_sequence_index;
 	byte reserved12[0x5A];
@@ -176,18 +163,15 @@ void rasterizer_set_vertex_shader_permutation(
 void rasterizer_set_pixel_shader(
 	struct pixel_shader_definition const *definition);
 
-/* port: port/linux/game/shield_color.c */
-boolean shield_color_override(real_rgb_color const *colors, real_rgb_color *chosen);
-void shield_color_apply(real_rgb_color const *chosen, real_rgb_color const *original, real_rgb_color *result);
 /* port: port/linux/game/overshield_effect.c */
 boolean overshield_effect_draw(real const *values, real *energy_speed, real *inverse_softness, real *height);
-boolean overshield_effect_color(real const *values, real_rgb_color *color);
+boolean overshield_effect_color(real const *values, real_rgb_color *perpendicular, real_rgb_color *parallel);
 /* port: port/linux/src/d3d8_gl.c */
 void d3d8_gl_set_height_fade(float inverse_softness, float height, float offset, float scale);
 
 /* ---------- globals */
 
-extern void *global_d3d_device;
+/* (global_d3d_device: render_device_d3d8.h) */
 extern struct rasterizer_frame_begin_parameters global_frame_parameters;
 extern struct pixel_shader_definition pixel_shader;
 
@@ -203,7 +187,6 @@ void rasterizer_plasma_energy_draw(
 	real_rgb_color const *tint;
 	real intensity;
 	real offset;
-	real offset_amount; /* port: PLASMA_FIRST_PERSON_MAXIMUM_OFFSET */
 	real primary_time;
 	real secondary_time;
 	real primary_scale;
@@ -211,13 +194,13 @@ void rasterizer_plasma_energy_draw(
 	real vertex_constants[6][4];
 	real color_constants[3][4];
 	short source;
-	real_rgb_color perpendicular_color; /* port: (shield_color.c) */
+	real_rgb_color perpendicular_color; /* port: overshield_effect.c */
 	real_rgb_color parallel_color;
-	real_rgb_color chosen;
 	real energy_speed; /* port: (overshield_effect.c) */
 	real fade_inverse_softness;
 	real fade_height;
 	boolean overshield;
+	struct rd_sampler sampler;
 
 	match_assert(
 		"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox_plasma_energy.c",
@@ -230,14 +213,6 @@ void rasterizer_plasma_energy_draw(
 		tint = global_real_rgb_white;
 		intensity = 1.0f;
 		offset = 0.0f;
-		/* port: the shield on the first-person arms kept close to them */
-		offset_amount = plasma->offset_amount;
-		if (viewmodel_shield_is_visible() &&
-			TEST_FLAG(group->geometry_flags, PLASMA_GEOMETRY_FIRST_PERSON_BIT) &&
-			offset_amount > PLASMA_FIRST_PERSON_MAXIMUM_OFFSET)
-		{
-			offset_amount = PLASMA_FIRST_PERSON_MAXIMUM_OFFSET;
-		}
 		runtime = group->runtime_parameters;
 		if (runtime)
 		{
@@ -258,49 +233,42 @@ void rasterizer_plasma_energy_draw(
 				if (source >= 1 && source <= 4)
 					offset = (real)pow(
 						(double)runtime->exponents[source - 1],
-						(double)plasma->offset_exponent) * offset_amount;
+						(double)plasma->offset_exponent) * plasma->offset_amount;
+				/* port: cap the final displacement after the authored function
+				and exponent; only the arms' copied values identify this draw. */
+				offset = viewmodel_shield_offset_amount(runtime->exponents, offset);
 			}
 		}
 
-		/* port: a local player's shield in the color chosen for it
-		(port/linux/game/shield_color.c) */
+		/* port: only the active overshield layer replaces the map's colors */
 		perpendicular_color = plasma->perpendicular_color;
 		parallel_color = plasma->parallel_color;
-		if ((runtime && overshield_effect_color(runtime->exponents, &chosen)) ||
-			shield_color_override(runtime ? runtime->colors : NULL, &chosen))
+		if (runtime && overshield_effect_color(runtime->exponents, &perpendicular_color, &parallel_color))
 		{
-			shield_color_apply(&chosen, &plasma->perpendicular_color, &perpendicular_color);
-			shield_color_apply(&chosen, &plasma->parallel_color, &parallel_color);
 			tint = global_real_rgb_white;
 		}
 
+		/* each stage wraps in u, v and w and filters linearly */
+		sampler.size = RD_SIZE(struct rd_sampler);
+		sampler.address[0] = _rd_address_wrap;
+		sampler.address[1] = _rd_address_wrap;
+		sampler.address[2] = _rd_address_wrap;
+		sampler.magnify = _rd_filter_linear;
+		sampler.minify = _rd_filter_linear;
+		sampler.mip = _rd_filter_linear;
 		rasterizer_set_texture(0, 1, 0, plasma->primary_noise_map, group->bitmap_sequence_index);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_ADDRESSW, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 0, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+		rd_set_sampler_parts(0, _rd_sampler_address_u_bit | _rd_sampler_address_v_bit | _rd_sampler_address_w_bit |
+			_rd_sampler_magnify_bit | _rd_sampler_minify_bit | _rd_sampler_mip_bit, &sampler);
 		rasterizer_set_texture(1, 1, 0, plasma->secondary_noise_map, group->bitmap_sequence_index);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_ADDRESSW, D3DTADDRESS_WRAP);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-		IDirect3DDevice8_SetTextureStageState(global_d3d_device, 1, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+		rd_set_sampler_parts(1, _rd_sampler_address_u_bit | _rd_sampler_address_v_bit | _rd_sampler_address_w_bit |
+			_rd_sampler_magnify_bit | _rd_sampler_minify_bit | _rd_sampler_mip_bit, &sampler);
 
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_CULLMODE, D3DCULL_NONE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_COLORWRITEENABLE,
-			D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHABLENDENABLE, TRUE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_DESTBLEND, D3DBLEND_ONE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_BLENDOP, D3DBLENDOP_ADD);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHATESTENABLE, FALSE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZENABLE, TRUE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZWRITEENABLE, FALSE);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-		IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ZBIAS, 0);
+		rd_set_cull_parts(_rd_cull_mode_bit, _rd_cull_none, 0);
+		rd_set_color_write(1 | 2 | 4);
+		rd_set_blend(TRUE, _rd_blend_source_alpha, _rd_blend_one, _rd_blend_add);
+		rd_set_alpha_test_parts(_rd_alpha_test_enable_bit, FALSE, 0, 0);
+		rd_set_depth(TRUE, FALSE, _rd_compare_less_equal);
+		rd_set_depth_bias_amounts(0.0f, 0.0f);
 
 		rasterizer_set_vertex_shader_permutation(
 			15,
@@ -370,8 +338,8 @@ void rasterizer_plasma_energy_draw(
 		color_constants[2][2] = parallel_color.blue * tint->blue;
 		color_constants[2][3] = intensity * plasma->parallel_alpha;
 
-		IDirect3DDevice8_SetVertexShaderConstant(global_d3d_device, -81, vertex_constants, 6);
-		IDirect3DDevice8_SetVertexShaderConstant(global_d3d_device, -84, color_constants, 3);
+		rd_set_constants(-81, &vertex_constants[0][0], 6);
+		rd_set_constants(-84, &color_constants[0][0], 3);
 
 		csmemset(&pixel_shader, 0, sizeof(pixel_shader));
 		pixel_shader.texture_modes = 0x42;

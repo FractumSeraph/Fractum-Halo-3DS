@@ -159,3 +159,11 @@ void _rasterizer_dynamic_vertices_delete(long handle)
     slot=vertex_slot(handle); assert(slot && !slot->locked);
     /* Keep queued transparent/model references alive through this view. */
 }
+
+/* the vertex buffers the view has left (rasterizer_xbox_draw_primitives.c's;
+ * render_particles.c cuts its runs by it) */
+long rasterizer_dynamic_vertex_buffer_free_count(void)
+{
+    long count=(long)SLOTS-(long)vertex_slots;
+    return initialized && count>0 ? count : 0;
+}

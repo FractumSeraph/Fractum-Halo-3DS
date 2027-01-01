@@ -70,6 +70,7 @@ symbols in this file:
 #include "interface/hud_weapon.h"
 #include "interface/unit_hud_interface_definition.h"
 #include "interface/weapon_hud_interface_definition.h"
+#include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
 #include "items/weapon_definitions.h"
 #include "items/weapons.h"
 #include "objects/objects.h"
@@ -81,10 +82,13 @@ symbols in this file:
 #include "tag_files/tag_groups.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "mcc_hud_draw.h" /* port: port/common/mcc/game/mcc_hud_draw.c */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
+#include "cache/cache_files.h" /* port: cache_file_tags_are_ce */
 #include "hud_hires_crosshairs.h" /* port: port/linux/game/hud_hires_tags.c */
 
 /* port: CE warning placement and reticle classification (OpenCE's,
-port/linux/game/ce_hud.c) */
+port/common/content/game/ce_hud.c) */
 boolean ce_hud_warning(short state);
 void ce_hud_warning_offset(short state, short width, short height, short *x, short *y);
 
@@ -437,6 +441,17 @@ static void render_weapon_hud(
 static boolean weapon_hud_state_index_valid(
 	short state_index,
 	short state_count);
+static struct hud_absolute_placement_definition const *weapon_hud_element_placement(
+	struct hud_absolute_placement_definition const *parent,
+	void const *element,
+	short child_anchor,
+	struct hud_absolute_placement_definition *storage);
+#ifdef HALO_CUSTOM_EDITION
+short ce_hud_child_anchor(short child_anchor);
+static boolean weapon_hud_number_half_advance(
+	struct weapon_hud_interface_definition const *definition,
+	short element_index);
+#endif
 
 /* ---------- globals */
 
@@ -585,6 +600,11 @@ static void render_grenade_hud(
 	short local_player_index,
 	long unit_index)
 {
+	if (mcc_grenades_active())
+	{
+		mcc_grenades_hud(local_player_index, unit_index);
+		return;
+	}
 	long return_eip = get_return_eip();
 	long stack_buffer[STACK_BUFFER_LENGTH];
 	struct unit_datum *unit;
@@ -598,6 +618,12 @@ static void render_grenade_hud(
 	struct grenade_hud_interface_definition *definition;
 	short draw_flags;
 
+	/* port: MCC's expanded grenade types have their own HUD (mcc_grenades.c) */
+	if (mcc_grenades_active())
+	{
+		mcc_grenades_hud(local_player_index, unit_index);
+		return;
+	}
 	csmemset(
 		stack_buffer,
 		0x62,
@@ -878,6 +904,8 @@ static void hud_update_weapon_local_player(
 					{
 						no_grenades = no_grenades && !unit->unit.grenade_counts[grenade_type];
 					}
+					/* port: and MCC's expanded grenade types */
+					if (mcc_grenades_active() && mcc_grenades_total(unit_index)) no_grenades = FALSE;
 					result = (no_grenades &&
 							!unit->unit.grenade_throw_state &&
 							TEST_FLAG(unit->unit.control_flags, _unit_control_throw_grenade_bit)) ||
@@ -1008,10 +1036,20 @@ static void crosshairs_draw(
 	long return_eip = get_return_eip();
 	long stack_buffer[STACK_BUFFER_LENGTH];
 	boolean firing_active = FALSE;
+	/* port: display.crosshair_position: the crosshairs drawn as far down as
+	the aim point (render_player_frame moves the view's bounds as much), by
+	moving the window they are placed in the middle of while they draw */
+	rectangle2d saved_window_bounds = render.camera.window_bounds;
+	short aim_offset = (short)first_person_aim_offset(
+		player->local_player_index,
+		&render.camera.viewport_bounds,
+		&render.camera.window_bounds);
 
 	/* port: project the passenger's shot once for all pieces of its reticle */
 	if (!passenger_camera_reticle_begin(player->local_player_index, weapon_index))
 		return;
+	render.camera.window_bounds.y0 += aim_offset;
+	render.camera.window_bounds.y1 += aim_offset;
 	csmemset(
 		stack_buffer,
 		0x62,
@@ -1182,6 +1220,8 @@ static void crosshairs_draw(
 										{
 											no_grenades = no_grenades && !unit->unit.grenade_counts[grenade_type];
 										}
+										/* port: and MCC's expanded grenade types */
+										if (mcc_grenades_active() && mcc_grenades_total(unit_index)) no_grenades = FALSE;
 										firing_active = no_grenades &&
 											!unit->unit.grenade_throw_state &&
 											TEST_FLAG(unit->unit.control_flags, _unit_control_throw_grenade_bit);
@@ -1354,12 +1394,27 @@ static void crosshairs_draw(
 										{
 											/* port: display.reticle_scales_with_fov, the reticle
 											and its items' places about the middle scaled as the
-											world's image is by display.field_of_view; CE warnings
+											world's image is by display.field_of_view. Not while
+											zoomed: then the crosshairs are the scope's picture
+											(its ticks, brackets and zoom label), drawn with its
+											mask, which keeps its size, so they keep theirs too,
+											or they slide off the mask in a wide view. CE warnings
 											retain HUD coordinates, independent of the aiming
-											reticle's FOV and passenger projection (port, this fork) */
+											reticle's FOV and passenger projection (port, this fork);
+											the zoomed world is drawn at the Xbox's width to match
+											(main.c, local_view_zoom_weight) */
 											struct hud_placement_definition placement = item->placement;
-											real reticle_scale = ce_hud_warning(state_index) ? 1.0f :
+#ifdef HALO_XBOX_CONSOLE
+											/* (the original Xbox: zoomed too, as the world is while
+											its zoom eases in or out, main.c's local_view_zoom_ease;
+											the scope's own size once it is in, 1 there, #2129) */
+											real reticle_scale = first_person_reticle_scale(render.local_player_index);
+#else
+											real reticle_scale = ce_hud_warning(state_index) ||
+												crosshair->states[_crosshair_state_zoom].value.reference_data > 0 ?
+												1.0f :
 												first_person_reticle_scale(render.local_player_index);
+#endif
 
 											placement.offset.x = (short)fast_ftol(placement.offset.x * reticle_scale);
 											placement.offset.y = (short)fast_ftol(placement.offset.y * reticle_scale);
@@ -1395,6 +1450,7 @@ static void crosshairs_draw(
 		}
 	}
 
+	render.camera.window_bounds = saved_window_bounds;
 	/* port: other HUD elements keep their ordinary anchors */
 	passenger_camera_reticle_end();
 	match_assert_stack_frame("c:\\halo\\SOURCE\\interface\\hud_weapon.c", 0x4E2);
@@ -1425,6 +1481,138 @@ static boolean weapon_hud_state_index_valid(
 
 	return FALSE;
 }
+
+/* port: an element's own anchor, in its header's pad: MCC's "anchor" (0
+from the parent's, then the parent's nine anchors), resolved into storage,
+never into the shared parent tag. An MCC map's are MCC's
+(mcc_hud_child_placement). A Custom Edition map's are honored too, the four
+corners and the middle, as Chimera does: maps made for it set them, such as
+halopc-restored's sniper rifle, whose angle ticks and range numbers are
+placed from the middle of the screen (ce_hud_child_anchor). The Xbox's maps
+keep their parent's */
+static struct hud_absolute_placement_definition const *weapon_hud_element_placement(
+	struct hud_absolute_placement_definition const *parent,
+	void const *element,
+	short child_anchor,
+	struct hud_absolute_placement_definition *storage)
+{
+	struct hud_absolute_placement_definition const *placement = mcc_hud_child_placement(
+		parent, element, storage);
+#ifdef HALO_CUSTOM_EDITION
+	short corner;
+
+	if (placement == parent && (corner = ce_hud_child_anchor(child_anchor)) != NONE)
+	{
+		*storage = *parent;
+		storage->corner = corner;
+		placement = storage;
+	}
+#else
+	(void)child_anchor;
+#endif
+
+	return placement;
+}
+
+#ifdef HALO_CUSTOM_EDITION
+/* port: OpenCE's paired ammo counters (46abe8e1a, by chestahh: its Custom
+Edition loader marks them as the map loads; this fork's, ChupathingyCE's,
+has no such pass, so they are found as they are drawn). A Custom Edition
+HUD can put a weapon's loaded and total ammo (or its secondary's) side by
+side on one baseline, anchored to a right corner, with room between them
+for the digits at half their advance: the HUD's digits tag's full advance
+would run the outer number's last digit into the inner one. Halo PC draws
+such pairs at half the advance, each keeping its anchor. Not where the
+map's digits have the 0.5 HUD scale (their advance is already the half),
+nor on any other map */
+static boolean weapon_hud_number_padded_ammo_count(
+	struct weapon_hud_number_element const *number)
+{
+	short state = number->header.state_type;
+
+	return (state == 0 || state == 1 || state == 4 || state == 5) &&
+		!TEST_FLAG(number->header.runtime_flags, _hud_element_runtime_invalid_bit) &&
+		TEST_FLAG(number->number_element.placement.multiplayer_scaling_flags, _hud_use_high_resolution_scale_bit) &&
+		number->number_element.number_flags == 1 && !number->number_element.fractional_digits &&
+		number->number_element.digits > 0 && number->number_element.digits <= 5;
+}
+
+/* whether outer's digits, at the full advance, would reach inner's anchor
+and at half of it would not (one HUD pixel of vertical rounding allowed) */
+static boolean weapon_hud_numbers_paired(
+	struct weapon_hud_interface_definition const *definition,
+	struct weapon_hud_number_element const *outer,
+	struct weapon_hud_number_element const *inner,
+	short advance,
+	short half_width)
+{
+	struct hud_absolute_placement_definition outer_storage;
+	struct hud_absolute_placement_definition inner_storage;
+	struct hud_absolute_placement_definition const *outer_placement;
+	struct hud_absolute_placement_definition const *inner_placement;
+	long gap = (long)inner->number_element.placement.offset.x - outer->number_element.placement.offset.x;
+	long intervals = outer->number_element.digits - 1;
+	long dy = (long)outer->number_element.placement.offset.y - inner->number_element.placement.offset.y;
+
+	if ((outer->header.state_type ^ 1) != inner->header.state_type ||
+		!weapon_hud_number_padded_ammo_count(outer) || !weapon_hud_number_padded_ammo_count(inner) ||
+		outer->header.use_on_map_type != inner->header.use_on_map_type ||
+		outer->number_element.placement.multiplayer_scaling_flags !=
+			inner->number_element.placement.multiplayer_scaling_flags ||
+		dy > 1 || dy < -1)
+	{
+		return FALSE;
+	}
+	/* (each at its own anchor: this fork's child anchors, a right corner) */
+	outer_placement = weapon_hud_element_placement(&definition->absolute_placement, outer, outer->header.pad,
+		&outer_storage);
+	inner_placement = weapon_hud_element_placement(&definition->absolute_placement, inner, inner->header.pad,
+		&inner_storage);
+	if (outer_placement->corner != inner_placement->corner ||
+		(outer_placement->corner != _hud_anchor_top_right && outer_placement->corner != _hud_anchor_bottom_right))
+	{
+		return FALSE;
+	}
+	return gap <= intervals * advance && gap >= intervals * ((advance + 1) / 2) + half_width;
+}
+
+static boolean weapon_hud_number_half_advance(
+	struct weapon_hud_interface_definition const *definition,
+	short element_index)
+{
+	struct weapon_hud_number_element const *element;
+	short character_width;
+	short advance;
+	unsigned short map_flags;
+	short half_width;
+	short other_index;
+
+	if (!cache_file_tags_are_ce() || mcc_cache_tags_loaded() ||
+		definition->numbers.count > 16 || element_index < 0 || element_index >= definition->numbers.count ||
+		!hud_digits_metrics(&character_width, &advance, &map_flags) ||
+		TEST_FLAG(map_flags, _bitmap_group_half_hud_scale_bit))
+	{
+		return FALSE;
+	}
+	half_width = (short)((character_width + 1) / 2);
+	if (advance < 2 || half_width <= 0)
+		return FALSE;
+	element = TAG_BLOCK_GET_ELEMENT(&definition->numbers, element_index, struct weapon_hud_number_element);
+	for (other_index = 0; other_index < definition->numbers.count; other_index++)
+	{
+		struct weapon_hud_number_element const *other = TAG_BLOCK_GET_ELEMENT(
+			&definition->numbers, other_index, struct weapon_hud_number_element);
+
+		if (other_index != element_index &&
+			(weapon_hud_numbers_paired(definition, element, other, advance, half_width) ||
+				weapon_hud_numbers_paired(definition, other, element, advance, half_width)))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+#endif
 
 static void render_weapon_hud(
 	long hud_index,
@@ -1808,12 +1996,16 @@ static void render_weapon_hud(
 			&definition->statics,
 			element_index,
 			struct weapon_hud_static_element);
+		/* port: its own anchor (weapon_hud_element_placement) */
+		struct hud_absolute_placement_definition child_placement;
+		struct hud_absolute_placement_definition const *placement = weapon_hud_element_placement(
+			&definition->absolute_placement, element, element->header.pad, &child_placement);
 
 		if (!TEST_FLAG(element->header.runtime_flags, _hud_element_runtime_invalid_bit) &&
 			TEST_FLAG(map_type_flags, element->header.use_on_map_type) &&
 			weapon_hud_state_index_valid(element->header.state_type, NUMBER_OF_WEAPON_HUD_FLASH_REFERENCES))
 		{
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_WIDE_INTERFACE
 			/* (the zoomed view's, at the middle: hud_zoomed_layout_begin) */
 			rectangle2d window_bounds;
 			boolean zoomed_layout = hud_multitexture_overlays_follow_zoom(&element->static_element.multitexture_overlays);
@@ -1824,11 +2016,11 @@ static void render_weapon_hud(
 			state_index = element->header.state_type;
 			hud_draw_static_element(
 				local_player_index,
-				&definition->absolute_placement,
+				placement, /* port: its own anchor, resolved */
 				&element->static_element,
 				state_flags[state_index],
 				hud_state->last_weapon_flash_time[state_index]);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_WIDE_INTERFACE
 			if (zoomed_layout)
 				hud_zoomed_layout_end(&window_bounds);
 #endif
@@ -1843,6 +2035,10 @@ static void render_weapon_hud(
 			&definition->meters,
 			element_index,
 			struct weapon_hud_meter_element);
+		/* port: its own anchor (weapon_hud_element_placement) */
+		struct hud_absolute_placement_definition child_placement;
+		struct hud_absolute_placement_definition const *placement = weapon_hud_element_placement(
+			&definition->absolute_placement, element, element->header.pad, &child_placement);
 
 		if (!TEST_FLAG(element->header.runtime_flags, _hud_element_runtime_invalid_bit) &&
 			TEST_FLAG(map_type_flags, element->header.use_on_map_type) &&
@@ -1854,7 +2050,7 @@ static void render_weapon_hud(
 			value = (byte)number_values[state_index];
 			hud_draw_meter(
 				local_player_index,
-				&definition->absolute_placement,
+				placement, /* port: its own anchor, resolved */
 				&element->meter_element,
 				value,
 				value,
@@ -1872,6 +2068,10 @@ static void render_weapon_hud(
 			&definition->numbers,
 			element_index,
 			struct weapon_hud_number_element);
+		/* port: its own anchor (weapon_hud_element_placement) */
+		struct hud_absolute_placement_definition child_placement;
+		struct hud_absolute_placement_definition const *placement = weapon_hud_element_placement(
+			&definition->absolute_placement, element, element->header.pad, &child_placement);
 
 		if (!TEST_FLAG(element->header.runtime_flags, _hud_element_runtime_invalid_bit) &&
 			TEST_FLAG(map_type_flags, element->header.use_on_map_type) &&
@@ -1880,7 +2080,7 @@ static void render_weapon_hud(
 			short magazine_size = 1;
 			short value;
 			short decimal_value;
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_WIDE_INTERFACE
 			rectangle2d window_bounds;
 			boolean zoomed_layout = hud_number_shows_only_when_zoomed(&element->number_element);
 #endif
@@ -1928,20 +2128,27 @@ static void render_weapon_hud(
 				decimal_value = NONE;
 			}
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_WIDE_INTERFACE
 			if (zoomed_layout)
 				hud_zoomed_layout_begin(&window_bounds);
 #endif
 			hud_draw_numbers(
 				local_player_index,
-				&definition->absolute_placement,
+				placement, /* port: its own anchor, resolved */
 				&element->number_element,
 				value,
 				decimal_value,
-				state_flags[state_index],
+				state_flags[state_index]
+#ifdef HALO_CUSTOM_EDITION
+					/* port: a Custom Edition HUD's paired ammo counters, whose
+					digits would overlap at their full spacing (OpenCE's) */
+					| (weapon_hud_number_half_advance(definition, element_index) ?
+						FLAG(_hud_draw_half_digit_advance_bit) : 0)
+#endif
+				,
 				hud_state->last_weapon_flash_time[state_index],
 				0.0f);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_WIDE_INTERFACE
 			if (zoomed_layout)
 				hud_zoomed_layout_end(&window_bounds);
 #endif
@@ -1956,6 +2163,10 @@ static void render_weapon_hud(
 			&definition->overlays,
 			element_index,
 			struct weapon_hud_overlays_element);
+		/* port: its own anchor (weapon_hud_element_placement) */
+		struct hud_absolute_placement_definition child_placement;
+		struct hud_absolute_placement_definition const *placement = weapon_hud_element_placement(
+			&definition->absolute_placement, element, element->pad, &child_placement);
 
 		if (!TEST_FLAG(element->runtime_flags, _hud_element_runtime_invalid_bit) &&
 			TEST_FLAG(map_type_flags, element->use_on_map_type) &&
@@ -1964,7 +2175,7 @@ static void render_weapon_hud(
 			state_index = element->state_type;
 			hud_draw_weapon_overlays(
 				local_player_index,
-				&definition->absolute_placement,
+				placement, /* port: its own anchor, resolved */
 				&element->overlays,
 				overlay_flags[state_index],
 				hud_state->last_weapon_flash_time[state_index],
@@ -2171,6 +2382,8 @@ void hud_render_weapon_interface(
 			n3ds_hud_screen(1);
 			n3ds_gpu_hud_layout(1);
 			#endif
+			/* port: keep MCC child and inherited HUD components in one safe frame. */
+			mcc_hud_weapon_frame_begin(hud_index);
 			render_weapon_hud(
 				hud_index,
 				player->local_player_index,
@@ -2179,6 +2392,7 @@ void hud_render_weapon_interface(
 				NULL,
 				NULL,
 				NULL);
+			mcc_hud_weapon_frame_end(); /* port: do not affect later HUD draws. */
 			#ifdef HALO_N3DS
 			n3ds_hud_screen(0);
 			#endif

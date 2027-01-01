@@ -89,6 +89,7 @@ symbols in this file:
 #include "cache/texture_cache.h"
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
+#include "mcc_sprites.h" /* port: port/common/mcc/game/mcc_sprites.c */
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 
 #ifdef HALO_SWITCH_CONSOLE
@@ -113,6 +114,7 @@ static long build_sprite_big_limit(
 	return limit;
 }
 #endif
+#include "mcc_sprites.h" /* port: port/common/mcc/game/mcc_sprites.c */
 
 /* ---------- constants */
 
@@ -227,6 +229,7 @@ real const one_over_full_circle = 1.f / (2.f*_pi);
 
 /* ---------- public code */
 
+HALO2(short h2_build_sprite_group(struct build_sprite_data *data, struct bitmap_data *bitmap) { /* port: for a Halo 2 particle's model (h2_particle_draw.c) */ return build_sprite_get_group(data, bitmap); })
 void build_sprites_begin(
 	struct build_sprite_data *data,
 	short maximum_sprite_count,
@@ -252,6 +255,22 @@ void build_sprites_begin(
 	data->centroid = *global_origin3d;
 	SET_FLAG(data->flags, _build_sprites_valid_bit, TRUE);
 	return;
+}
+
+/* port: the weapon lens positions first-person sprites. A free casing
+can use that lens in the world pass, where solid legs have written depth. */
+static unsigned long sprite_geometry_flags(unsigned long flags)
+{
+	unsigned long geometry = FLAG(_rasterizer_geometry_viewspace_bit);
+
+	if (TEST_FLAG(flags, _build_sprites_first_person_bit))
+	{
+		if (TEST_FLAG(flags, _build_sprites_world_depth_bit))
+			geometry |= FLAG(_rasterizer_geometry_weapon_projection_bit);
+		else
+			geometry |= FLAG(_rasterizer_geometry_first_person_bit);
+	}
+	return geometry;
 }
 
 void build_sprites_end(
@@ -308,12 +327,6 @@ void build_sprites_end(
 			}
 			else
 			{
-				unsigned long geometry_flags = FLAG(_rasterizer_geometry_viewspace_bit);
-
-				SET_FLAG(
-					geometry_flags,
-					_rasterizer_geometry_first_person_bit,
-					TEST_FLAG(data->flags, _build_sprites_first_person_bit));
 				rasterizer_dynamic_unlit_geometry_draw(
 					(struct shader const *)data->shader,
 					group->bitmap,
@@ -322,9 +335,9 @@ void build_sprites_end(
 					group->vertex_buffer_index,
 					2 * group->sprite_count,
 					&data->centroid,
-					geometry_flags);
+					sprite_geometry_flags(data->flags));
 			}
-			rasterizer_dynamic_vertices_delete(group->vertex_buffer_index);
+			rasterizer_dynamic_vertices_delete(group->vertex_buffer_index); HALO2({ void rasterizer_dynamic_vertices_give_back(long, long); /* port: a Halo 2 level's sprites give back the vertices they asked for and did not use: 03b's particle models asked for 16384 a run and the frame's 65536 ran out, a run of them not drawn (HALO_H2_SPRITE_VERTICES_KEPT_OLD: kept, a test) */ if (h2_scripts_level_fast() && !TEST_FLAG(data->flags, _build_sprites_screen_space_bit) && !getenv("HALO_H2_SPRITE_VERTICES_KEPT_OLD")) rasterizer_dynamic_vertices_give_back(group->vertex_buffer_index, (long)NUMBER_OF_VERTICES_PER_QUADRILATERAL * group->sprite_count); })
 		}
 #ifdef HALO_N3DS
 		else if (group->vertices)
@@ -391,7 +404,7 @@ real build_sprite_compute_vertex_fade(
 
 	return fade;
 }
-
+HALO2(float build_sprite_stretch[3] = { 1.0f, 1.0f, 0.0f };) /* port: (render_particles.c: a Halo 3 sprite's aspect ratio; the third: its size is its frame's, whatever the frame's share of its sheet) */
 void build_sprite(
 	struct build_sprite_data *data,
 	short mode,
@@ -405,7 +418,29 @@ void build_sprite(
 	real fade,
 	unsigned long flags)
 {
-	struct bitmap_group *bitmap_group = bitmap_group_get(data->bitmap_group_index);
+	build_sprite_from_bitmap(NULL, NULL, data, mode, sequence_index, sprite_index, untransformed_origin,
+		untransformed_direction, rotation, scale, color, fade, flags);
+}
+
+/* port: build_sprite, or the same projection, batching and depth rules for a
+bitmap and a sprite of it the renderer made itself: neither is in a tag, whose
+blocks a Custom Edition map's are only found in its tag cache */
+void build_sprite_from_bitmap(
+	struct bitmap_data *generated_bitmap,
+	struct bitmap_group_sprite *generated_sprite,
+	struct build_sprite_data *data,
+	short mode,
+	short sequence_index,
+	short sprite_index,
+	real_point3d const *untransformed_origin,
+	real_vector3d const *untransformed_direction,
+	real rotation,
+	real scale,
+	real_argb_color const *color,
+	real fade,
+	unsigned long flags)
+{
+	struct bitmap_group *bitmap_group = generated_bitmap ? NULL : bitmap_group_get(data->bitmap_group_index);
 
 	match_assert("c:\\halo\\SOURCE\\render\\render_sprite.c", 418, untransformed_origin);
 	match_assert(
@@ -419,17 +454,17 @@ void build_sprite(
 
 	if (data->sprite_count<data->maximum_sprite_count)
 	{
-		if (sequence_index>=0 && sequence_index<bitmap_group->sequences.count)
+		if (generated_bitmap || (sequence_index>=0 && sequence_index<bitmap_group->sequences.count))
 		{
-		struct bitmap_group_sequence *sequence = TAG_BLOCK_GET_ELEMENT(
+		struct bitmap_group_sequence *sequence = generated_bitmap ? NULL : TAG_BLOCK_GET_ELEMENT(
 			&bitmap_group->sequences,
 			sequence_index,
 			struct bitmap_group_sequence);
 
-		if (sequence->first_bitmap_index!=NONE &&
-			sprite_index>=0 && sprite_index<sequence->sprites.count)
+		if (generated_bitmap || (sequence->first_bitmap_index!=NONE &&
+			sprite_index>=0 && sprite_index<sequence->sprites.count))
 		{
-			struct bitmap_group_sprite *sprite = TAG_BLOCK_GET_ELEMENT(
+			struct bitmap_group_sprite *sprite = generated_bitmap ? generated_sprite : TAG_BLOCK_GET_ELEMENT(
 				&sequence->sprites,
 				sprite_index,
 				struct bitmap_group_sprite);
@@ -447,7 +482,7 @@ void build_sprite(
 					sequence_index,
 					sprite_index));
 
-			bitmap = TAG_BLOCK_GET_ELEMENT(
+			bitmap = generated_bitmap ? generated_bitmap : TAG_BLOCK_GET_ELEMENT(
 				&bitmap_group->bitmaps,
 				sprite->bitmap_index,
 				struct bitmap_data);
@@ -458,7 +493,11 @@ void build_sprite(
 
 				if (group->sprite_count<data->maximum_sprite_count)
 				{
-					short vertex_index = NUMBER_OF_VERTICES_PER_QUADRILATERAL*group->sprite_count;
+					/* port: long, not short. The native builds' larger particle pool lets a run have more than
+					8191 sprites (a Halo 3 Workshop map's fires ask for 13624), and four vertices each passed
+					32767: the index wrapped below zero and the sprites were written before their buffer, over
+					the memory there (Koi Swamp's helmet HUD textures, drawn as noise) */
+					long vertex_index = NUMBER_OF_VERTICES_PER_QUADRILATERAL*group->sprite_count;
 					real rotation_sine = 0.f;
 					real rotation_cosine = 1.f;
 					real_rectangle3d bounding_rectangle = *global_null_rectangle3d;
@@ -531,8 +570,8 @@ void build_sprite(
 							? sprite->bounds.x1
 							: sprite->bounds.x0;
 						real v = (vertex&2) ? sprite->bounds.y0 : sprite->bounds.y1;
-						real offset_x = u - (sprite->bounds.x0 + sprite->registration_point.x);
-						real offset_y = (sprite->registration_point.y + sprite->bounds.y0) - v;
+						real offset_x = u - (sprite->bounds.x0 + sprite->registration_point.x); HALO2(real frame = build_sprite_stretch[2] > 0.0f && sprite->bounds.x1 > sprite->bounds.x0 ? 1.0f / (sprite->bounds.x1 - sprite->bounds.x0) : 1.0f; offset_x *= build_sprite_stretch[0] * frame;)
+						real offset_y = (sprite->registration_point.y + sprite->bounds.y0) - v; HALO2(offset_y *= build_sprite_stretch[1] * frame;) HALO2(void h2_sprite_true_aspect(struct bitmap_group_sprite const *, struct bitmap_data const *, real *, real *); /* port: a Halo 2 particle's size is its sprite's longer side's (h2_particle_draw.c) */ if (TEST_FLAG(flags, H2_BUILD_SPRITE_TRUE_ASPECT_BIT)) h2_sprite_true_aspect(sprite, bitmap, &offset_x, &offset_y);)
 						real x = offset_x*rotation_cosine - offset_y*rotation_sine;
 						real y = offset_y*rotation_cosine + offset_x*rotation_sine;
 
@@ -861,6 +900,11 @@ static short build_sprite_get_group(
 		if (data->groups[group_index].bitmap == bitmap)
 			break;
 	}
+
+	/* port: MCC submits another bounded batch without losing bitmap pages. */
+	if (group_index == data->group_count && data->group_count == MAXIMUM_BUILD_SPRITE_GROUPS &&
+		mcc_sprites_continue(data))
+		group_index = 0;
 
 #ifdef HALO_CUSTOM_EDITION
 	/* port: a Halo PC map's particle may be drawn from more bitmaps than a

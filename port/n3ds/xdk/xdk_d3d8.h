@@ -75,6 +75,10 @@ stores 0, 1, 2 and 0x80000000 (the DirectX 8 values) */
 #define D3DPRESENT_INTERVAL_ONE 0x00000001L
 #define D3DPRESENT_INTERVAL_TWO 0x00000002L
 #define D3DPRESENT_INTERVAL_IMMEDIATE 0x80000000L
+/* the original Xbox's own: a vertical blank, or at once for a late frame
+(tuning.present_mode = "adaptive") */
+#define D3DPRESENT_INTERVAL_ONE_OR_IMMEDIATE 0x80000001L
+#define D3DPRESENT_INTERVAL_TWO_OR_IMMEDIATE 0x80000002L
 
 /* GetBackBuffer's buffer type: the only one, 0 (DirectX 8; progress_bar.c
 passes a literal 0 for it) */
@@ -378,7 +382,8 @@ the sources' symbol comments):
   to their own functions (the bump environment ones share one);
 - the getters read the state tables;
 - scenes need nothing, and unlocking does nothing;
-- an index buffer's data is ordinary memory at its Data address;
+- an index buffer's data is ordinary memory at its Data address (a console
+  without a write watch is told of a lock, as of a vertex buffer's);
 - the Direct3D object is never freed (Release returns 1). */
 
 /* declared in xdk_pdb.h; __forceinline (not D3DINLINE) marks it for the
@@ -463,12 +468,35 @@ D3DINLINE void __stdcall D3DDevice_EndScene(void)
 {
 }
 
+#ifdef D3D8_CALLTRACE
+/* the renderer interface's call trace (tools/test_render_device_calltrace.py):
+the inline locks and unlocks logged, and their failures injected, by its
+stand-in (tools/tests/render_device/calltrace/d3d8_log.c); no other build
+defines it, and d3d8_gl.c, which every game build using this header compiles,
+stops one that does */
+HRESULT d3d8_calltrace_unlock(char const *call, void const *resource, UINT face, UINT level);
+void d3d8_calltrace_index_lock(void const *buffer, UINT offset, UINT size, DWORD flags, BYTE **data);
+#endif
+
+#ifdef HALO_CONSOLE_NO_WRITE_WATCH
+/* a console without a write watch: the lock says the indices are about to
+be written (d3d8_resources.c) */
+void d3d8_index_buffer_locked(D3DIndexBuffer *buffer, UINT offset, UINT size);
+#endif
+
 D3DINLINE void __stdcall D3DIndexBuffer_Lock(D3DIndexBuffer *buffer, UINT offset, UINT size, BYTE **data, DWORD flags)
 {
-	(void)size;
 	(void)flags;
 	/* (an Xbox address; cseries/xbox_address.h) */
 	*data = (BYTE *)xbox_pointer(buffer->Data) + offset;
+#ifdef D3D8_CALLTRACE
+	d3d8_calltrace_index_lock(buffer, offset, size, flags, data);
+#endif
+#ifdef HALO_CONSOLE_NO_WRITE_WATCH
+	d3d8_index_buffer_locked(buffer, offset, size);
+#else
+	(void)size;
+#endif
 }
 
 D3DINLINE void __stdcall D3DIndexBuffer_Unlock(D3DIndexBuffer *buffer)
@@ -981,6 +1009,9 @@ D3DINLINE HRESULT __stdcall IDirect3DTexture8_LockRect(D3DTexture *texture, UINT
 D3DINLINE HRESULT __stdcall IDirect3DTexture8_UnlockRect(D3DTexture *texture, UINT level)
 {
 	D3DTexture_UnlockRect(texture, level);
+#ifdef D3D8_CALLTRACE
+	return d3d8_calltrace_unlock("UnlockRect", texture, 0, level);
+#endif
 	return S_OK;
 }
 
@@ -996,6 +1027,9 @@ D3DINLINE HRESULT __stdcall IDirect3DCubeTexture8_LockRect(D3DCubeTexture *textu
 D3DINLINE HRESULT __stdcall IDirect3DCubeTexture8_UnlockRect(D3DCubeTexture *texture, D3DCUBEMAP_FACES face, UINT level)
 {
 	D3DCubeTexture_UnlockRect(texture, face, level);
+#ifdef D3D8_CALLTRACE
+	return d3d8_calltrace_unlock("CubeUnlockRect", texture, face, level);
+#endif
 	return S_OK;
 }
 
@@ -1011,6 +1045,9 @@ D3DINLINE HRESULT __stdcall IDirect3DVolumeTexture8_LockBox(D3DVolumeTexture *te
 D3DINLINE HRESULT __stdcall IDirect3DVolumeTexture8_UnlockBox(D3DVolumeTexture *texture, UINT level)
 {
 	D3DVolumeTexture_UnlockBox(texture, level);
+#ifdef D3D8_CALLTRACE
+	return d3d8_calltrace_unlock("UnlockBox", texture, 0, level);
+#endif
 	return S_OK;
 }
 
@@ -1072,6 +1109,9 @@ D3DINLINE HRESULT __stdcall IDirect3DVertexBuffer8_Lock(D3DVertexBuffer *buffer,
 D3DINLINE HRESULT __stdcall IDirect3DVertexBuffer8_Unlock(D3DVertexBuffer *buffer)
 {
 	D3DVertexBuffer_Unlock(buffer);
+#ifdef D3D8_CALLTRACE
+	return d3d8_calltrace_unlock("VertexBufferUnlock", buffer, 0, 0);
+#endif
 	return S_OK;
 }
 
@@ -1102,6 +1142,9 @@ D3DINLINE HRESULT __stdcall IDirect3DIndexBuffer8_Lock(D3DIndexBuffer *buffer, U
 D3DINLINE HRESULT __stdcall IDirect3DIndexBuffer8_Unlock(D3DIndexBuffer *buffer)
 {
 	D3DIndexBuffer_Unlock(buffer);
+#ifdef D3D8_CALLTRACE
+	return d3d8_calltrace_unlock("IndexBufferUnlock", buffer, 0, 0);
+#endif
 	return S_OK;
 }
 

@@ -54,6 +54,8 @@ void vehicles_dispose(
 	void);
 boolean vehicle_moving_near_any_player(
 	void);
+boolean vehicle_moving_near_unit(
+	long unit_index);
 boolean vehicle_stuck(
 	long vehicle_index,
 	real_vector3d *direction);
@@ -62,6 +64,9 @@ void vehicle_export_function_values(
 void vehicle_delete(
 	long vehicle_index);
 boolean vehicle_causes_collision_damage(
+	long vehicle_index);
+/* port: declared for biped_update */
+boolean vehicle_is_flipped(
 	long vehicle_index);
 long vehicle_find_pathfinding_surface_index(
 	long vehicle_index,

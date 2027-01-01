@@ -26,8 +26,17 @@ boolean network_game_server_playing(
 
 struct network_game_server;
 struct game_variant;
+struct network_game;
+struct network_player;
+
+/* port: announce a change to the playing host's roster */
+void network_game_server_player_presence(struct network_game *game, struct network_player const *player, boolean joined);
 
 struct network_game_server *network_game_server_create(
+	void);
+/* port: the port the server made last listens on: the game's own, or for a
+split-screen game whose port another copy of the game holds, another */
+word network_game_server_local_port(
 	void);
 void network_game_server_dispose(
 	struct network_game_server *server);
@@ -76,7 +85,7 @@ void network_game_generate_join_game_token(
 void network_game_server_kick_machine(
 	long machine_index,
 	boolean kept_out);
-/* port: the dedicated server's kick and ban (server/src/server_commands.c):
+/* port: the dedicated server's kick and ban (port/common/server/host/server_commands.c):
 the client machine at the index refused with the rejection code and
 dropped, not kept out after (a ban is bans.txt's, which every join is
 checked against); FALSE if it is none that joined */
@@ -94,6 +103,10 @@ _rejection_code_version_too_old), the host told; FALSE if it is none that
 joined */
 boolean network_game_server_refuse_game_type(
 	long machine_index);
+/* port (this fork): ... and a Delta machine of a network version older than
+this build's hosts play (HALO_PORT_HOST_NETWORK_VERSION_MINIMUM) */
+boolean network_game_server_refuse_network_version(
+	long machine_index);
 /* the host's ban command (console.c, hs.c) */
 enum
 {
@@ -109,10 +122,22 @@ void network_game_server_port_set_settings(
 multiplayer; the next round is on next_map (NULL repeats the level). */
 void network_game_server_port_cooperative_won(
 	char const *next_map);
+/* port: the co-op host's RESTART LEVEL: as a won level's round end, the
+next round on the same level; nothing unless the game is on */
+void network_game_server_port_cooperative_restart(
+	void);
 /* port: co-op server settings: the difficulty, sent to clients, and the
 most players a co-op game starts with (Server Setup sets its own) */
 void network_game_server_port_set_cooperative(
 	struct network_game_server *server,
+	short difficulty);
+/* port: a campaign level chosen for co-op: the level, its difficulty and
+co-op's gametype, together; or nothing yet, while the host is asked about
+a move to or from an MCC map (its yes applies all of it). FALSE when the
+level was refused. */
+boolean network_game_server_port_change_cooperative_level(
+	struct network_game_server *server,
+	char const *map_name,
 	short difficulty);
 /* port: co-op's friendly fire between its players (a _friendly_fire_ mode:
 Server Setup's FRIENDLY FIRE), kept for the levels after */
@@ -156,6 +181,11 @@ short network_game_server_matching_player_names(
 	char const *text,
 	char (*names)[NETWORK_GAME_SERVER_NAME_TEXT_SIZE],
 	short maximum_count);
+/* port: the version the hosted game advertises (network_server_manager.c) */
+unsigned int network_game_server_advertised_version(struct network_game_server *server);
+/* port: whether a joined machine offered one of OpenCE's join features
+(network_server_manager.c, from ChupathingyCE's opence_wire.h record) */
+boolean network_game_server_supports(long index, word feature);
 unsigned long network_game_server_machine_address(
 	long machine_index);
 char const *network_game_server_machine_hardware_id(
@@ -163,7 +193,29 @@ char const *network_game_server_machine_hardware_id(
 void network_game_server_update_ticks(
 	struct network_game_server *server,
 	short tick_count);
-void network_game_server_change_map_name(
+/* port: a dedicated server's Custom Edition client as a machine of the game
+of its own, with no connection (network_server_manager.c, "virtual
+machines"; port/common/server/host/server_ce.c): added (its index, NONE if none), its
+player added, removed, and whether a machine is one */
+long network_game_server_port_add_virtual_machine(
+	wchar_t const *name,
+	unsigned long address);
+boolean network_game_server_port_add_virtual_player(
+	long machine_index,
+	wchar_t const *name,
+	short primary_color_index);
+void network_game_server_port_remove_virtual_machine(
+	long machine_index);
+boolean network_game_server_port_machine_is_virtual(
+	long machine_index);
+/* port: the machines in the game (the test host's lobby: network_test.c) */
+long network_game_server_machine_count(struct network_game_server *server);
+/* port: how many machines in the game hosted here lack a Delta capability
+(0 when no game is hosted here) */
+long network_game_server_machines_lacking(short capability);
+/* port: a dedicated server's playlist was read (MCC maps' games at the MCC number) */
+void network_game_server_mcc_playlist_changed(void);
+boolean network_game_server_change_map_name(
 	struct network_game_server *server,
 	char const *map_name);
 void network_game_server_change_game_variant(

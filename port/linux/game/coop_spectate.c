@@ -5,10 +5,13 @@ Spectating in network co-op. A dead player watches a living teammate
 until they respawn (players.c respawns them beside a teammate once it is
 safe). The campaign's dead camera would watch the body; instead this
 follows a teammate from behind, and A (jump on the keyboard) switches to
-the next one. director.c and hud.c call in here.
+the next one; the line names the button of the device used last. First, for as long as the campaign's dead camera would wait
+before switching, and a second more (4 seconds), the player sees their own
+body fall, as in retail. director.c and hud.c call in here.
 
 It also draws the line telling players about the vote to skip a cutscene
-(network_coop.c counts the votes).
+(network_coop.c counts the votes; on the touchscreen, the button they tap
+is touch_cinematic.c's).
 */
 
 #include "cseries.h"
@@ -28,8 +31,17 @@ It also draws the line telling players about the vote to skip a cutscene
 
 #include "coop_spectate.h"
 #include "network_coop.h"
+#include "touch_cinematic.h"
+#include "../src/controller_layout.h"
+#include "../src/ui_overlay.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+char const *config_string(char const *name);
+int platform_gamepad_describe(int index, char *name, size_t size);
 
 /* ---------- constants */
 
@@ -53,10 +65,30 @@ in front, far enough back to see all of what holds them */
 #define SPECTATE_HELD_DISTANCE 2.0f
 #define SPECTATE_HELD_PITCH -0.1f
 
+/* how long a dead player watches their own body before a teammate: longer
+than the host keeps the dead waiting (main_respawn's 92 ticks, then a
+safety test twice a second, and a client hears of it a moment later), so a
+safe respawn comes straight from the body, and only a player the fight
+keeps dead goes on to watch a teammate */
+#define SPECTATE_DEATH_TICKS (4 * TICKS_PER_SECOND)
+
+/* ---------- structures */
+
+/* the death a local player's dead camera is showing */
+struct coop_spectate_death
+{
+	long dead_unit_index;
+	long dead_since;
+};
+
 /* ---------- globals */
 
 /* the player each local player is watching, or NONE */
 static long coop_spectate_watched[MAXIMUM_LOCAL_PLAYERS] = { NONE, NONE, NONE, NONE };
+
+/* when each local player's latest death started */
+static struct coop_spectate_death coop_spectate_deaths[MAXIMUM_LOCAL_PLAYERS] = {
+	{ NONE, NONE }, { NONE, NONE }, { NONE, NONE }, { NONE, NONE } };
 
 /* input_abstraction.c: how many ticks the keyboard's jump key has been held */
 byte input_abstraction_port_accept(short controller_index);
@@ -111,6 +143,26 @@ static boolean next_pressed(short controller_index)
 	return pressed;
 }
 
+/* Whether the dead camera is still on the player's own body: the first
+SPECTATE_DEATH_TICKS of each death. A new body (players.c's dead_unit_index)
+is a new death; with no body (a player who hasn't spawned yet) there is
+nothing to show, so the spectating starts at once. */
+static boolean showing_own_body(
+	struct coop_spectate_death *death,
+	long dead_unit_index,
+	long now)
+{
+	if (dead_unit_index == NONE)
+		return FALSE;
+	/* (a clock behind the start is a new game) */
+	if (death->dead_unit_index != dead_unit_index || now < death->dead_since)
+	{
+		death->dead_unit_index = dead_unit_index;
+		death->dead_since = now;
+	}
+	return now - death->dead_since < SPECTATE_DEATH_TICKS;
+}
+
 /* whether the unit rides in a vehicle it isn't driving */
 static boolean unit_is_passenger(
 	long unit_index)
@@ -122,6 +174,20 @@ static boolean unit_is_passenger(
 }
 
 /* ---------- public code */
+
+/* a restored unit can die again with the same index and a later time */
+void coop_spectate_reset(
+	void)
+{
+	short index;
+
+	for (index = 0; index < MAXIMUM_LOCAL_PLAYERS; index++)
+	{
+		coop_spectate_watched[index] = NONE;
+		coop_spectate_deaths[index].dead_unit_index = NONE;
+		coop_spectate_deaths[index].dead_since = NONE;
+	}
+}
 
 boolean coop_spectating(
 	void)
@@ -145,6 +211,9 @@ long coop_spectate_unit(
 	next = next_pressed(player->network_player_data.controller_index);
 	/* alive: keep `watched`, so the next death starts on the same teammate */
 	if (player->unit_index != NONE)
+		return NONE;
+	/* the retail dead camera on the player's own body first */
+	if (showing_own_body(&coop_spectate_deaths[local_player_index], player->dead_unit_index, game_time_get()))
 		return NONE;
 	if (*watched == NONE || !player_try_and_get(*watched) || player_get(*watched)->unit_index == NONE || next)
 	{
@@ -221,13 +290,64 @@ static void draw_bottom_text(
 	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
 }
 
+/* the button that picks the next player and votes to skip, as the device
+used last names it, in capitals: the keyboard's jump key (its first
+binding: controls.jump), else the controller's A (a DualSense's Cross).
+With more than one player here the game is played on controllers, so it
+names the controller's. */
+static void next_button_name(
+	wchar_t *name,
+	long size)
+{
+	char text[32];
+	long index;
+
+#ifndef HALO_GAME_BROWSER
+	/* (a console without the overlay: its own controller's A) */
+	snprintf(text, sizeof(text), "%s", "A");
+#else
+	if (ui_overlay_keyboard() && local_player_count() <= 1)
+	{
+		char const *keys = config_string("controls.jump");
+		size_t length = keys ? strcspn(keys, ",") : 0;
+
+		while (length && keys[length - 1] == ' ')
+			length--;
+		if (length >= sizeof(text))
+			length = sizeof(text) - 1;
+		if (length)
+			memcpy(text, keys, length);
+		text[length] = 0;
+		if (!length)
+			snprintf(text, sizeof(text), "%s", "Space");
+	}
+	else
+	{
+		char pad[64];
+
+		snprintf(text, sizeof(text), "%s",
+			controller_layout_button_name(platform_gamepad_describe(-1, pad, sizeof(pad)), CONTROLLER_BUTTON_A));
+	}
+#endif
+	for (index = 0; text[index] && index < size - 1; index++)
+		name[index] = (wchar_t)toupper((unsigned char)text[index]);
+	name[index] = 0;
+}
+
 void coop_spectate_draw(
 	short local_player_index)
 {
 	long watched = coop_spectate_watched[local_player_index];
 	wchar_t text[96];
+	wchar_t button[32];
 	wchar_t const *hint;
 
+	/* still watching the player's own body: nothing to say yet */
+	if (showing_own_body(&coop_spectate_deaths[local_player_index],
+		player_get(local_player_get_player_index(local_player_index))->dead_unit_index, game_time_get()))
+	{
+		return;
+	}
 	/* nobody to watch yet (still joining): network_coop.c shows the host's
 	view from behind instead */
 	if (watched == NONE || !player_try_and_get(watched))
@@ -240,7 +360,9 @@ void coop_spectate_draw(
 		hint = L"Respawning when it is safe";
 	else
 		hint = L"Joining when they're on foot";
-	usnprintf(text, NUMBEROF(text) - 1, L"SPECTATING %.12s   A: NEXT\r\n%s", player_get(watched)->name, hint);
+	next_button_name(button, NUMBEROF(button));
+	usnprintf(text, NUMBEROF(text) - 1, L"SPECTATING %.12s   %s: NEXT\r\n%s", player_get(watched)->name, button,
+		hint);
 	text[NUMBEROF(text) - 1] = 0;
 	draw_bottom_text(text);
 }
@@ -251,14 +373,21 @@ void coop_skip_vote_draw(
 	short votes, voters;
 	boolean voted;
 	wchar_t text[96];
+	wchar_t button[32];
 
 	/* once, for the first local player */
 	if (local_player_index != local_player_get_next(NONE) || !network_coop_skip_vote_status(&votes, &voters, &voted))
 		return;
 	if (voted)
 		usnprintf(text, NUMBEROF(text) - 1, L"VOTED TO SKIP   %d OF %d", votes, voters);
+	/* (the touchscreen's button: touch_cinematic.c) */
+	else if (touch_cinematic_button_enabled())
+		usnprintf(text, NUMBEROF(text) - 1, L"TAP SKIP TO VOTE   %d OF %d", votes, voters);
 	else
-		usnprintf(text, NUMBEROF(text) - 1, L"PRESS SPACE OR A TO VOTE TO SKIP   %d OF %d", votes, voters);
+	{
+		next_button_name(button, NUMBEROF(button));
+		usnprintf(text, NUMBEROF(text) - 1, L"PRESS %s TO VOTE TO SKIP   %d OF %d", button, votes, voters);
+	}
 	text[NUMBEROF(text) - 1] = 0;
 	draw_bottom_text(text);
 }

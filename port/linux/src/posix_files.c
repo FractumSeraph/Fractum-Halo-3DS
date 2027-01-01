@@ -13,6 +13,7 @@ the host ABI and _FILE_OFFSET_BITS=64.
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "posix.h"
@@ -147,6 +148,18 @@ int posix_is_link(const char *path)
 	return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
 }
 
+int posix_make_directory_at(int directory, const char *name)
+{
+	return mkdirat(directory, name, 0755);
+}
+
+int posix_is_link_at(int directory, const char *name)
+{
+	struct stat st;
+
+	return fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+}
+
 int posix_rename_directory(const char *from, const char *to)
 {
 	struct stat st;
@@ -155,6 +168,84 @@ int posix_rename_directory(const char *from, const char *to)
 	if (lstat(to, &st) == 0)
 		return -1;
 	return rename(from, to);
+}
+
+int posix_move_link(const char *from, const char *to, int levels)
+{
+	char target[4096], moved[4100];
+	struct stat before, after;
+	ssize_t length = readlink(from, target, sizeof(target) - 1);
+	int absolute;
+
+	if (length <= 0 || stat(from, &before) != 0)
+		return 0;
+	target[length] = '\0';
+	absolute = target[0] == '/';
+	if (absolute)
+	{
+		if (rename(from, to) != 0)
+			return 0;
+	}
+	else
+	{
+		if (levels > 0)
+			snprintf(moved, sizeof(moved), "../%s", target);
+		else if (!strncmp(target, "../", 3))
+			snprintf(moved, sizeof(moved), "%s", target + 3);
+		else
+			return 0;
+		if (symlink(moved, to) != 0)
+			return 0;
+	}
+	if (stat(to, &after) != 0 || after.st_dev != before.st_dev || after.st_ino != before.st_ino)
+	{
+		if (absolute)
+			rename(to, from);
+		else
+			unlink(to);
+		return 0;
+	}
+	if (!absolute)
+		unlink(from);
+	return 1;
+}
+
+int posix_make_directory_link(const char *target, const char *path)
+{
+	return symlink(target, path);
+}
+
+int posix_remove_link(const char *path)
+{
+	return unlink(path);
+}
+
+int posix_sync(int descriptor)
+{
+#ifdef __APPLE__
+	/* (fsync leaves the data in the drive's own cache on macOS; a file
+	system that has no F_FULLFSYNC still gets the fsync) */
+	if (fcntl(descriptor, F_FULLFSYNC) == 0)
+		return 0;
+#endif
+	return fsync(descriptor);
+}
+
+int posix_stream_owner_only(void *stream)
+{
+	return fchmod(fileno((FILE *)stream), 0600);
+}
+
+int posix_replace_file(const char *from, const char *to)
+{
+	return rename(from, to);
+}
+
+int posix_temporary_path(const char *path, char *temporary, posix_ulong size)
+{
+	int length = snprintf(temporary, size, "%s.%ld.new", path, (long)getpid());
+
+	return length > 0 && (posix_ulong)length < size;
 }
 
 int posix_make_directory(const char *path)
@@ -302,4 +393,45 @@ void posix_describe_address(void *address, char *buffer, posix_ulong size)
 		snprintf(buffer, size, "%p ?????", address);
 	}
 #endif
+}
+
+/* a code address's module (its file name) and the offset in it, which the
+build's symbols name whatever address the module was loaded at; 0 if no
+module has it (source/bitmaps/bitmaps.c) */
+int posix_code_address_offset(void const *address, char *module, unsigned long module_size,
+	unsigned long long *offset)
+{
+#if defined(HALO_3DS) || defined(HALO_N3DS)
+	/* (one program, no modules: posix_describe_address) */
+	(void)address;
+	(void)module;
+	(void)module_size;
+	(void)offset;
+	return 0;
+#else
+	Dl_info information;
+	const char *name;
+
+	if (!dladdr(address, &information) || !information.dli_fname || !information.dli_fbase)
+		return 0;
+	name = strrchr(information.dli_fname, '/');
+	snprintf(module, module_size, "%s", name ? name + 1 : information.dli_fname);
+	*offset = (unsigned long long)((char const *)address - (char const *)information.dli_fbase);
+	return 1;
+#endif
+}
+
+int posix_thread_processor_microseconds(posix_ulong *microseconds)
+{
+#ifdef CLOCK_THREAD_CPUTIME_ID
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) == 0)
+	{
+		*microseconds = (posix_ulong)((unsigned long long)now.tv_sec * 1000000u + (unsigned long long)now.tv_nsec / 1000u);
+		return 1;
+	}
+#endif
+	*microseconds = 0;
+	return 0;
 }

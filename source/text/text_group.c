@@ -31,16 +31,21 @@ symbols in this file:
 /* ---------- NTSC maps' missing multiplayer strings */
 
 #include "tag_files/tag_files.h"
+#include "mcc_maps.h" /* port: port/linux/game/mcc_maps.h */
 
 #define MULTIPLAYER_GAME_TEXT_TAG_NAME "ui\\multiplayer_game_text"
+/* port: the multiplayer level list's level names and descriptions, and the
+PC menus' copies of them (port/linux/game/menu_tags.c): an MCC map's, by
+its display index (port/common/mcc/game/mcc_maps.c) */
+#define LEVEL_NAMES_TAG_NAME "ui\\shell\\main_menu\\mp_map_list"
+#define LEVEL_DESCRIPTIONS_TAG_NAME "ui\\shell\\main_menu\\multiplayer_type_select\\mp_map_select\\map_data"
+#define PC_LEVEL_NAMES_TAG_NAME "pc\\main_menu\\mp_map_list"
+#define PC_LEVEL_DESCRIPTIONS_TAG_NAME "pc\\main_menu\\multiplayer_type_select\\mp_map_select\\map_data"
 #define FIRST_FALLBACK_MULTIPLAYER_GAME_TEXT_STRING 36
 
-/* ui\multiplayer_game_text holds 184 strings in the PAL release's maps
-(01.01.14.2342, the build this code is), but only the first 36 in the NTSC
-release's (01.10.12.2276), whose executable had the rest (the kill feed,
-scores, game type messages) built in. This code asks the tag for all of
-them, so with NTSC maps the native builds take the rest from here: the PAL
-maps' English strings, at the same indices. */
+/* port: the NTSC multiplayer maps supply strings 0 to 35 in
+ui\multiplayer_game_text. When a map's list is too short, the port uses
+these English strings for missing indices from 36 to 193. */
 static wchar_t *const fallback_multiplayer_game_text_strings[] =
 {
 	/* 36 */ L"1st",
@@ -191,17 +196,40 @@ static wchar_t *const fallback_multiplayer_game_text_strings[] =
 	/* 181 */ L"%s kills %d team %d of %d",
 	/* 182 */ L"%s kills %d of %d",
 	/* 183 */ L"You were telefragged",
+	/* 184 */ L"All - ",
+	/* 185 */ L"Team - ",
+	/* 186 */ L"Vehicle - ",
+	/* 187 */ L"%s: ",
+	/* 188 */ L"[%s]: ",
+	/* 189 */ L" Remaining",
+	/* 190 */ L"Server IP Address - ",
+	/* 191 */ L"Ping",
+	/* 192 */ L"Server Message of the Day",
+	/* 193 */ L"** SERVER **",
 };
 
-/* indices 36 to 183 */
+/* indices 36 to 193 */
 typedef char fallback_multiplayer_game_text_string_count_check[
-	NUMBEROF(fallback_multiplayer_game_text_strings) == 184 - FIRST_FALLBACK_MULTIPLAYER_GAME_TEXT_STRING ? 1 : -1];
+	NUMBEROF(fallback_multiplayer_game_text_strings) == 194 - FIRST_FALLBACK_MULTIPLAYER_GAME_TEXT_STRING ? 1 : -1];
 
 /* the built-in string for a string list too short to hold string_index,
 or NULL */
 static wchar_t *fallback_string(long tag_index, short string_index)
 {
+	char const *tag_name = tag_get_name(tag_index);
 	short fallback_index = string_index - FIRST_FALLBACK_MULTIPLAYER_GAME_TEXT_STRING;
+	/* port: MCC's maps have display indices of their own; those of the Xbox's
+	and Custom Edition's maps are looked up as before */
+	if (string_index >= MCC_MAPS_FIRST_DISPLAY_INDEX &&
+		string_index < MCC_MAPS_FIRST_DISPLAY_INDEX + MCC_MAPS_MAXIMUM)
+	{
+		short mcc_index = string_index - MCC_MAPS_FIRST_DISPLAY_INDEX;
+
+		if (!csstrcasecmp(tag_name, LEVEL_NAMES_TAG_NAME) || !csstrcasecmp(tag_name, PC_LEVEL_NAMES_TAG_NAME))
+			return (wchar_t *)mcc_maps_name(mcc_index);
+		if (!csstrcasecmp(tag_name, LEVEL_DESCRIPTIONS_TAG_NAME) || !csstrcasecmp(tag_name, PC_LEVEL_DESCRIPTIONS_TAG_NAME))
+			return (wchar_t *)mcc_maps_description(mcc_index);
+	}
 
 	if (fallback_index < 0 ||
 		fallback_index >= (short)NUMBEROF(fallback_multiplayer_game_text_strings) ||

@@ -1,7 +1,7 @@
 /*
 GAME_EVENTS.C
 
-Delta Stats' recorder (docs/delta.md, "Delta Stats"; port/linux/src/
+Delta Stats' recorder (docs/delta/stats.md, "Delta Stats"; port/linux/src/
 event_log.h): what happens in a game this machine hosts, when
 network.report_events is on (event_upload_enabled; on by default), for
 the game list's match pages, heatmaps and leaderboards. It watches the
@@ -63,9 +63,22 @@ Called each frame from game_stats_update (main.c).
 #include "network_fairplay.h"
 #include "network_recording.h"
 #include "../src/delta_maps.h"
+#include "delta.h"
+#include "titles.h"
 #include "../src/map_report.h"
 #include "../src/posix.h"
+#if HALO_MPBOTS
+#include "mpbots.h"
+#endif
 
+#include "network_damage_checks.h"
+#ifdef HALO_HALO2
+/* (a Halo 2 or Halo 3 game's full results: told every blow, shot and
+death too, whether Delta Stats records or not; Halo 1's games send none) */
+#include "titles/title_results.h"
+#endif
+
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +98,17 @@ int delta_peer_player_platform(int player_index);
 /* network_distributed.c's: a player's round trip (milliseconds), NONE */
 long distributed_player_ping(short player_index);
 long game_engine_report_lines(struct browser_report_player *players, long maximum);
+#ifdef HALO_SERVER
+/* the dedicated server's combat log (port/common/server/host/server_combat.c): told
+every shot, hit and kill too, whether Delta Stats records or not */
+void server_combat_damage(long object_index, long definition_index, long owner_player_index, long owner_object_index,
+	short category, int area_of_effect, int headshot, float amount, int killing);
+void server_combat_shots(long owner_object_index, long weapon_definition_index, short count);
+void server_combat_player_killed(long killing_player_index, long dead_player_index, int friendly_fire);
+/* (port/common/server/host/server_conduct.c) a hit counted against the team damage
+limit when it is a teammate's */
+void server_conduct_team_damage(long owner_player_index, long victim_object_index);
+#endif
 
 /* ---------- constants */
 
@@ -122,9 +146,12 @@ struct tracked
 	/* the log's slot */
 	int slot;
 	boolean present;
+	/* a bot's line (player_is_bot) */
+	boolean bot;
 	long unit_index;
 	long spawn_tick;
 	long next_position_tick;
+	long next_track_tick;
 	long next_ping_tick;
 	/* the ride under way: its vehicle, seat (EVENT_LOG_SEAT_*), the
 	vehicle's tag, and when it began */
@@ -166,6 +193,8 @@ struct kill_context
 static struct
 {
 	boolean recording;
+	/* (the log told this game has bots in it) */
+	boolean bots_said;
 	long last_tick;
 	long started_tick;
 	unsigned long part_time;
@@ -519,6 +548,38 @@ static void player_totals(long player_index, struct player_datum const *player, 
 	}
 }
 
+/* whether a player is a bot: the multiplayer bots' (mpbots.c), or a
+dedicated server's bots module's (HALO_SERVER_BOTS, server_bots_hooks.h:
+[C] Red vs Blue's). Their lines are marked "bot", and the site counts them
+for no player, leaderboard or record (game issue #4423) */
+static boolean player_is_bot(long player_index)
+{
+#ifdef HALO_SERVER_BOTS
+	struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+
+	if (player && player->local_player_index == NONE &&
+		server_bots_machine_is_bot(player->network_player_data.machine_index))
+		return TRUE;
+#endif
+#if HALO_MPBOTS
+	if (mpbots_player_is_bot(player_index))
+		return TRUE;
+#endif
+	(void)player_index;
+	return FALSE;
+}
+
+/* whether bots are in the game, or were since its map loaded */
+static boolean game_has_bots(void)
+{
+#if HALO_MPBOTS
+	/* (the server's bots module's too: mpbots.c) */
+	return mpbots_game_has_bots() ? TRUE : FALSE;
+#else
+	return SERVER_BOTS_ELSE(server_bots_game_has_bots() ? TRUE : FALSE, FALSE);
+#endif
+}
+
 static void begin_game(long tick)
 {
 	struct event_log_game game;
@@ -578,16 +639,31 @@ static void begin_game(long tick)
 		if (dot)
 			*dot = 0;
 	}
+	/* (Project Ark's games say their title, "halo2" or "halo3"; Halo 1's
+	none: titles.h) */
+	if (titles_report_key(title_current()))
+		snprintf(game.title, sizeof(game.title), "%s", titles_report_key(title_current()));
 	if (browser_dedicated())
 		snprintf(game.platform + strlen(game.platform), sizeof(game.platform) - strlen(game.platform), "%s",
 			game.platform[0] ? "-server" : "server");
 	game.start_time = event_upload_time() - (unsigned int)(tick / TICKS_PER_SECOND);
 	event_upload_random(id, sizeof(id));
 	event_log_set_capacity(event_upload_event_limit());
+	event_log_set_tracks(event_upload_track_milliseconds());
 	event_log_begin(&game, id);
 	csmemset(game_events.players, 0, sizeof(game_events.players));
 	for (index = 0; index < MAXIMUM_TRACKED; index++)
 		game_events.players[index].slot = EVENT_LOG_NONE;
+	/* (the dedicated server's minute starts over with the game: its frames
+	were measured only while a game was recorded, so the first frame of this
+	one was measured from the last of the one before, and after hours empty
+	that gap was the slowest frame, past an int as hundredths, and Delta Stats
+	refused the whole game; game issue #4390) */
+	game_events.health_time = 0;
+	game_events.frame_time = 0;
+	game_events.frames = 0;
+	game_events.frame_sum = 0.0;
+	game_events.frame_most = 0.0;
 	game_events.recording = TRUE;
 	/* (each event in the game's recording too: recorded) */
 	event_log_listen(recorded);
@@ -599,6 +675,7 @@ static void begin_game(long tick)
 	game_events.part_time = system_milliseconds();
 	game_events.position_ticks = event_upload_position_seconds() * TICKS_PER_SECOND;
 	game_events.kill.set = FALSE;
+	game_events.bots_said = FALSE;
 	platform_log("Delta Stats: recording game %s (%s)", event_log_game_id(), game.map);
 }
 
@@ -682,6 +759,31 @@ static void send_game(boolean final, int reason)
 			final ? "over" : "so far", (unsigned int)length, count, event_log_dropped());
 		event_upload_submit(json, length, game_id);
 	}
+	else if (final && game_has_bots())
+		platform_log("Delta Stats: game %s over: no one but bots played: not sent", game_id);
+}
+
+/* a player's platform as Delta Stats counts them ("windows", "macos",
+"linux", "android", "xbox" or "other"), from delta.h's registry so every
+platform, a new one too, is counted; "" when the machine didn't say */
+char const *delta_peer_platform_name(int platform);
+static char const *stats_platform(int platform)
+{
+	char const *key = delta_peer_platform_name(platform);
+
+	if (platform <= 0 || platform >= NUMBER_OF_DELTA_PLATFORMS)
+		return "";
+	if (!strcmp(key, "pc_windows"))
+		return "windows";
+	if (!strcmp(key, "pc_macos"))
+		return "macos";
+	if (!strcmp(key, "pc_linux") || !strcmp(key, "steam_deck"))
+		return "linux";
+	if (!strcmp(key, "android"))
+		return "android";
+	if (!strncmp(key, "xbox", 4))
+		return "xbox";
+	return "other";
 }
 
 /* a player new to the game (or back in it) */
@@ -689,8 +791,6 @@ static void track_player(struct tracked *tracked, struct player_datum *player, l
 {
 	struct event_log_player_identity identity;
 	int platform = delta_peer_player_platform((int)DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index));
-	static char const *const platforms[] = { "", "windows", "macos", "linux", "android", "linux", "xbox", "xbox",
-		"other", "other" };
 	long index;
 
 	csmemset(tracked, 0, sizeof(*tracked));
@@ -706,11 +806,11 @@ static void track_player(struct tracked *tracked, struct player_datum *player, l
 	/* (this machine's own players are on Chupathingy whatever Delta Peer says) */
 	identity.client = platform > 0 || player->local_player_index != NONE ? EVENT_LOG_CLIENT_CHUPATHINGYCE :
 		EVENT_LOG_CLIENT_OTHER;
-	snprintf(identity.platform, sizeof(identity.platform), "%s",
-		platform > 0 && platform < (int)NUMBEROF(platforms) ? platforms[platform] : "");
+	snprintf(identity.platform, sizeof(identity.platform), "%s", stats_platform(platform));
 	identity.team = (int)player->team_index;
-	identity.bot = FALSE;
+	identity.bot = player_is_bot(player_index) ? TRUE : FALSE;
 	identity.color = player->network_player_data.primary_color_index;
+	tracked->bot = identity.bot ? TRUE : FALSE;
 	tracked->slot = event_log_player((int)tick, &identity);
 	tracked->present = TRUE;
 	tracked->next_position_tick = tick + (DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index) % 30);
@@ -929,6 +1029,21 @@ static void update_unit(struct tracked *tracked, struct player_datum *player, lo
 		record_simple(EVENT_LOG_POSITION, tracked->slot, tick, EVENT_LOG_NONE, 0, 0, position);
 		tracked->next_position_tick = tick + game_events.position_ticks;
 	}
+	/* and, with tracks asked for (the game viewer's), often, with the way
+	they aim */
+	if (positioned && tick >= tracked->next_track_tick)
+	{
+		long track_ticks = event_log_track_ticks();
+
+		if (track_ticks > 0)
+		{
+			real_vector3d const *aim = &unit->unit.aiming_vector;
+
+			event_log_track(tracked->slot, (int)tick, position,
+				(float)(atan2((double)aim->j, (double)aim->i) * (180.0 / 3.14159265358979323846)));
+			tracked->next_track_tick = tick + track_ticks;
+		}
+	}
 	(void)player_index;
 }
 
@@ -976,6 +1091,13 @@ static void update_players(long tick)
 		{
 			event_log_player_rejoined(tracked->slot, (int)tick);
 			tracked->present = TRUE;
+		}
+		/* (a bot whose machine was marked after its line began: a bot's
+		line all the same) */
+		if (!tracked->bot && player_is_bot(iterator.datum_index))
+		{
+			tracked->bot = TRUE;
+			event_log_player_bot(tracked->slot);
 		}
 		update_unit(tracked, player, iterator.datum_index, tick);
 		if (tick >= tracked->next_ping_tick)
@@ -1117,6 +1239,17 @@ void game_events_damage(
 	victim_unit = unit_try_and_get(object_index);
 	network_fairplay_damage(owner_player_index, victim_unit ? victim_unit->unit.player_index : NONE, headshot,
 		killing);
+#ifdef HALO_SERVER
+	server_combat_damage(object_index, definition_index, owner_player_index, owner_object_index, category,
+		area_of_effect, headshot, amount, killing);
+	if (amount > 0.0f)
+		server_conduct_team_damage(owner_player_index, object_index);
+#endif
+#ifdef HALO_HALO2
+	title_results_damage(object_index, definition_index,
+		owner_player_index != NONE ? owner_player_index : player_of_object(owner_object_index), owner_object_index, headshot,
+		killing);
+#endif
 	if (!game_events.recording)
 		return;
 	if (killing)
@@ -1156,11 +1289,49 @@ void game_events_shots(
 {
 	int slot;
 
+	/* (the host's: each hit report paid for by a shot, hit_shot_check) */
+	network_damage_note_shots(owner_object_index, count);
+#ifdef HALO_SERVER
+	server_combat_shots(owner_object_index, weapon_definition_index, count);
+#endif
+#ifdef HALO_HALO2
+	title_results_shots(player_of_object(owner_object_index), weapon_definition_index, count);
+#endif
 	if (!game_events.recording || count <= 0)
 		return;
 	slot = slot_of(player_of_object(owner_object_index));
 	if (slot != EVENT_LOG_NONE)
 		event_log_shots(slot, folder_of(weapon_definition_index), count);
+}
+
+/* server_combat.c (a dedicated server's suspicion flag): kind, the rule's
+name, and detail, its evidence, on a player; severity 1 noted, 2 kicked, 3
+banned (stats.md's "flags"). A flag is never an action of the recorder's:
+the services pass it to the network's moderators */
+void game_events_flag(
+	long player_index,
+	char const *kind,
+	char const *detail,
+	short severity)
+{
+	struct event_log_record record;
+	int slot;
+
+	if (!game_events.recording || !kind || !kind[0])
+		return;
+	slot = slot_of(player_index);
+	if (slot == EVENT_LOG_NONE)
+		return;
+	csmemset(&record, 0, sizeof(record));
+	record.tick = (int)game_time_get();
+	record.type = EVENT_LOG_FLAG;
+	record.player = (short)slot;
+	record.other = EVENT_LOG_NONE;
+	record.tag[0] = (short)event_log_tag(kind);
+	record.tag[1] = (short)(detail && detail[0] ? event_log_tag(detail) : EVENT_LOG_NONE);
+	record.tag[2] = EVENT_LOG_NONE;
+	record.value[0] = severity < 1 ? 1 : severity > 3 ? 3 : severity;
+	event_log_add(&record);
 }
 
 /* game_stats.c (game_engine_player_killed): a player died, killed by
@@ -1177,6 +1348,12 @@ void game_events_player_killed(
 	struct kill_context *context = &game_events.kill;
 	boolean have_context;
 
+#ifdef HALO_SERVER
+	server_combat_player_killed(killing_player_index, dead_player_index, friendly_fire);
+#endif
+#ifdef HALO_HALO2
+	title_results_player_killed(killing_player_index, dead_player_index, friendly_fire);
+#endif
 	if (!game_events.recording || dead_player_index == NONE)
 		return;
 	dead = player_get(dead_player_index);
@@ -1256,6 +1433,10 @@ void game_events_update(
 	boolean hosting = game_connection() == _game_connection_network_server;
 	boolean running = game_engine_running() && hosting;
 
+#ifdef HALO_HALO2
+	title_results_update();
+#endif
+
 	if (!running)
 	{
 		/* (a game that stopped without its end: the server's game torn
@@ -1282,7 +1463,25 @@ void game_events_update(
 	{
 		if (!event_upload_enabled() || !game_engine_can_score())
 			return;
+#ifdef HALO_HALO2
+		/* (a Halo 3 film played back is a game that was reported when it was played: halo3/h3_film.c) */
+		{
+			boolean h3_film_playing(void);
+
+			if (h3_film_playing())
+				return;
+		}
+#endif
 		begin_game(tick);
+	}
+	/* (a game with bots in it is recorded like any other, each bot's line
+	marked "bot", for the site to count for no player, leaderboard or
+	record; a game of bots alone, no person in it, is not sent
+	(event_log_finish): game issue #4423) */
+	if (!game_events.bots_said && game_has_bots())
+	{
+		game_events.bots_said = TRUE;
+		platform_log("Delta Stats: bots are in this game: recorded, their lines marked");
 	}
 	game_events.last_tick = tick;
 	if (!game_engine_can_score())

@@ -1,7 +1,7 @@
 /*
 DELTA.C
 
-The legacy number in use (docs/delta.md, "The legacy table as config"): the
+The legacy number in use (docs/delta/versioning.md, "The signed table"): the
 OpenCE network version a host announces, and the range of hosts' versions a
 client joins.
 
@@ -11,13 +11,22 @@ Ed25519 key (delta_key.h), with a row of numbers for each wire (DELTA_WIRE,
 delta.h). This build reads its own wire's row alone, and takes it only if it
 widens the built-in numbers (announces a newer number, joins a wider range).
 The row may also carry "layouts" (delta.h): facts about newer OpenCE versions
-that network_rules.c reads them by (delta_legacy_layouts), within its limits.
+that network_rules.c reads them by (delta_legacy_layouts), within its limits;
+and "requires": the host protections (DELTA_HOST_PROTECTIONS) a host must
+have to announce more than this build's own number (what this build has is
+fixed when it is built, never a setting: hit_line_of_sight is checked and
+logged; refused only when network.hit_line_of_sight enforces, until the
+check's rewrite, #2022). Beside the rows, the
+table's "platform_floors" (delta.h): the oldest network version a Delta
+machine of a platform may say in its HELLO to play with our hosts, one
+platform's apart from every other's.
 
 Where tables come from, the newest serial winning (an equal or older one is
 never taken, so an old copy cannot roll a machine back):
 - the cache, delta_legacy.signed in the save root, read at start;
 - Delta List (network.browser_url's /v1/delta/legacy and .sig), fetched in
-the background at start and every few hours, and GitHub's copy
+the background at start and every few hours while internet play is on
+(network.online; off, the cache stands), and GitHub's copy
 (ChupathingyCE/chupathingyce's delta-table branch) when the site cannot be
 reached or gives no valid table;
 - another machine (delta_legacy_offer: Delta Peer).
@@ -51,6 +60,7 @@ skips what it does not know.
 #include "delta_key.h"
 #ifdef HALO_GAME_BROWSER
 #include "browser_http.h"
+#include "posix.h"
 #define DELTA_FETCHES
 #elif defined(HALO_CONSOLE_HTTPS)
 #include "console_https.h"
@@ -88,6 +98,8 @@ test's build may give its own) */
 #ifndef DELTA_RETRY_INTERVAL
 #define DELTA_RETRY_INTERVAL (30 * 60 * 1000)
 #endif
+/* with internet play off: how soon it is looked at again (nothing fetched) */
+#define DELTA_OFFLINE_INTERVAL (60 * 1000)
 
 enum
 {
@@ -106,10 +118,36 @@ static const char *const delta_capability_names[] =
 {
 	"platform", "profile", "server_messages", "chat", "ce_maps", "md_maps", "coop", "ai_sync", "vote",
 	"console_slots", "moderation", "bomb", "ping", "bomb_movement", "bomb_traits", "team_change",
-	"server_badge", "object_sync",
+	"server_badge", "object_sync", "host_cheats", "host_rules", "identity",
+	"party_teams", "voice", "reports", "mcc_maps", "game_modes", "lobby_ready",
+	"grenade_counts", "biped_seats", "match_ticket", "script_rcon", "shadowrun",
 };
 _Static_assert(sizeof(delta_capability_names) / sizeof(*delta_capability_names) == NUMBER_OF_DELTA_CAPABILITIES,
 	"a name for each capability");
+
+/* the platforms' keys (delta.h), as the table's "platform_floors" spells
+them */
+static const char *const delta_platform_keys[] =
+{
+#define DELTA_PLATFORM_KEY_ENTRY(platform, key, tag, name, capitals) key,
+	DELTA_PLATFORM_NAMES(DELTA_PLATFORM_KEY_ENTRY)
+#undef DELTA_PLATFORM_KEY_ENTRY
+};
+_Static_assert(sizeof(delta_platform_keys) / sizeof(*delta_platform_keys) == NUMBER_OF_DELTA_PLATFORMS,
+	"a key for each platform");
+
+/* the host protections (delta.h), as the table spells them, and whether
+this build has each */
+static const struct
+{
+	const char *name;
+	int has;
+} delta_host_protections[] =
+{
+#define DELTA_HOST_PROTECTION_ENTRY(name, has) { #name, has },
+	DELTA_HOST_PROTECTIONS(DELTA_HOST_PROTECTION_ENTRY)
+#undef DELTA_HOST_PROTECTION_ENTRY
+};
 
 struct delta_table
 {
@@ -125,10 +163,16 @@ struct delta_table
 	oldest first; none: announce alone) */
 	int hosting_count;
 	int hosting[DELTA_HOSTING_MAXIMUM];
+	/* ... and the host protections it requires that this build lacks
+	("requires": how many, and the first one's name, for the log) */
+	int requires_missing;
+	char requires_missing_name[32];
 	unsigned long disabled;
 	/* ... and the row's layouts, oldest first */
 	int layout_count;
 	struct delta_layout_fact layouts[DELTA_LAYOUT_FACTS];
+	/* the platforms' floors ("platform_floors"), by platform: 0 for none */
+	int floors[NUMBER_OF_DELTA_PLATFORMS];
 };
 
 static pthread_mutex_t delta_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -162,6 +206,11 @@ static struct
 	int held;
 	int pin;
 	int pin_refused;
+	/* (delta_legacy_host_game_at) the number the next games this machine
+	hosts announce, 0 for the usual */
+	int host_game_at;
+	/* the platforms' floors in use (delta_platform_floor): 0 for none */
+	int floors[NUMBER_OF_DELTA_PLATFORMS];
 } delta;
 
 /* ---------- the document (JSON, hostile) */
@@ -409,9 +458,78 @@ static int json_kinds(struct json *json, struct delta_layout_fact *fact)
 	return json_take(json, ']');
 }
 
+/* a layout fact's "unit_state_parts" (chupa-43a on): [{"bit": B, "size":
+S, "at": "after_up" or "last"}, ...], a part this build passes over; another
+place is a later build's (its part then not taken), other keys passed over */
+static int json_unit_parts(struct json *json, struct delta_layout_fact *fact)
+{
+	int count = 0;
+
+	if (!json_take(json, '['))
+		return 0;
+	if (json_take(json, ']'))
+		return 1;
+	do
+	{
+		long long bit = -1, size = -1;
+		unsigned char at = 0;
+		int seen = 0;
+
+		if (++count > 8 || !json_take(json, '{'))
+			return 0;
+		json->depth++;
+		if (!json_take(json, '}'))
+		{
+			do
+			{
+				const char *key;
+				int length, escaped, mark = 0, ok;
+
+				if (!json_string(json, &key, &length, &escaped) || !json_take(json, ':'))
+					return 0;
+				if (!escaped && json_is(key, length, "bit"))
+					mark = 1, ok = json_integer(json, 0, 7, &bit);
+				else if (!escaped && json_is(key, length, "size"))
+					mark = 2, ok = json_integer(json, 0, 255, &size);
+				else if (!escaped && json_is(key, length, "at"))
+				{
+					const char *place;
+					int place_length, place_escaped;
+
+					mark = 4, ok = json_string(json, &place, &place_length, &place_escaped);
+					if (ok)
+					{
+						at = 0xFF;
+						if (!place_escaped && json_is(place, place_length, "after_up"))
+							at = DELTA_LAYOUT_PART_AFTER_UP;
+						else if (!place_escaped && json_is(place, place_length, "last"))
+							at = DELTA_LAYOUT_PART_LAST;
+					}
+				}
+				else
+					ok = json_skip(json);
+				if (!ok || (seen & mark))
+					return 0;
+				seen |= mark;
+			} while (json_take(json, ','));
+			if (!json_take(json, '}'))
+				return 0;
+		}
+		json->depth--;
+		/* (a part without its bit, size and place says nothing) */
+		if (bit < 0 || size <= 0 || !at)
+			return 0;
+		fact->unit_part_size[bit] = (unsigned char)size;
+		fact->unit_part_at[bit] = at;
+	} while (json_take(json, ','));
+	return json_take(json, ']');
+}
+
 /* a layout fact: {"settings_size": S, "options_size": O,
 "shield_effects_maximum": E, "dropped_messages": [K, ...],
-"join_request_extra": J, "join_request_fill": "zeros"}, each optional,
+"join_request_extra": J, "join_request_fill": "zeros"}, and from chupa-43a
+"join_request_version_at": V, "header_extra": H, "epoch_kind": K,
+"unit_state_parts": [...] and "rider_ejection_up": R, each optional,
 others passed over (a later build's) */
 static int json_fact(struct json *json, struct delta_layout_fact *fact)
 {
@@ -454,6 +572,35 @@ static int json_fact(struct json *json, struct delta_layout_fact *fact)
 				fact->join_request_said = 1;
 			}
 		}
+		else if (!escaped && json_is(key, length, "join_request_version_at"))
+		{
+			bit = 64, ok = json_integer(json, 0, MAXIMUM_VERSION, &value);
+			if (ok)
+			{
+				fact->join_request_version_at = (unsigned short)value;
+				fact->join_request_version_said = 1;
+			}
+		}
+		else if (!escaped && json_is(key, length, "header_extra"))
+		{
+			bit = 128, ok = json_integer(json, 0, 255, &value);
+			if (ok)
+				fact->header_extra = (unsigned char)value;
+		}
+		else if (!escaped && json_is(key, length, "epoch_kind"))
+		{
+			bit = 256, ok = json_integer(json, 0, MAXIMUM_KIND, &value);
+			if (ok)
+				fact->epoch_kind = (unsigned char)value;
+		}
+		else if (!escaped && json_is(key, length, "unit_state_parts"))
+			bit = 512, ok = json_unit_parts(json, fact);
+		else if (!escaped && json_is(key, length, "rider_ejection_up"))
+		{
+			bit = 1024, ok = json_integer(json, 0, MAXIMUM_VERSION, &value);
+			if (ok)
+				fact->rider_ejection_up = (unsigned short)value;
+		}
 		else if (!escaped && json_is(key, length, "join_request_fill"))
 		{
 			/* ("zeros", the only fill this build writes; another a later
@@ -476,10 +623,30 @@ static int json_fact(struct json *json, struct delta_layout_fact *fact)
 	return json_take(json, '}');
 }
 
+/* a version as a JSON string's text ("44"): 0 if it is not one */
+static int json_version_text(const char *text, int length, long long *version)
+{
+	struct json number;
+
+	/* (its digits read as a number would be) */
+	number.at = text;
+	number.end = text + length;
+	number.depth = 0;
+	return length >= 1 && text[0] != ' ' && json_integer(&number, 1, MAXIMUM_VERSION, version) &&
+		number.at == number.end;
+}
+
 /* a row's "layouts": {"<version>": fact, ...}, at most DELTA_LAYOUT_FACTS,
-each version once, kept oldest first */
+each version once, kept oldest first. A version's fact may be another
+version's of the row, by its number as a string ("46": "44", an alias): it
+takes that version's fact, which must be one of its own (not another alias).
+Builds before this one refuse a row with an alias (tools/delta_table.py
+publishes one only in the rows of wires that read them) */
 static int json_layouts(struct json *json, struct delta_table *table)
 {
+	unsigned short aliases[DELTA_LAYOUT_FACTS];
+	int index;
+
 	if (!json_take(json, '{'))
 		return 0;
 	if (json_take(json, '}'))
@@ -488,35 +655,66 @@ static int json_layouts(struct json *json, struct delta_table *table)
 	do
 	{
 		struct delta_layout_fact fact;
-		struct json number;
-		const char *key;
-		int length, escaped, index;
-		long long version;
+		const char *key, *target;
+		int length, target_length, escaped;
+		long long version, alias = 0;
 
-		if (!json_string(json, &key, &length, &escaped) || escaped || !json_take(json, ':'))
-			return 0;
-		/* (the key a version: its digits read as a number would be) */
-		number.at = key;
-		number.end = key + length;
-		number.depth = 0;
-		if (length < 1 || key[0] == ' ' || !json_integer(&number, 1, MAXIMUM_VERSION, &version) ||
-			number.at != number.end)
+		if (!json_string(json, &key, &length, &escaped) || escaped || !json_take(json, ':') ||
+			!json_version_text(key, length, &version))
 		{
 			return 0;
 		}
 		memset(&fact, 0, sizeof(fact));
 		fact.version = (unsigned short)version;
-		if (table->layout_count >= DELTA_LAYOUT_FACTS || !json_fact(json, &fact))
+		if (table->layout_count >= DELTA_LAYOUT_FACTS)
+			return 0;
+		json_space(json);
+		if (json->at < json->end && *json->at == '"')
+		{
+			if (!json_string(json, &target, &target_length, &escaped) || escaped ||
+				!json_version_text(target, target_length, &alias) || alias == version)
+			{
+				return 0;
+			}
+		}
+		else if (!json_fact(json, &fact))
 			return 0;
 		for (index = table->layout_count; index > 0 && table->layouts[index - 1].version > fact.version; index--)
+		{
 			table->layouts[index] = table->layouts[index - 1];
+			aliases[index] = aliases[index - 1];
+		}
 		if (index > 0 && table->layouts[index - 1].version == fact.version)
 			return 0;
 		table->layouts[index] = fact;
+		aliases[index] = (unsigned short)alias;
 		table->layout_count++;
 	} while (json_take(json, ','));
 	json->depth--;
-	return json_take(json, '}');
+	if (!json_take(json, '}'))
+		return 0;
+	/* (each alias its version's copy of a fact of the row's own) */
+	for (index = 0; index < table->layout_count; index++)
+	{
+		int target;
+
+		if (!aliases[index])
+			continue;
+		for (target = 0; target < table->layout_count; target++)
+		{
+			if (table->layouts[target].version == aliases[index] && !aliases[target])
+				break;
+		}
+		if (target == table->layout_count)
+			return 0;
+		{
+			unsigned short own = table->layouts[index].version;
+
+			table->layouts[index] = table->layouts[target];
+			table->layouts[index].version = own;
+		}
+	}
+	return 1;
 }
 
 /* a row's "hosting": [V, ...], the versions the cross-play gate proved for
@@ -541,8 +739,66 @@ static int json_hosting(struct json *json, struct delta_table *table)
 	return json_take(json, ']');
 }
 
+/* a row's "requires": ["<name>", ...], the host protections a host must
+have to announce what the row proves past this build's own number, each
+once, at most DELTA_REQUIRES_MAXIMUM; the ones this build lacks (or does not
+know) counted, the first named for the log */
+static int json_requires(struct json *json, struct delta_table *table)
+{
+	const char *names[DELTA_REQUIRES_MAXIMUM];
+	int lengths[DELTA_REQUIRES_MAXIMUM];
+	int count = 0;
+
+	if (!json_take(json, '['))
+		return 0;
+	if (json_take(json, ']'))
+		return 1;
+	do
+	{
+		const char *name;
+		int length, escaped, index, has = 0, plain = 1;
+
+		if (count == DELTA_REQUIRES_MAXIMUM || !json_string(json, &name, &length, &escaped) || length < 1)
+			return 0;
+		for (index = 0; index < count; index++)
+		{
+			if (lengths[index] == length && !memcmp(names[index], name, (size_t)length))
+				return 0;
+		}
+		names[count] = name;
+		lengths[count++] = length;
+		for (index = 0; !escaped && index < (int)(sizeof(delta_host_protections) / sizeof(*delta_host_protections));
+			index++)
+		{
+			if (json_is(name, length, delta_host_protections[index].name))
+				has = delta_host_protections[index].has;
+		}
+		if (has)
+			continue;
+		if (!table->requires_missing++)
+		{
+			/* (the name for the log as it is only when it is a plain one) */
+			for (index = 0; index < length; index++)
+			{
+				char c = name[index];
+
+				if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+					plain = 0;
+			}
+			if (escaped || !plain || length >= (int)sizeof(table->requires_missing_name))
+				snprintf(table->requires_missing_name, sizeof(table->requires_missing_name), "(an unreadable name)");
+			else
+			{
+				memcpy(table->requires_missing_name, name, (size_t)length);
+				table->requires_missing_name[length] = 0;
+			}
+		}
+	} while (json_take(json, ','));
+	return json_take(json, ']');
+}
+
 /* a wire's row: {"announce": A, "minimum": Mi, "maximum": Ma}, and
-optionally "follows": "build-N", "hosting" and "layouts" */
+optionally "follows": "build-N", "hosting", "requires" and "layouts" */
 static int json_row(struct json *json, struct delta_table *table)
 {
 	int seen = 0;
@@ -586,6 +842,13 @@ static int json_row(struct json *json, struct delta_table *table)
 			if ((seen & 32) || !json_hosting(json, table))
 				return 0;
 			seen |= 32;
+			continue;
+		}
+		else if (!escaped && json_is(key, length, "requires"))
+		{
+			if ((seen & 64) || !json_requires(json, table))
+				return 0;
+			seen |= 64;
 			continue;
 		}
 		if (!field)
@@ -656,6 +919,87 @@ static int json_disabled(struct json *json, struct delta_table *table)
 	return json_take(json, ']');
 }
 
+/* a platform's floor: {"network": N}, other keys passed over (a later
+build's) */
+static int json_floor(struct json *json, int *oldest)
+{
+	int seen = 0;
+
+	if (!json_take(json, '{'))
+		return 0;
+	if (json_take(json, '}'))
+		return 0;
+	do
+	{
+		const char *key;
+		int length, escaped;
+		long long value;
+
+		if (!json_string(json, &key, &length, &escaped) || !json_take(json, ':'))
+			return 0;
+		if (!escaped && json_is(key, length, "network"))
+		{
+			if (seen || !json_integer(json, 1, MAXIMUM_VERSION, &value))
+				return 0;
+			*oldest = (int)value;
+			seen = 1;
+		}
+		else if (!json_skip(json))
+			return 0;
+	} while (json_take(json, ','));
+	return json_take(json, '}') && seen;
+}
+
+/* "platform_floors": {"<platform>": floor, ...}, at most
+DELTA_PLATFORM_FLOORS_MAXIMUM, each platform once: the platforms this build
+knows read (but the unknown platform, which has none), the others checked
+and passed over (a newer build's platforms) */
+static int json_floors(struct json *json, struct delta_table *table)
+{
+	const char *names[DELTA_PLATFORM_FLOORS_MAXIMUM];
+	int lengths[DELTA_PLATFORM_FLOORS_MAXIMUM];
+	int count = 0;
+
+	if (!json_take(json, '{'))
+		return 0;
+	if (json_take(json, '}'))
+		return 1;
+	json->depth++;
+	do
+	{
+		const char *name;
+		int length, escaped, index, platform = -1;
+
+		if (count == DELTA_PLATFORM_FLOORS_MAXIMUM || !json_string(json, &name, &length, &escaped) ||
+			!json_take(json, ':'))
+		{
+			return 0;
+		}
+		/* (one floor a platform: two would read differently elsewhere) */
+		for (index = 0; index < count; index++)
+		{
+			if (lengths[index] == length && !memcmp(names[index], name, (size_t)length))
+				return 0;
+		}
+		names[count] = name;
+		lengths[count++] = length;
+		for (index = 1; !escaped && index < NUMBER_OF_DELTA_PLATFORMS; index++)
+		{
+			if (json_is(name, length, delta_platform_keys[index]))
+				platform = index;
+		}
+		if (platform < 0)
+		{
+			if (!json_skip(json))
+				return 0;
+		}
+		else if (!json_floor(json, &table->floors[platform]))
+			return 0;
+	} while (json_take(json, ','));
+	json->depth--;
+	return json_take(json, '}');
+}
+
 /* the document into table; 0 (and why) if it is not one this build reads */
 static int delta_table_parse(const char *document, size_t size, struct delta_table *table, const char **why)
 {
@@ -692,6 +1036,8 @@ static int delta_table_parse(const char *document, size_t size, struct delta_tab
 			bit = 8, ok = json_wires(&json, table);
 		else if (json_is(key, length, "disabled_capabilities"))
 			bit = 16, ok = json_disabled(&json, table);
+		else if (json_is(key, length, "platform_floors"))
+			bit = 32, ok = json_floors(&json, table);
 		else
 			ok = json_skip(&json);
 		/* (a key twice would read differently elsewhere) */
@@ -802,12 +1148,41 @@ enum delta_result
 static void delta_use_built_in(void)
 {
 	delta.announce = HALO_PORT_NETWORK_VERSION;
+#ifdef HALO_GAME_BROWSER
+	delta.hosting_newest = DELTA_BUILT_IN_HOSTING;
+#else
 	delta.hosting_newest = HALO_PORT_NETWORK_VERSION;
+#endif
 	delta.minimum = HALO_PORT_NETWORK_VERSION_MINIMUM;
 	delta.maximum = HALO_PORT_NETWORK_VERSION_MAXIMUM;
 	delta.follows[0] = 0;
 	delta.disabled = 0;
 	delta.layout_count = 0;
+	memset(delta.floors, 0, sizeof(delta.floors));
+}
+
+/* the table's platform floors into the ones in use (delta_lock held) */
+static void delta_use_floors(const struct delta_table *table)
+{
+	memcpy(delta.floors, table->floors, sizeof(delta.floors));
+}
+
+/* the table's platform floors, for the log: "dreamcast 42, n64 40" (none: "") */
+static void delta_floors_text(const struct delta_table *table, char *text, size_t size)
+{
+	int platform;
+
+	text[0] = 0;
+	for (platform = 1; platform < NUMBER_OF_DELTA_PLATFORMS; platform++)
+	{
+		size_t used = strlen(text);
+
+		if (table->floors[platform] && used < size)
+		{
+			snprintf(text + used, size - used, "%s%s %d", used ? ", " : "", delta_platform_keys[platform],
+				table->floors[platform]);
+		}
+	}
 }
 
 /* the table's row's layouts into the ones in use (delta_lock held) */
@@ -854,14 +1229,41 @@ static int delta_keep_built_in_newest(void)
 	return kept;
 }
 
-/* the newest version a table's row proves for hosting */
-static int delta_row_hosting_newest(const struct delta_table *table)
+/* the newest version a table's row proves for hosting, whatever this build
+may host */
+static int delta_row_proves_newest(const struct delta_table *table)
 {
 	int newest = table->announce;
 
 	if (table->hosting_count && table->hosting[table->hosting_count - 1] > newest)
 		newest = table->hosting[table->hosting_count - 1];
 	return newest;
+}
+
+/* the newest version a table's row proves for hosting that this build may
+announce: past the build's own number only with every host protection the
+row requires (delta.h, DELTA_HOST_PROTECTIONS) */
+static int delta_row_hosting_newest(const struct delta_table *table)
+{
+	int newest = delta_row_proves_newest(table);
+
+	if (table->requires_missing && newest > HALO_PORT_NETWORK_VERSION)
+		newest = HALO_PORT_NETWORK_VERSION;
+	return newest;
+}
+
+/* said once a table is taken: a row that proves a number this build may
+not host, for want of a protection */
+static void delta_row_requires_said(const struct delta_table *table, const char *source)
+{
+	int proves = delta_row_proves_newest(table);
+
+	if (!table->has_row || !table->requires_missing || proves <= HALO_PORT_NETWORK_VERSION)
+		return;
+	platform_log("Delta: not hosting OpenCE network version %d (legacy table from %s): it requires the host "
+		"protection %s, which this build does not have%s; announcing %d, this build's own, and joining as the "
+		"table says", proves, source, table->requires_missing_name,
+		table->requires_missing > 1 ? " (and others)" : "", HALO_PORT_NETWORK_VERSION);
 }
 
 /* the number to announce now (delta_lock held): network.announce's pin if
@@ -871,9 +1273,13 @@ not */
 static int delta_announce_target(int *refused)
 {
 	*refused = 0;
+	if (delta.host_game_at)
+		return delta.host_game_at;
 	if (!delta.pin)
 		return delta.hosting_newest;
-	if (delta.pin < delta.minimum || delta.pin > delta.hosting_newest)
+	/* (port, this fork: nor one older than its hosts play, 42's header) */
+	if (delta.pin < delta.minimum || delta.pin < HALO_PORT_HOST_NETWORK_VERSION_MINIMUM ||
+		delta.pin > delta.hosting_newest)
 	{
 		*refused = delta.pin;
 		return delta.hosting_newest;
@@ -929,18 +1335,30 @@ static void delta_cache_write(const char *signed_table, int size)
 	int ok;
 
 	delta_cache_path(path, sizeof(path));
+#ifdef HALO_GAME_BROWSER
+	/* (a temporary named for this copy of the game, put over the old file
+	in one step: posix_replace_file, which Windows' rename can't do) */
+	if (!posix_temporary_path(path, temporary, sizeof(temporary)))
+		return;
+#else
 	snprintf(temporary, sizeof(temporary), "%s.new", path);
+#endif
 	file = fopen(temporary, "wb");
 	if (!file)
 		return;
 	ok = fwrite(signed_table, 1, (size_t)size, file) == (size_t)size;
 	ok = fclose(file) == 0 && ok;
-	/* (Windows does not rename over a file) */
+#ifdef HALO_GAME_BROWSER
+	ok = ok && posix_replace_file(temporary, path) == 0;
+#else
+	/* (a console's file layer, without the desktop's: its rename may not
+	replace a file) */
 	if (ok && rename(temporary, path) != 0)
 	{
 		remove(path);
 		ok = rename(temporary, path) == 0;
 	}
+#endif
 	if (!ok)
 	{
 		remove(temporary);
@@ -1024,6 +1442,7 @@ static enum delta_result delta_take(const char *document, size_t size, const cha
 	}
 	delta.disabled = table.disabled;
 	delta_use_layouts(&table);
+	delta_use_floors(&table);
 	{
 		int kept = delta_keep_built_in_newest();
 		int announce = delta.hosting_newest, minimum = delta.minimum, maximum = delta.maximum;
@@ -1037,6 +1456,15 @@ static enum delta_result delta_take(const char *document, size_t size, const cha
 			table.has_row ? "" : " (no row for " DELTA_WIRE ": the built-in numbers)",
 			kept ? " (this build's own newer numbers kept)" : "",
 			follows[0] ? "; following OpenCE " : "", follows, layouts);
+	}
+	delta_row_requires_said(&table, source);
+	{
+		char floors[512];
+
+		delta_floors_text(&table, floors, sizeof(floors));
+		if (floors[0])
+			platform_log("Delta: legacy table %u's platform floors (the oldest network version each plays with our hosts): %s",
+				table.serial, floors);
 	}
 	/* (from the cache's own copy, and only while the table is still the
 	one in use: another thread may take a newer one, and free this one,
@@ -1111,14 +1539,21 @@ static int delta_load_override(void)
 	}
 	if (ok)
 	{
+		char floors[512];
+
 		delta.disabled = table.disabled;
 		delta_use_layouts(&table);
+		delta_use_floors(&table);
+		delta_floors_text(&table, floors, sizeof(floors));
+		if (floors[0])
+			platform_log("Delta: the local legacy table's platform floors: %s", floors);
 	}
 	if (ok && table.has_row)
 	{
 		platform_log("Delta: WARNING: a local, unsigned legacy table is in use (network.legacy_table, %s): "
 			"announcing %d, joining %d to %d, %d layout facts; no signed table is fetched or passed on", path,
 			delta.hosting_newest, delta.minimum, delta.maximum, delta.layout_count);
+		delta_row_requires_said(&table, "network.legacy_table");
 	}
 	else
 	{
@@ -1293,13 +1728,16 @@ static void *delta_thread(void *unused)
 	for (;;)
 	{
 		struct timespec deadline;
-		int failed = 0, interval;
+		int failed = 0, interval, online = config_boolean("network.online");
 
-		if (!delta_legacy_override())
+		/* (internet play off: the cached table stands, nothing is fetched;
+		looked at again soon, as the player may turn it on) */
+		if (!delta_legacy_override() && online)
 			delta_refresh(&failed);
 		/* (a dedicated server sooner: its listing follows the table) */
-		interval = failed ? DELTA_RETRY_INTERVAL : getenv("HALO_DEDICATED") && getenv("HALO_DEDICATED")[0] ?
-			DELTA_SERVER_REFRESH_INTERVAL : DELTA_REFRESH_INTERVAL;
+		interval = !online ? DELTA_OFFLINE_INTERVAL : failed ? DELTA_RETRY_INTERVAL :
+			getenv("HALO_DEDICATED") && getenv("HALO_DEDICATED")[0] ? DELTA_SERVER_REFRESH_INTERVAL :
+			DELTA_REFRESH_INTERVAL;
 		clock_gettime(CLOCK_REALTIME, &deadline);
 		deadline.tv_sec += interval / 1000;
 		deadline.tv_nsec += (long)(interval % 1000) * 1000000L;
@@ -1323,9 +1761,10 @@ int delta_legacy_refresh(void)
 
 	pthread_once(&delta_once, delta_load);
 	/* (no key, nothing to check a table with; no list server, the player's
-	choice to talk to none; no HTTPS yet) */
+	choice to talk to none; internet play off, nothing fetched; no HTTPS
+	yet) */
 	if (delta_legacy_override() || !delta_has_key() || !config_string("network.browser_url")[0] ||
-		!console_https_available())
+		!config_boolean("network.online") || !console_https_available())
 		return 0;
 	delta_refresh(&failed);
 	return !failed;
@@ -1399,6 +1838,64 @@ int delta_legacy_announce(void)
 	pthread_mutex_unlock(&delta_lock);
 	if (was || refused)
 		delta_settle_said(number, was, refused);
+	return number;
+}
+
+int delta_legacy_host_game_at(int version)
+{
+	int taken;
+
+	pthread_once(&delta_once, delta_load);
+	pthread_mutex_lock(&delta_lock);
+	/* (a number this build plays, by its rules or a table's layouts: from the
+	oldest it joins to the newest it knows) */
+	{
+		int newest = DELTA_LEGACY_NEWEST, index;
+
+		for (index = 0; index < delta.layout_count; index++)
+		{
+			if (delta.layouts[index].version > newest)
+				newest = delta.layouts[index].version;
+		}
+		taken = !version || (version >= delta.minimum && version <= delta.maximum && version <= newest);
+	}
+	if (taken)
+		delta.host_game_at = version;
+	pthread_mutex_unlock(&delta_lock);
+	if (taken && version)
+		platform_log("Delta: the next games this machine hosts announce OpenCE network version %d", version);
+	else if (taken)
+		platform_log("Delta: the next games this machine hosts announce the usual number");
+	else
+		platform_log("Delta: not hosting at OpenCE network version %d: not one this build plays", version);
+	return taken;
+}
+
+int delta_legacy_mcc_version(void)
+{
+	int newest, number, index;
+
+	pthread_once(&delta_once, delta_load);
+	pthread_mutex_lock(&delta_lock);
+	/* (the newest layout this build has: its own rules, or a table's facts) */
+	newest = DELTA_LEGACY_NEWEST;
+	for (index = 0; index < delta.layout_count; index++)
+	{
+		if (delta.layouts[index].version > newest)
+			newest = delta.layouts[index].version;
+	}
+	/* (the table's newest proven for hosting counts past the build's own
+	rules alone: its own newest it hosts MCC at without a row) */
+	number = delta.hosting_newest > DELTA_LEGACY_NEWEST ? delta.hosting_newest : DELTA_LEGACY_NEWEST;
+	if (number > newest)
+		number = newest;
+	if (number > delta.maximum)
+		number = delta.maximum;
+	/* (42 was in no release of OpenCE's: a table that caps the numbers at
+	42 leaves no MCC games, rather than a game nobody can join) */
+	if (number < DELTA_LEGACY_MCC_RELEASED || number < delta.minimum)
+		number = 0;
+	pthread_mutex_unlock(&delta_lock);
 	return number;
 }
 
@@ -1550,6 +2047,26 @@ int delta_legacy_layouts(struct delta_layout_fact *facts, int count)
 		memcpy(facts, delta.layouts, sizeof(*facts) * (size_t)used);
 	pthread_mutex_unlock(&delta_lock);
 	return used > 0 ? used : 0;
+}
+
+int delta_platform_floor(int platform)
+{
+	int oldest;
+
+	if (platform <= 0 || platform >= NUMBER_OF_DELTA_PLATFORMS)
+		return 0;
+	pthread_once(&delta_once, delta_load);
+	pthread_mutex_lock(&delta_lock);
+	oldest = delta.floors[platform];
+	pthread_mutex_unlock(&delta_lock);
+	return oldest;
+}
+
+int delta_platform_floor_refuses(int platform, int legacy_version)
+{
+	int oldest = delta_platform_floor(platform);
+
+	return oldest > 0 && legacy_version < oldest;
 }
 
 int delta_legacy_override(void)

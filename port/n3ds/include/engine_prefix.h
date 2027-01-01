@@ -46,8 +46,12 @@ void terminal_printf(const union real_argb_color *color, const char *format, ...
 #include "halo_linux_source_fixups.h"
 /* (the C library's declarations the fork's engine takes from its prefix,
  * halo_linux_prefix.h, and its timing functions, cseries_windows.h) */
+/* (ctype.h's, without its macros: hs.c declares isspace itself) */
+int tolower(int character);
+int isalnum(int character);
 #include <string.h>
 #include <stdlib.h>
+int unsetenv(const char *name); /* (newlib's, hidden from strict ISO C) */
 unsigned long system_milliseconds(void);
 /* The fork's engine opens files by Xbox path (d:\maps_ce\..., z:\...),
  * which its builds translate as CreateFile does (port/linux/include/stdio.h):
@@ -66,5 +70,7 @@ int n3ds_xbox_rename(const char *old_path, const char *new_path);
 #endif
 /* (structures the fork's engine renamed, under Halo3DS's names) */
 #define rasterizer_model_skinning render_skinning
+/* (the engine's calls into Halo 2 mode, nothing without HALO_HALO2) */
+#include "halo2_hooks.h"
 #include "engine_fork_exports.h"
 #endif

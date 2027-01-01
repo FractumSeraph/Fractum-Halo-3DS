@@ -101,7 +101,7 @@ symbols in this file:
 #include "main/main.h"
 #include <xtl.h>
 #include "rasterizer/xbox/rasterizer_xbox.h"
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 #include "main/main.h"
 #endif
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
@@ -386,8 +386,93 @@ enum
 static struct lens_flare_occlusion_test_results local_lens_flare_occlusion_test_results[MAXIMUM_LIGHTS_PER_MAP] = {0};
 static byte local_lens_flare_occlusion_test_results2[LENS_FLARE_OCCLUSION_RESULT_ROWS][MAXIMUM_WINDOWS];
 static struct rasterizer_lens_flare_submit_parameters local_lens_flare_parameters[MAXIMUM_LENS_FLARES_PER_FRAME] = {0};
+
+#ifdef HALO_CONSOLE_RENDER_CACHES
+/* port: a BSP lens flare marker's compressed direction and up vectors and its
+definition, the structure's own data, kept by marker index once made
+(rasterizer_lens_flare_submit_for_cluster) instead of made again every frame
+for every marker in view: a perpendicular, two normalizations, two
+compressions (six floors) and a tag lookup each, about 900 markers a frame in
+a10's corridors. 4,096 rows by the index's low bits (a map with more markers
+than that shares rows; a row holds the index it was made for), forgotten
+with the BSP (lens_flare_markers_follow_structure_bsp): 64 KB on a
+32-bit console, 96 KB on 64 bits. HALO_LENS_FLARE_MARKER_VERIFY=1 makes every
+marker's anew and compares (platform_log). From Lord BirchWood's Vita port */
+enum
+{
+	LENS_FLARE_MARKER_CACHE_ROWS = 4096,
+};
+
+struct lens_flare_marker_cache_row
+{
+	/* the marker's index plus one, 0 for none */
+	unsigned int key;
+	/* (compress_real_vector3d_to_int32_clamp's 32 bits) */
+	unsigned int compressed_direction;
+	unsigned int compressed_up;
+	struct lens_flare_definition *definition;
+};
+
+static struct lens_flare_marker_cache_row lens_flare_marker_cache[LENS_FLARE_MARKER_CACHE_ROWS];
+#endif
 static long local_lens_flare_count = 0;
+/* port: the structure BSP the BSP markers' state was last drawn in
+(lens_flare_markers_follow_structure_bsp) */
+static short lens_flare_markers_structure_bsp_index = NONE;
 extern short global_screenshot_count;
+
+/* port: each lens flare's occlusion test in a slot of its own.
+
+The Xbox read the tests at the start of the next frame, waiting for them
+(rasterizer_widget_get_occlusion_test_result), so the test at each place in
+the frame's list of flares was the flare's at that place. The native builds
+read the counts two or more frames late without waiting (d3d8_gl.c,
+visibility_read_batch), and the list changes as flares come into view and go
+out of it (rasterizer_lens_flare_submit): a flare was read the count of the
+one at its place frames before, and a hidden one's put it out at once, to
+come back over some ticks (the Pelicans' thrusters, the lights of a corridor
+walked along). So each flare keeps a slot, found by its own visibility
+(lens_flare_occlusion_test_results_get), while it goes on being tested, and
+its count is read from there. A slot just taken gives the count of the last
+flare's test for as long as the GPU is behind, and through the tests it drops
+with no batch free (d3d8_gl.c), so it is read only once a count of one of the
+new flare's own tests has come (xgpu_visibility_test_counted). A flare that
+finds no slot is tested where no count is read, and its visibility stays as
+it is. */
+enum
+{
+	LENS_FLARE_OCCLUSION_SLOT_COUNT = 2048,
+	/* the slots looked at for a flare's, from its hash */
+	LENS_FLARE_OCCLUSION_SLOT_PROBES = 32,
+	/* the frames a flare no longer tested keeps its slot */
+	LENS_FLARE_OCCLUSION_SLOT_KEPT_FRAMES = 30,
+	/* where a flare with no slot is tested, its counts never read: past the
+	slots, short of the transparent geometry's test (0xfff) */
+	LENS_FLARE_OCCLUSION_UNREAD_INDEX = LENS_FLARE_OCCLUSION_SLOT_COUNT,
+};
+
+struct lens_flare_occlusion_slot
+{
+	/* the flare's visibility (lens_flare_occlusion_test_results_get), which
+	is its own; NULL for none */
+	byte const *visibility;
+	short light_identifier;
+	unsigned long tested_frame;
+	/* the number of the flare's first test in the slot
+	(xgpu_visibility_tests_ended): a count of a test before it is another
+	flare's */
+	unsigned long long first_test;
+};
+
+static struct lens_flare_occlusion_slot lens_flare_occlusion_slots[LENS_FLARE_OCCLUSION_SLOT_COUNT];
+/* the occlusion test of each flare in the frame's list: a slot, or
+LENS_FLARE_OCCLUSION_UNREAD_INDEX (lens_flare_occlusion_test_index) */
+static short local_lens_flare_occlusion_tests[MAXIMUM_LENS_FLARES_PER_FRAME];
+static unsigned long lens_flare_occlusion_frame;
+
+/* port: (d3d8_gl.c, xgpu.h) */
+unsigned long long xgpu_visibility_tests_ended(unsigned long index);
+unsigned long long xgpu_visibility_test_counted(unsigned long index);
 
 /* ---------- private code */
 
@@ -461,6 +546,72 @@ static byte *lens_flare_occlusion_test_results_get(
 	return &local_lens_flare_occlusion_test_results[lens_flare_parameters->light_index].
 		data[lens_flare_parameters->lens_flare_index]
 		[lens_flare_parameters->compressed_window_index & _lens_flare_window_index_mask];
+}
+
+/* port: the occlusion test of the flare at lens_flare_index in the frame's
+list: its slot (above), the one it had if it has one, else one no flare has
+been tested in for a while; else LENS_FLARE_OCCLUSION_UNREAD_INDEX */
+static short lens_flare_occlusion_test_index(
+	short lens_flare_index)
+{
+	struct rasterizer_lens_flare_submit_parameters *lens_flare_parameters= lens_flare_parameters_get(lens_flare_index);
+	byte const *visibility= lens_flare_occlusion_test_results_get(lens_flare_parameters);
+	short light_identifier= lens_flare_parameters->light_identifier;
+	unsigned long hash= ((unsigned long)(size_t)visibility ^ (unsigned short)light_identifier) * 2654435761UL;
+	short free_slot= NONE;
+	short probe;
+
+	for (probe= 0; probe<LENS_FLARE_OCCLUSION_SLOT_PROBES; probe++)
+	{
+		short slot_index= (short)(((hash>>16) + probe) & (LENS_FLARE_OCCLUSION_SLOT_COUNT-1));
+		struct lens_flare_occlusion_slot *slot= &lens_flare_occlusion_slots[slot_index];
+
+		if (slot->visibility==visibility && slot->light_identifier==light_identifier)
+		{
+			slot->tested_frame= lens_flare_occlusion_frame;
+			return slot_index;
+		}
+		if (free_slot==NONE &&
+			(!slot->visibility ||
+			lens_flare_occlusion_frame-slot->tested_frame>LENS_FLARE_OCCLUSION_SLOT_KEPT_FRAMES))
+		{
+			free_slot= slot_index;
+		}
+	}
+
+	if (free_slot==NONE)
+		return LENS_FLARE_OCCLUSION_UNREAD_INDEX;
+
+	lens_flare_occlusion_slots[free_slot].visibility= visibility;
+	lens_flare_occlusion_slots[free_slot].light_identifier= light_identifier;
+	lens_flare_occlusion_slots[free_slot].tested_frame= lens_flare_occlusion_frame;
+	/* (every test the slot has after this is the flare's) */
+	lens_flare_occlusion_slots[free_slot].first_test= xgpu_visibility_tests_ended(free_slot) + 1;
+
+	return free_slot;
+}
+
+/* port: the visible pixels of the latest of the flare's own occlusion tests
+read, NONE while none is (its slot just taken, or none found) */
+static long lens_flare_occlusion_visible_pixels(
+	short lens_flare_index)
+{
+	short test_index= local_lens_flare_occlusion_tests[lens_flare_index];
+	long visible_pixels;
+
+	if (test_index==NONE || test_index>=LENS_FLARE_OCCLUSION_SLOT_COUNT)
+		return NONE;
+	visible_pixels= rasterizer_widget_get_occlusion_test_result(test_index);
+	/* (the number after the count: with OpenGL ES's queries, the slot's is
+	read when its count is asked for. With the occlusion tests off, every
+	flare's result is 1, and no test is made.) */
+	if (rasterizer_debug_options.lens_flare_occlusion_enabled &&
+		xgpu_visibility_test_counted(test_index)<lens_flare_occlusion_slots[test_index].first_test)
+	{
+		return NONE;
+	}
+
+	return visible_pixels;
 }
 
 static real lens_flare_evaluate_corona_rotation_function(
@@ -554,6 +705,10 @@ void rasterizer_lights_reset_for_new_map(
 		sizeof(local_lens_flare_occlusion_test_results));
 	memset(local_lens_flare_occlusion_test_results2, 0, sizeof(local_lens_flare_occlusion_test_results2));
 	local_lens_flare_count = 0;
+	/* port: (lens_flare_occlusion_test_index) */
+	memset(lens_flare_occlusion_slots, 0, sizeof(lens_flare_occlusion_slots));
+	/* port: (whichever BSP the new map starts in is new to its markers) */
+	lens_flare_markers_structure_bsp_index = NONE;
 
 	return;
 }
@@ -611,6 +766,8 @@ void rasterizer_lens_flare_submit(
 					lens_flare_parameters_get((short)local_lens_flare_count++);
 
 				memcpy(lens_flare_parameters, parameters, sizeof(*lens_flare_parameters));
+				/* port: not tested yet (lens_flare_occlusion_test_index) */
+				local_lens_flare_occlusion_tests[local_lens_flare_count-1]= NONE;
 
 				if (parameters->light_identifier==NONE)
 				{
@@ -672,6 +829,33 @@ void rasterizer_lens_flare_submit(
 	return;
 }
 
+/* port: what the BSP's lens flare markers hold from frame to frame is
+theirs by their index in the structure BSP: how visible each was last seen,
+and (where the visibility tests come back frames late) the test slot each
+was given. A BSP switched to has other markers at those indices, which
+would start from the old BSP's: one lit there could be drawn through a wall
+of the new BSP until its own tests came back. So when the frame starts in
+another BSP than the last one drawn, all of that is dropped and the markers
+start unseen, as on a new map. (Where a test is waited for, as on the
+Xbox, a marker's visibility is its own from its first frame; only the
+consoles' cache of the markers' vectors goes there.) Checked once the last
+frame's tests are read (rasterizer_lights_begin_for_new_frame), so that
+nothing of the old BSP's is written after it */
+static void lens_flare_markers_follow_structure_bsp(
+	void)
+{
+	if (lens_flare_markers_structure_bsp_index == global_structure_bsp_index)
+		return;
+	lens_flare_markers_structure_bsp_index = global_structure_bsp_index;
+#ifdef HALO_CONSOLE_RENDER_CACHES
+	memset(lens_flare_marker_cache, 0, sizeof(lens_flare_marker_cache));
+#endif
+	/* (this fork's: OpenCE's occlusion slots, lens_flare_occlusion_test_index,
+	in place of ChupathingyCE's test slots) */
+	memset(local_lens_flare_occlusion_test_results2, 0, sizeof(local_lens_flare_occlusion_test_results2));
+	memset(lens_flare_occlusion_slots, 0, sizeof(lens_flare_occlusion_slots));
+}
+
 void rasterizer_lights_begin_for_new_frame(
 	void)
 {
@@ -693,9 +877,13 @@ void rasterizer_lights_begin_for_new_frame(
 
 			if (lens_flare_parameters->internal__occlusion_pixels>0)
 			{
-				long visible_pixels= rasterizer_widget_get_occlusion_test_result(lens_flare_index);
+				/* port: the flare's own test's (lens_flare_occlusion_visible_pixels);
+				with none read yet, its visibility stays as it is */
+				long visible_pixels= lens_flare_occlusion_visible_pixels(lens_flare_index);
 				long occlusion_pixels= lens_flare_parameters->internal__occlusion_pixels;
 
+				if (visible_pixels==NONE)
+					continue;
 				latest_visibility= (byte)MIN(255, (255*visible_pixels + (occlusion_pixels>>1))/occlusion_pixels);
 			}
 			else
@@ -711,7 +899,7 @@ void rasterizer_lights_begin_for_new_frame(
 			{
 				byte previous_visibility= *occlusion_test_result;
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 				/* The native builds draw several frames per tick
 				(port/linux/game/render_interpolation.c): move a quarter of the
 				way up and half of the way down per 30 Hz tick, not per frame,
@@ -752,6 +940,9 @@ void rasterizer_lights_begin_for_new_frame(
 
 		local_lens_flare_count= 0;
 	}
+	/* port: (lens_flare_occlusion_test_index) */
+	lens_flare_occlusion_frame++;
+	lens_flare_markers_follow_structure_bsp();
 
 	rasterizer_profile_end(_rasterizer_profile_lens_flare_occlusion_query);
 
@@ -775,6 +966,26 @@ long rasterizer_light_submit(
 		"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
 		240,
 		parameters);
+
+	/* port: a light whose place, direction, reach or color is not a number
+	(or is infinite) is not drawn. It is refused the way a light past the
+	window's room is (NONE, which every caller handles), before the color
+	checks below would stop the game over it. The passes over the level and
+	the models would draw whatever it reaches with that color. A light with
+	no transition was one (light_port_transition_fraction) */
+	if (!valid_real(parameters->radius) ||
+		!valid_real(parameters->position.x) || !valid_real(parameters->position.y) || !valid_real(parameters->position.z) ||
+		!valid_real(parameters->forward.i) || !valid_real(parameters->forward.j) || !valid_real(parameters->forward.k) ||
+		!valid_real(parameters->up.i) || !valid_real(parameters->up.j) || !valid_real(parameters->up.k) ||
+		!valid_real(parameters->color.red) || !valid_real(parameters->color.green) || !valid_real(parameters->color.blue))
+	{
+		static long refused_lights= 0;
+
+		if (refused_lights++ % 1000 == 0)
+			error(_error_silent, "### ERROR a light that is not a number was submitted to the window (%ld refused so far)",
+				refused_lights);
+		return NONE;
+	}
 	match_assert(
 		"c:\\halo\\SOURCE\\rasterizer\\rasterizer_lights.c",
 		241,
@@ -800,12 +1011,17 @@ long rasterizer_light_submit(
 	}
 	else
 	{
-		/* port: said once in a while, not for each light past the most of
-		each frame: the lights past them are only not drawn */
-		static long refused;
+		/* port: said the first time and then once every 1,000, with how many
+		so far: a scene with more lights than a view holds refused lights
+		every frame, a line for each in the log. Those past the room are not
+		drawn (NONE, which every caller handles) */
+		static long refused_lights= 0;
 
-		if (refused++ % 1000 == 0)
-			error(2, "### ERROR too many lights submitted to window (%ld refused so far)", refused);
+		if (refused_lights++ % 1000 == 0)
+		{
+			error(2, "### ERROR too many lights submitted to window (%ld refused so far)",
+				refused_lights);
+		}
 	}
 
 	return light_index;
@@ -816,6 +1032,63 @@ void rasterizer_lights_end(
 {
 	return;
 }
+
+#ifdef HALO_CONSOLE_RENDER_CACHES
+void platform_log(const char *format, ...);
+
+/* port: HALO_LENS_FLARE_MARKER_VERIFY=1, every marker's vectors and
+definition made anew and compared with its row (lens_flare_marker_cache);
+desktop only: a console has no environment */
+static boolean lens_flare_marker_cache_verifying(
+	void)
+{
+#if !defined(HALO_CONSOLE) && !defined(HALO_XBOX_CONSOLE)
+	static int verify= -1;
+
+	if (verify<0)
+	{
+		char const *setting= getenv("HALO_LENS_FLARE_MARKER_VERIFY");
+
+		verify= setting && atoi(setting)!=0;
+	}
+
+	return verify>0;
+#else
+	return FALSE;
+#endif
+}
+
+static void lens_flare_marker_cache_verify(
+	struct lens_flare_marker_cache_row const *row,
+	long marker_index,
+	struct rasterizer_lens_flare_submit_parameters const *parameters)
+{
+	static unsigned long made= 0, found= 0, mismatches= 0;
+
+	made++;
+	if (row->key==(unsigned int)marker_index+1)
+	{
+		found++;
+		if (row->compressed_direction!=parameters->compressed_direction ||
+			row->compressed_up!=parameters->compressed_up ||
+			row->definition!=parameters->definition)
+		{
+			mismatches++;
+			platform_log("lens-flare-marker-cache: marker %ld mismatch: kept %08x %08x %p, made %08lx %08lx %p",
+				marker_index, row->compressed_direction, row->compressed_up, (void *)row->definition,
+				(unsigned long)parameters->compressed_direction, (unsigned long)parameters->compressed_up,
+				(void *)parameters->definition);
+		}
+	}
+	if (!(made%10000))
+	{
+		platform_log("lens-flare-marker-cache: %lu of %lu markers found in the cache, %lu mismatches", found, made, mismatches);
+	}
+
+	return;
+}
+
+#endif
 
 void rasterizer_lens_flare_submit_for_cluster(
 	short cluster_index)
@@ -833,6 +1106,9 @@ void rasterizer_lens_flare_submit_for_cluster(
 		long marker_count= MIN(
 			structure_bsp->lens_flare_markers.count,
 			LENS_FLARE_OCCLUSION_RESULT_ROWS-MAXIMUM_QUEUED_LENS_FLARES);
+#ifdef HALO_CONSOLE_RENDER_CACHES
+		boolean marker_cache_verify= lens_flare_marker_cache_verifying();
+#endif
 
 		for (lens_flare_marker_index= 0; lens_flare_marker_index<cluster->lens_flare_marker_count; lens_flare_marker_index++)
 		{
@@ -840,6 +1116,9 @@ void rasterizer_lens_flare_submit_for_cluster(
 			struct structure_lens_flare_marker *marker;
 			struct structure_lens_flare *structure_lens_flare;
 			struct rasterizer_lens_flare_submit_parameters parameters;
+#ifdef HALO_CONSOLE_RENDER_CACHES
+			struct lens_flare_marker_cache_row *cache_row;
+#endif
 
 			if (structure_lens_flare_marker_index>=marker_count)
 			{
@@ -855,6 +1134,17 @@ void rasterizer_lens_flare_submit_for_cluster(
 			}
 			structure_lens_flare= TAG_BLOCK_GET_ELEMENT(&structure_bsp->lens_flares, marker->lens_flare_index, struct structure_lens_flare);
 
+#ifdef HALO_CONSOLE_RENDER_CACHES
+			cache_row= &lens_flare_marker_cache[structure_lens_flare_marker_index & (LENS_FLARE_MARKER_CACHE_ROWS-1)];
+			if (cache_row->key==(unsigned int)structure_lens_flare_marker_index+1 && !marker_cache_verify)
+			{
+				parameters.compressed_direction= cache_row->compressed_direction;
+				parameters.compressed_up= cache_row->compressed_up;
+				parameters.definition= cache_row->definition;
+			}
+			else
+#endif
+			{
 			{
 				real_vector3d direction;
 				real_vector3d up;
@@ -874,6 +1164,15 @@ void rasterizer_lens_flare_submit_for_cluster(
 			}
 
 			parameters.definition= lens_flare_definition_get(structure_lens_flare->lens_flare.index);
+#ifdef HALO_CONSOLE_RENDER_CACHES
+			if (marker_cache_verify)
+				lens_flare_marker_cache_verify(cache_row, structure_lens_flare_marker_index, &parameters);
+			cache_row->key= (unsigned int)structure_lens_flare_marker_index+1;
+			cache_row->compressed_direction= (unsigned int)parameters.compressed_direction;
+			cache_row->compressed_up= (unsigned int)parameters.compressed_up;
+			cache_row->definition= parameters.definition;
+#endif
+			}
 			parameters.position= marker->position;
 			parameters.compressed_light_color= NONE;
 			parameters.light_identifier= NONE;
@@ -961,11 +1260,14 @@ void rasterizer_lens_flares_submit_occlusion_tests(
 					break;
 				}
 
+				/* port: in the flare's own test (lens_flare_occlusion_test_index) */
+				local_lens_flare_occlusion_tests[lens_flare_index] =
+					lens_flare_occlusion_test_index(lens_flare_index);
 				lens_flare_parameters->internal__occlusion_pixels =
 					rasterizer_widget_submit_occlusion_test(
 						&occlusion_point,
 						occlusion_radius,
-						lens_flare_index);
+						local_lens_flare_occlusion_tests[lens_flare_index]);
 
 				if (first_person)
 					viewmodel_projection_end();
@@ -1144,7 +1446,7 @@ void rasterizer_lens_flares_draw(
 								}
 								else
 								{
-									color.rgb = reflection->tint_color.rgb;
+									color.rgb = reflection->tint_color.rgb; HALO2(h2_lens_reflection_tint(reflection->flags, lens_flare_parameters->compressed_light_color, &color.red);)
 									color.alpha = brightness;
 
 									if (reflection->animation_function > _periodic_function_zero)
@@ -1160,7 +1462,7 @@ void rasterizer_lens_flares_draw(
 										animation_time = periodic_function_evaluate(
 											reflection->animation_function,
 											(global_frame_parameters.game_time_sec+reflection->animation_phase)/
-												reflection->animation_period);
+												reflection->animation_period); HALO2(animation_time = h2_lens_reflection_animation(reflection->flags, animation_time, reflection->reserved24, reflection->reserved7C);)
 
 										rgb_colors_interpolate(
 											&animation_color.rgb,

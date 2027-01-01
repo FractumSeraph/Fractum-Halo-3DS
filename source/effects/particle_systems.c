@@ -76,6 +76,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "effects/particle_systems.h"
+#include "mcc_particles.h" /* port: port/common/mcc/game/mcc_particles.c */
 #include "effects/particle_system_definitions.h"
 
 #include "bitmaps/bitmap_group.h"
@@ -747,6 +748,9 @@ static void particle_system_new_particles(
 					struct object_attachment_definition)->marker_name,
 				markers,
 				NUMBEROF(markers));
+			/* port: MCC first-person streams use their authored viewmodel marker. */
+			marker_count = mcc_particle_system_markers(system->object_index,
+				system->attachment_index, type_definition->flags, markers, NUMBEROF(markers), marker_count);
 			object_get_location(system->object_index, &system->location);
 		}
 		else
@@ -846,7 +850,7 @@ static void particle_system_new_particles(
 
 	if ((real)type->particle_count < MIN(type->variables.minimum_particle_count*native_density, (real)native_cap))
 	{
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 		/* cut short at the rate of 0.3 a tick, not a frame: the native
 		builds update several frames a tick
 		(port/linux/game/render_interpolation.c) */
@@ -1471,6 +1475,9 @@ static void particle_system_render(
     extern int n3ds_input_platform_original_model(void);
     int native_original=n3ds_input_platform_original_model();
 #endif
+	/* port: one in how many of a system on no object's particles
+	tuning.particle_thinning draws (render.c: every one in a network game) */
+	short thinning = system->object_index == NONE ? render_tuning_particle_system_thinning() : 1;
 
 	/* port: no more types than the system holds (the map's count) */
 	for (type_index = 0; type_index < definition->types.count && type_index < MAXIMUM_PARTICLE_SYSTEM_TYPES_PER_SYSTEM; type_index++)
@@ -1480,6 +1487,10 @@ static void particle_system_render(
 			type_index,
 			struct particle_system_type);
 		struct particle_type *type = &system->types[type_index];
+
+		/* port: MCC view exclusions are evaluated separately for each split-screen view. */
+		if (!mcc_particle_system_visible(system->object_index, type_definition->flags, render.local_player_index))
+			continue;
 
 		if (type->state_index != NONE &&
 			!TEST_FLAG(type_definition->flags, _particle_system_type_disabled_bit))
@@ -1653,6 +1664,16 @@ static void particle_system_render(
 						sprite_index = (short)particle->sprite_index % sequence->sprites.count;
 						if (sprite_index < 0)
 							sprite_index += (short)sequence->sprites.count;
+					}
+
+					/* port: a particle tuning.particle_thinning leaves out is
+					not built, after the game's own work for it above (its
+					first sprite's local random number) */
+					if (thinning > 1 && !render_tuning_particle_kept(particle_index, thinning))
+					{
+						state_weight = 0.0f;
+						transition_weight = 0.0f;
+						render_tuning_count(_render_tuning_sprites_count, 1);
 					}
 
 					if (state_weight > 0.01f)

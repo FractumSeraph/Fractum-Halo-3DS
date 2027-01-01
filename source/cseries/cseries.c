@@ -252,14 +252,24 @@ tag string_to_tag(
 {
 	tag t = *(tag*)s;
 	
+#ifdef HALO_BIG_ENDIAN
+	/* port: a big-endian tag's first letter is its first byte already */
+	return t;
+#else
 	return SWAP4(t);
+#endif
 }
 
 char *tag_to_string(
 	tag t,
 	char *s)
 {
+#ifdef HALO_BIG_ENDIAN
+	/* port: a big-endian tag's first letter is its first byte already */
+	*(unsigned long *)s = t;
+#else
 	*(unsigned long *)s = SWAP4(t);
+#endif
 	s[4] = '\0';
 
 	return s;
@@ -437,6 +447,12 @@ void display_assert(
 	long line,
 	boolean fatal)
 {
+	/* port: the place the halt screen shows (main.c), when this one stops
+	the game */
+	if (fatal)
+	{
+		error_halt_place_set(information ? information : "", file, line);
+	}
 #ifdef HALO_RELEASE
 	#ifdef HALO_BROWSER
 	if (fatal)

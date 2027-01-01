@@ -12,7 +12,9 @@ over, so later versions may add some.
 */
 
 #include "playlist_manifest.h"
+#include "../game/game_assets.h"
 #include "delta_key.h"
+#include "json_reader.h"
 #include "monocypher-ed25519.h"
 
 #include <stdio.h>
@@ -26,8 +28,6 @@ over, so later versions may add some.
 enum
 {
 	SIGNATURE_SIZE = 64,
-	/* nesting a skipped value may have */
-	MAXIMUM_DEPTH = 8,
 };
 
 /* ---------- the names */
@@ -152,205 +152,6 @@ static int map_name_valid(const char *text)
 		}
 	}
 	return 1;
-}
-
-/* ---------- the JSON reader */
-
-struct json
-{
-	const char *at;
-	const char *end;
-};
-
-static void skip_space(struct json *json)
-{
-	while (json->at < json->end &&
-		(*json->at == ' ' || *json->at == '\t' || *json->at == '\r' || *json->at == '\n'))
-	{
-		json->at++;
-	}
-}
-
-static int take(struct json *json, char c)
-{
-	skip_space(json);
-	if (json->at < json->end && *json->at == c)
-	{
-		json->at++;
-		return 1;
-	}
-	return 0;
-}
-
-static int peek(struct json *json, char c)
-{
-	skip_space(json);
-	return json->at < json->end && *json->at == c;
-}
-
-static int hex_digit(char c)
-{
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
-}
-
-/* a string into text (size bytes, NULL: skipped); 0 if it is not one, or
-too long, or has a control character or a \u escape past ASCII. Bytes past
-ASCII (UTF-8) are kept as they are */
-static int json_string(struct json *json, char *text, size_t size)
-{
-	size_t length = 0;
-
-	if (!take(json, '"'))
-		return 0;
-	while (json->at < json->end)
-	{
-		unsigned char c = (unsigned char)*json->at++;
-
-		if (c == '"')
-		{
-			if (text)
-				text[length] = 0;
-			return 1;
-		}
-		if (c < 0x20)
-			return 0;
-		if (c == '\\')
-		{
-			if (json->at >= json->end)
-				return 0;
-			c = (unsigned char)*json->at++;
-			switch (c)
-			{
-			case '"': case '\\': case '/': break;
-			case 'n': c = '\n'; break;
-			case 't': c = '\t'; break;
-			case 'r': c = '\r'; break;
-			case 'b': c = '\b'; break;
-			case 'f': c = '\f'; break;
-			case 'u':
-			{
-				int value = 0, index;
-
-				if (json->end - json->at < 4)
-					return 0;
-				for (index = 0; index < 4; index++)
-				{
-					int digit = hex_digit(json->at[index]);
-
-					if (digit < 0)
-						return 0;
-					value = value * 16 + digit;
-				}
-				json->at += 4;
-				if (value < 0x20 || value > 0x7e)
-					return 0;
-				c = (unsigned char)value;
-				break;
-			}
-			default: return 0;
-			}
-		}
-		if (text)
-		{
-			if (length + 1 >= size)
-				return 0;
-			text[length] = (char)c;
-		}
-		length++;
-	}
-	return 0;
-}
-
-/* a whole number from minimum to maximum: no sign, fraction or exponent */
-static int json_integer(struct json *json, long long minimum, long long maximum, long long *value)
-{
-	long long number = 0;
-	int digits = 0;
-
-	skip_space(json);
-	while (json->at < json->end && *json->at >= '0' && *json->at <= '9')
-	{
-		if (number > (maximum - (*json->at - '0')) / 10)
-			return 0;
-		number = number * 10 + (*json->at++ - '0');
-		digits++;
-	}
-	if (!digits || (digits > 1 && json->at[-digits] == '0'))
-		return 0;
-	if (json->at < json->end && (*json->at == '.' || *json->at == 'e' || *json->at == 'E'))
-		return 0;
-	if (number < minimum || number > maximum)
-		return 0;
-	*value = number;
-	return 1;
-}
-
-static int json_literal(struct json *json, const char *word)
-{
-	size_t length = strlen(word);
-
-	skip_space(json);
-	if ((size_t)(json->end - json->at) < length || memcmp(json->at, word, length))
-		return 0;
-	json->at += length;
-	return 1;
-}
-
-/* any value passed over (a field this reader does not know) */
-static int json_skip(struct json *json, int depth)
-{
-	if (depth > MAXIMUM_DEPTH)
-		return 0;
-	skip_space(json);
-	if (json->at >= json->end)
-		return 0;
-	switch (*json->at)
-	{
-	case '"': return json_string(json, NULL, 0);
-	case 't': return json_literal(json, "true");
-	case 'f': return json_literal(json, "false");
-	case 'n': return json_literal(json, "null");
-	case '{':
-		json->at++;
-		if (take(json, '}'))
-			return 1;
-		do
-		{
-			if (!json_string(json, NULL, 0) || !take(json, ':') || !json_skip(json, depth + 1))
-				return 0;
-		} while (take(json, ','));
-		return take(json, '}');
-	case '[':
-		json->at++;
-		if (take(json, ']'))
-			return 1;
-		do
-		{
-			if (!json_skip(json, depth + 1))
-				return 0;
-		} while (take(json, ','));
-		return take(json, ']');
-	default:
-	{
-		/* (a number, of any form) */
-		const char *start = json->at;
-
-		if (*json->at == '-')
-			json->at++;
-		while (json->at < json->end && ((*json->at >= '0' && *json->at <= '9') || *json->at == '.' ||
-			*json->at == 'e' || *json->at == 'E' || *json->at == '+' || *json->at == '-'))
-		{
-			json->at++;
-		}
-		return json->at > start && (json->at[-1] >= '0' && json->at[-1] <= '9');
-	}
-	}
 }
 
 /* printable text for people: no control characters (UTF-8 kept) */
@@ -545,7 +346,7 @@ static int read_file(struct json *json, struct playlist_file *file, char *pack_i
 	if (file->source != PLAYLIST_SOURCE_OWN && !strcmp(file->folder, "maps"))
 		return fail(why, why_size, "nothing is downloaded into maps");
 	if (file->source == PLAYLIST_SOURCE_HALONET && strcmp(file->folder, "maps_ce"))
-		return fail(why, why_size, "the community repositories' maps go in maps_ce");
+		return fail(why, why_size, "the community repositories' maps go in " GAME_ASSETS_SHOWN_CE);
 	return 1;
 }
 
@@ -730,114 +531,19 @@ int playlist_manifest_check(const char *document, size_t size, const char *signa
 	return 1;
 }
 
-/* ---------- SHA-256 (FIPS 180-4) */
-
-static const unsigned int sha256_constants[64] =
-{
-	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-};
-
-#define ROTATE(value, count) (((value) >> (count)) | ((value) << (32 - (count))))
-
-static void sha256_block(unsigned int *state, const unsigned char *block)
-{
-	unsigned int words[64], a, b, c, d, e, f, g, h;
-	int index;
-
-	for (index = 0; index < 16; index++)
-	{
-		words[index] = (unsigned int)block[index * 4] << 24 | (unsigned int)block[index * 4 + 1] << 16 |
-			(unsigned int)block[index * 4 + 2] << 8 | block[index * 4 + 3];
-	}
-	for (index = 16; index < 64; index++)
-	{
-		unsigned int s0 = ROTATE(words[index - 15], 7) ^ ROTATE(words[index - 15], 18) ^ (words[index - 15] >> 3);
-		unsigned int s1 = ROTATE(words[index - 2], 17) ^ ROTATE(words[index - 2], 19) ^ (words[index - 2] >> 10);
-
-		words[index] = words[index - 16] + s0 + words[index - 7] + s1;
-	}
-	a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], h = state[7];
-	for (index = 0; index < 64; index++)
-	{
-		unsigned int s1 = ROTATE(e, 6) ^ ROTATE(e, 11) ^ ROTATE(e, 25);
-		unsigned int choice = (e & f) ^ (~e & g);
-		unsigned int first = h + s1 + choice + sha256_constants[index] + words[index];
-		unsigned int s0 = ROTATE(a, 2) ^ ROTATE(a, 13) ^ ROTATE(a, 22);
-		unsigned int majority = (a & b) ^ (a & c) ^ (b & c);
-		unsigned int second = s0 + majority;
-
-		h = g, g = f, f = e, e = d + first, d = c, c = b, b = a, a = first + second;
-	}
-	state[0] += a, state[1] += b, state[2] += c, state[3] += d;
-	state[4] += e, state[5] += f, state[6] += g, state[7] += h;
-}
+/* ---------- SHA-256 (the game's one: content_sha256.c) */
 
 void playlist_sha256_begin(struct playlist_sha256 *context)
 {
-	static const unsigned int initial[8] =
-	{
-		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-	};
-
-	memcpy(context->state, initial, sizeof(initial));
-	context->length = 0;
-	context->used = 0;
+	content_sha256_begin(&context->content);
 }
 
 void playlist_sha256_add(struct playlist_sha256 *context, const void *data, size_t size)
 {
-	const unsigned char *bytes = (const unsigned char *)data;
-
-	context->length += size;
-	while (size)
-	{
-		size_t count = 64 - context->used;
-
-		if (count > size)
-			count = size;
-		/* (whole blocks straight from the data) */
-		if (!context->used && size >= 64)
-		{
-			sha256_block(context->state, bytes);
-			bytes += 64;
-			size -= 64;
-			continue;
-		}
-		memcpy(context->block + context->used, bytes, count);
-		context->used += (unsigned int)count;
-		bytes += count;
-		size -= count;
-		if (context->used == 64)
-		{
-			sha256_block(context->state, context->block);
-			context->used = 0;
-		}
-	}
+	content_sha256_add(&context->content, data, size);
 }
 
 void playlist_sha256_end(struct playlist_sha256 *context, unsigned char digest[PLAYLIST_MANIFEST_SHA256_SIZE])
 {
-	unsigned long long bits = context->length * 8;
-	int index;
-
-	context->block[context->used++] = 0x80;
-	if (context->used > 56)
-	{
-		memset(context->block + context->used, 0, 64 - context->used);
-		sha256_block(context->state, context->block);
-		context->used = 0;
-	}
-	memset(context->block + context->used, 0, 56 - context->used);
-	for (index = 0; index < 8; index++)
-		context->block[63 - index] = (unsigned char)(bits >> (index * 8));
-	sha256_block(context->state, context->block);
-	for (index = 0; index < 32; index++)
-		digest[index] = (unsigned char)(context->state[index / 4] >> (24 - (index % 4) * 8));
+	content_sha256_end(&context->content, digest);
 }

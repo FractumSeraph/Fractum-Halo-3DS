@@ -1,10 +1,12 @@
 /*
 EVENT_UPLOAD.C
 
-Delta Stats' uploads (event_log.h, docs/delta.md "Delta Stats"): the
+Delta Stats' uploads (event_log.h, docs/delta/stats.md "Delta Stats"): the
 batches of the games this machine hosts, when network.report_events is on
 (on by default; HALO_NET_REPORT_EVENTS=false turns it off), compressed and sent to the game list
 (network.browser_url) as POST /v1/events, on a thread of this file's.
+With internet play off (network.online) none is made or sent, unless the
+list is on this computer (a test's).
 
 Who may send: a server with a token the game list's operator made for it
 (network.events_token, HALO_EVENTS_TOKEN: "Authorization: Bearer"), or any
@@ -21,6 +23,10 @@ At most MAXIMUM_WAITING batches wait; the oldest goes first.
 
 network.events_folder (empty for none) keeps a copy of each batch as it
 is sent, a file each (<game>-<part>.json), for the operator.
+
+A Halo 2 or Halo 3 host's full results of a game (POST /v1/title_results,
+docs/delta/title-results.md) go the same way, in the same queue, under
+their own name (results-<game>): sent, kept and tried again as a batch is.
 */
 
 #ifdef HALO_GAME_BROWSER
@@ -29,10 +35,16 @@ is sent, a file each (<game>-<part>.json), for the operator.
 #include "posix.h"
 #include "port_config.h"
 #include "browser_http.h"
+#include "http_url_rules.h"
 #include "build_identity.h"
 #include "p2p.h"
 #include "p2p_internal.h"
 #include "event_log.h"
+#include "titles.h"
+#include "network_service.h"
+#include "delta_services/delta_services.h"
+#include "delta_services/delta_titles.h"
+#include "delta_services/delta_config_files.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,7 +72,10 @@ enum
 
 struct waiting
 {
-	char game_id[40];
+	/* (a Halo 2 or Halo 3 game's full results: "results-" and its game) */
+	char game_id[48];
+	/* where it goes: /v1/events, or /v1/title_results */
+	char const *path;
 	unsigned char *data;
 	size_t length;
 	int attempts;
@@ -81,21 +96,11 @@ static struct
 
 /* ---------- private code */
 
-static void event_url(char *url, int size)
+static void event_url(char *url, int size, char const *path)
 {
-	const char *base = config_string("network.browser_url");
-	size_t length = strlen(base);
-
-	while (length && base[length - 1] == '/')
-		length--;
-	snprintf(url, (size_t)size, "%.*s/v1/events", (int)length, base);
-}
-
-/* the token goes to an HTTPS server, or one on this machine (a test) */
-static int safe_for_token(const char *url)
-{
-	return !strncmp(url, "https://", 8) || !strncmp(url, "http://127.0.0.1", 16) ||
-		!strncmp(url, "http://localhost", 16);
+	/* (Delta's stats, or nothing where the chosen provider serves none:
+	network_service.h) */
+	network_service_join(url, size, NETWORK_SERVICE_SITE(NETWORK_SERVICE_STATS), path ? path : "/v1/events");
 }
 
 static int due(unsigned long when)
@@ -130,11 +135,12 @@ static void send_one(void)
 	upload.count--;
 	pthread_mutex_unlock(&upload_lock);
 
-	event_url(url, sizeof(url));
+	event_url(url, sizeof(url), item.path);
 	snprintf(headers, sizeof(headers), "Content-Encoding: gzip\r\n");
 	if (token[0])
 	{
-		if (!safe_for_token(url) || strlen(token) > TOKEN_LENGTH)
+		/* (the token goes to an HTTPS server, or one on this machine: a test) */
+		if (!http_url_safe_for_secret(url) || strlen(token) > TOKEN_LENGTH)
 		{
 			platform_log("Delta Stats: network.events_token goes only to an https:// game list: game %s not sent",
 				item.game_id);
@@ -185,12 +191,21 @@ static void send_one(void)
 	pthread_mutex_unlock(&upload_lock);
 }
 
+/* whether batches may be sent: a list to send them to, and internet play on
+(network.online) or the list on this computer (a test's); off, they wait */
+static int upload_allowed(void)
+{
+	const char *url = NETWORK_SERVICE_SITE(NETWORK_SERVICE_STATS);
+
+	return url[0] && (config_boolean("network.online") || http_url_on_this_computer(url));
+}
+
 static void *upload_thread(void *unused)
 {
 	(void)unused;
 	for (;;)
 	{
-		if (config_string("network.browser_url")[0])
+		if (upload_allowed())
 			send_one();
 		Sleep(THREAD_INTERVAL);
 	}
@@ -204,7 +219,7 @@ static void flush_at_exit(void)
 	int index, count;
 
 	pthread_mutex_lock(&upload_lock);
-	count = upload.count;
+	count = upload_allowed() ? upload.count : 0;
 	for (index = 0; index < upload.count; index++)
 		upload.waiting[index].due = p2p_now();
 	pthread_mutex_unlock(&upload_lock);
@@ -294,12 +309,24 @@ void event_upload_moderation_drain(void)
 int event_upload_enabled(void)
 {
 	return config_boolean("network.report_events") && config_boolean("network.report_hosted_games") &&
-		config_string("network.browser_url")[0];
+		upload_allowed();
+}
+
+/* a network.events_ setting: the player's or the operator's own, else the
+network's (its game files' network.json, for this copy's title), else the
+built-in one */
+static long events_setting(const char *setting, const char *name)
+{
+	long long value;
+
+	if (!config_chosen(setting) && delta_config_setting(delta_title_current(), NULL, name, &value) == DELTA_SERVICE_OK)
+		return (long)value;
+	return config_integer(setting);
 }
 
 int event_upload_event_limit(void)
 {
-	long limit = config_integer("network.events_limit");
+	long limit = events_setting("network.events_limit", "events_limit");
 
 	return limit < EVENT_LOG_MINIMUM_EVENTS ? EVENT_LOG_MINIMUM_EVENTS :
 		limit > EVENT_LOG_MAXIMUM_EVENTS ? EVENT_LOG_MAXIMUM_EVENTS : (int)limit;
@@ -307,20 +334,27 @@ int event_upload_event_limit(void)
 
 int event_upload_position_seconds(void)
 {
-	long seconds = config_integer("network.events_positions");
+	long seconds = events_setting("network.events_positions", "events_positions");
 
 	return seconds < 0 ? 0 : seconds > 60 ? 60 : (int)seconds;
 }
 
-void event_upload_submit(char *json, size_t length, char const *game_id)
+int event_upload_track_milliseconds(void)
+{
+	long milliseconds = config_integer("network.events_tracks");
+
+	return milliseconds <= 0 ? 0 : milliseconds < 100 ? 100 : milliseconds > 10000 ? 10000 : (int)milliseconds;
+}
+
+static void submit(char *json, size_t length, char const *game_id, char const *path)
 {
 	struct waiting item;
 	int index;
 
 	if (!json)
 		return;
-	keep_copy(json, length, game_id);
 	memset(&item, 0, sizeof(item));
+	item.path = path;
 	snprintf(item.game_id, sizeof(item.game_id), "%s", game_id);
 	item.data = event_gzip((const unsigned char *)json, length, &item.length);
 	free(json);
@@ -354,6 +388,37 @@ void event_upload_submit(char *json, size_t length, char const *game_id)
 	pthread_mutex_unlock(&upload_lock);
 }
 
+void event_upload_submit(char *json, size_t length, char const *game_id)
+{
+	if (!json)
+		return;
+	keep_copy(json, length, game_id);
+	submit(json, length, game_id, "/v1/events");
+}
+
+/* (port/linux/game/titles/title_results_game.c) whether a Halo 2 or Halo 3
+host sends its games' full results: with network.report_hosted_games on, to
+a list it may send to. A listed game or not: a matchmaking pool's server is
+unlisted and sends them with its network.events_token, as its batches */
+int title_results_upload_enabled(void)
+{
+	return config_boolean("network.report_hosted_games") && upload_allowed();
+}
+
+/* a Halo 2 or Halo 3 game's full results (docs/delta/title-results.md):
+POST /v1/title_results, sent, kept and tried again as a batch is, under
+its own name in the queue (results-<game>) */
+void event_upload_submit_title_results(char *json, size_t length, char const *game_id)
+{
+	char name[48];
+
+	if (!json)
+		return;
+	snprintf(name, sizeof(name), "results-%s", game_id);
+	keep_copy(json, length, name);
+	submit(json, length, name, "/v1/title_results");
+}
+
 void event_upload_random(unsigned char *bytes, int count)
 {
 	posix_random_bytes(bytes, (posix_ulong)count);
@@ -363,9 +428,10 @@ void event_upload_system_sample(int *cpu_permille, int *resident_kb)
 {
 	*cpu_permille = -1;
 	*resident_kb = -1;
-	/* (not in the Android app's game, which has no getrusage: the sample's
-	CPU and memory are left unknown there) */
-#if !defined(_WIN32) && !defined(HALO_ANDROID)
+	/* (the CPU share; the Android app's too, whose C library has getrusage as
+	Linux's does: __ANDROID__ is the NDK's. Not the Switch's guest build,
+	HALO_ANDROID without it, which has none: its CPU is left unknown) */
+#if !defined(_WIN32) && (!defined(HALO_ANDROID) || defined(__ANDROID__))
 	{
 		struct rusage usage;
 		struct timeval now;

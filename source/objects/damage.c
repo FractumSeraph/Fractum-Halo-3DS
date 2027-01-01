@@ -103,7 +103,6 @@ symbols in this file:
 
 #include "cseries.h"
 #include "damage.h"
-#include "game_modes.h" /* port: port/linux/game/game_modes.c */
 #include "ai/ai.h"
 #include "cseries/errors.h"
 #include "effects/effects.h"
@@ -115,6 +114,9 @@ symbols in this file:
 #include "game/game_globals.h"
 #include "game/game_statistics_internal.h"
 #include "game/players.h"
+#if HALO_MPBOTS
+#include "mpbots.h" /* port: port/common/modes/mpbots/game/mpbots.c */
+#endif
 #include "hs/object_lists.h"
 #include "input/input.h"
 #include "interface/hud_unit.h"
@@ -139,6 +141,19 @@ symbols in this file:
 #include "units/bipeds.h"
 #include "units/units.h"
 #include "units/vehicles.h"
+#include "mcc_damage.h" /* port: port/common/mcc/game/mcc_damage.c */
+#include "mcc_ui_teams.h" /* port: port/common/mcc/game/mcc_ui_teams.c */
+#include "server_team_switch.h" /* port: port/linux/game/server_team_switch.c */
+#include "mcc_skulls.h" /* port: MCC's skulls on MCC maps */
+#include "stubbs_mode.h" /* port: port/linux/game/stubbs_mode.c */
+#include "stubbs_regions.h" /* port: port/linux/game/stubbs_regions.c */
+#include "stubbs_functions.h" /* port: port/linux/game/stubbs_functions.c */
+#include "stubbs_horde.h" /* port: port/linux/game/stubbs_horde.c */
+#include "game/game_modes.h" /* port: SWAT's headshots (docs/modes.md) */
+#include "ragdolls.h" /* port: display.ragdolls (port/common/modes/ragdolls/game/ragdolls.c) */
+#include "opensauce_transforms.h" /* port: port/common/modes/opensauce/game/opensauce_transforms.c */
+#include "opensauce_units.h" /* port: port/common/modes/opensauce/game/opensauce_units.c */
+#include "lua_sapp.h" /* port: the dedicated server's Lua scripts */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -379,6 +394,10 @@ static void damage_effect_new_at_location(
 static void object_destroy_region(
 	long object_index,
 	short region_index);
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+/* port: whose damage destroys a region now (stubbs_horde.c's region stun) */
+static long stubbs_region_attacker_object_index = NONE;
+#endif
 static void damage_material_type_error(
 	short material_type);
 
@@ -464,7 +483,7 @@ real object_get_maximum_body_vitality(
 	real result = object->object.maximum_body_vitality;
 
 	if (!ignore_difficulty)
-		result *= game_difficulty_get_team_value(1, object->object.owner_team_index);
+		result *= game_difficulty_get_team_value(1, object->object.owner_team_index); HALO2(result *= h2_skulls_vitality_scale(object_index);)
 
 	return result;
 }
@@ -477,7 +496,7 @@ real object_get_maximum_shield_vitality(
 	real result = object->object.maximum_shield_vitality;
 
 	if (!ignore_difficulty)
-		result *= game_difficulty_get_team_value(2, object->object.owner_team_index);
+		result *= game_difficulty_get_team_value(2, object->object.owner_team_index); HALO2(result *= h2_skulls_vitality_scale(object_index);)
 
 	return result;
 }
@@ -597,7 +616,10 @@ void object_deplete_body(
 				unit = (struct unit_datum *)object_get(unit_index);
 				if (unit->object.type == _object_type_biped &&
 					(unit->unit.player_index == NONE || !cheat.deathless_player) &&
-					unit->unit.parent_seat_index != NONE)
+					unit->unit.parent_seat_index != NONE &&
+					/* port: unless its seat says it lives on, OpenSauce's
+					(only on an OpenSauce map: port/common/modes/opensauce/game/opensauce_units.c) */
+					!opensauce_units_rider_survives(unit_index))
 				{
 					unit_kill(unit_index);
 				}
@@ -649,6 +671,7 @@ void object_destroy(
 		struct collision_model *collision_model;
 
 		collision_model = collision_model_definition_get(collision_model_index);
+		HALO2(extern boolean h2_explosive_blast(long object_index, long effect_index); if (!h2_explosive_blast(object_index, collision_model->resistance.body_destroyed_effect.index)))
 		damage_effect_new_on_object(
 			collision_model->resistance.body_destroyed_effect.index,
 			object_index);
@@ -682,7 +705,7 @@ void object_deplete_shield(
 
 		object->object.current_shield_damage = 0.f;
 		SET_FLAG(object->object.damage_flags, _object_shield_depleted_bit, TRUE);
-		object_permutation_shield_regions(object_index, FALSE);
+		object_permutation_shield_regions(object_index, FALSE); HALO2({ void object_deplete_shield_halo3_regions(long, long); object_deplete_shield_halo3_regions(object_index, collision_model_index); })
 	}
 
 	return;
@@ -774,8 +797,11 @@ void object_can_take_damage(
 
 	while (object_index != NONE)
 	{
-		struct object_datum *object = object_get(object_index);
-		SET_FLAG(object->object.damage_flags, _object_cannot_take_damage_bit, FALSE);
+		/* port: a listed object deleted since is passed over (#1861) */
+		struct object_datum *object = object_try_and_get(object_index);
+
+		if (object)
+			SET_FLAG(object->object.damage_flags, _object_cannot_take_damage_bit, FALSE);
 		object_index = object_list_get_next(object_list_index, &reference_index);
 	}
 
@@ -790,8 +816,11 @@ void object_cannot_take_damage(
 
 	while (object_index != NONE)
 	{
-		struct object_datum *object = object_get(object_index);
-		SET_FLAG(object->object.damage_flags, _object_cannot_take_damage_bit, TRUE);
+		/* port: a listed object deleted since is passed over (#1861) */
+		struct object_datum *object = object_try_and_get(object_index);
+
+		if (object)
+			SET_FLAG(object->object.damage_flags, _object_cannot_take_damage_bit, TRUE);
 		object_index = object_list_get_next(object_list_index, &reference_index);
 	}
 
@@ -802,7 +831,8 @@ void object_set_ranged_attack_inhibited(
 	long object_index,
 	boolean inhibited)
 {
-	if (object_index != NONE)
+	/* port: an object deleted since the script had it is none (#1861) */
+	if (object_try_and_get(object_index))
 	{
 		struct object_datum *object = object_get(object_index);
 		SET_FLAG(object->object.damage_flags, _object_ranged_attack_inhibited_bit, inhibited);
@@ -815,13 +845,35 @@ void object_set_melee_attack_inhibited(
 	long object_index,
 	boolean inhibited)
 {
-	if (object_index != NONE)
+	/* port: an object deleted since the script had it is none (#1861) */
+	if (object_try_and_get(object_index))
 	{
 		struct object_datum *object = object_get(object_index);
 		SET_FLAG(object->object.damage_flags, _object_melee_attack_inhibited_bit, inhibited);
 	}
 
 	return;
+}
+
+/* port: a shield's stun time in ticks, as the Xbox works it out: the
+product in the x87's wider precision, cut to a 64-bit integer by its _ftol
+(fistp qword), of which the short keeps the low 16 bits. A cast straight to
+short is undefined past 32767 ticks and differs by CPU: x86-64 gives 0, so a
+shield whose stun time is "never" (SPV3's Brute bosses, 1e10 seconds)
+recharged in full on the next tick and the Brute could not be hurt; arm64
+gave -1. Smaller values now agree with the Xbox too: the old float product
+could round a fraction of a second to one tick more (0.7 s gave 21, the Xbox
+20). Every stock map's stun times are whole seconds, which give the same
+ticks either way */
+static short damage_shield_stun_ticks(
+	real seconds)
+{
+	double ticks = (double)seconds * TICKS_PER_SECOND;
+
+	if (!(ticks > -9.2e18 && ticks < 9.2e18))
+		return 0;
+
+	return (short)(long long)ticks;
 }
 
 static void object_damage_shield(
@@ -910,7 +962,7 @@ static void object_damage_shield(
 				real difficulty =
 					game_difficulty_get_value(_game_difficulty_value_enemy_damage);
 
-				if (difficulty > 0.f)
+				if (difficulty > 0.f HALO2(&& !__extension__ ({ boolean h2_ai_spec_full_damage(void); h2_ai_spec_full_damage(); })))
 					shield_damage /= difficulty;
 			}
 
@@ -924,7 +976,7 @@ static void object_damage_shield(
 				"damage_resistance->shield_material_type>=0 && damage_resistance->shield_material_type<NUMBER_OF_MATERIAL_TYPES");
 			/* port: a material the modifiers have, or no modifier (a map's type;
 			retail's are 0-30) */
-			if (VALID_INDEX(damage_resistance->shield_material_type, NUMBER_OF_MATERIAL_TYPES))
+			HALO2(if (__extension__ ({ boolean h2_damage_class_scale(void const *definition, unsigned short armor_class, real *damage); h2_damage_class_scale(damage_definition, damage_resistance->pad0, &actual_shield_damage); })) { } else) if (VALID_INDEX(damage_resistance->shield_material_type, NUMBER_OF_MATERIAL_TYPES))
 			{
 				actual_shield_damage *= damage_definition->material_modifiers[
 					damage_resistance->shield_material_type];
@@ -943,7 +995,7 @@ static void object_damage_shield(
 			{
 				real excess_damage =
 					actual_shield_damage -
-					maximum_shield_vitality * object->object.shield_vitality;
+					maximum_shield_vitality * object->object.shield_vitality; HALO2({ boolean h3_spec_rules(void); boolean h3_spec_damage_stops_at_shield(long definition_index); /* port: the spill-over 1:1 at the body's rate on a Halo 3 level too; rifle/pistol melee, Banshee bomb stop at the shield */ if ((h2_damage_rules_fast() || h3_spec_rules()) && shield_damage > _real_epsilon && actual_shield_damage > _real_epsilon) excess_damage *= shield_damage / actual_shield_damage; if (h3_spec_damage_stops_at_shield(damage->definition_index)) excess_damage = 0.f; })
 
 				if (excess_damage > 0.f)
 					total_damage += excess_damage;
@@ -991,7 +1043,7 @@ static void object_damage_shield(
 				(*total_damage_reference - total_damage) *
 				inverse_maximum_shield_vitality;
 
-			object->object.shield_damage_decay_timer = 0;
+			object->object.shield_damage_decay_timer = 0; HALO2({ extern void h2_ai_shield_glow_damage(long object_index, real normalized_damage); h2_ai_shield_glow_damage(object_index, normalized_damage); })
 			if (!TEST_FLAG(
 					object->object.damage_flags,
 					_object_shield_depleted_bit))
@@ -1015,7 +1067,7 @@ static void object_damage_shield(
 		object->object.shield_vitality == 0.f)
 	{
 		object->object.shield_stun_ticks =
-			(short)(damage_resistance->shield_stun_time * TICKS_PER_SECOND);
+			damage_shield_stun_ticks(damage_resistance->shield_stun_time); HALO2({ extern short h2_ai_spec_shield_delay(long object_index, short ticks); object->object.shield_stun_ticks = h2_ai_spec_shield_delay(object_index, object->object.shield_stun_ticks); })
 	}
 
 	*shield_damage_reference = shield_damage;
@@ -1032,7 +1084,14 @@ static void damage_data_validate_owner(
 {
 	if (damage->owner_player_index != NONE && !player_try_and_get(damage->owner_player_index))
 		damage->owner_player_index = NONE;
+	/* port: nor does damage keep an owner object that is gone */
+	if (damage->owner_object_index != NONE && !object_try_and_get(damage->owner_object_index))
+		damage->owner_object_index = NONE;
 }
+
+#ifndef HALO_XBOX_CONSOLE
+static void damage_port_hit_sound(long object_index, struct damage_data const *damage, real total_damage);
+#endif
 
 static void object_damage_aftermath(
 	long object_index,
@@ -1050,21 +1109,34 @@ static void object_damage_aftermath(
 		damage_effect_definition_get(damage->definition_index);
 
 	/* port: (a client's replay of the host's nonlethal damage too) */
-	damage_data_validate_owner(damage);
+	damage_data_validate_owner(damage); HALO2(/* port: a blow to a Halo 2 level's physics prop (ragdolls_props.c) */ ragdolls_props_note_damage(object_index, damage);)
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: the blow, for the ragdoll of a death it brings or one it strikes
+	(port/common/modes/ragdolls/game/ragdolls.c; only the picture) */
+	ragdolls_note_damage(object_index, damage);
+#endif
 
+	HALO2(real_vector3d h3_op_acceleration = { 0.f, 0.f, 0.f }; boolean h3_op_owned = __extension__ ({ boolean h3_objphys_damage(long, struct damage_data const *, unsigned long, real_vector3d *); boolean h3_objphys_owns_push(long, unsigned long); /* port: a Halo 3 crate's, corpse's or ground item's push (h3_objphys.c) */ h3_objphys_damage(object_index, damage, being_damaged_flags, &h3_op_acceleration); h3_objphys_owns_push(object_index, damage->flags); });)
 	if (object_definition->object.acceleration_scale > _real_epsilon)
 	{
 		real_vector3d direction = damage->direction;
 		real_vector3d acceleration;
 		real acceleration_scale;
+		boolean mcc_accelerate_unit; /* port: MCC signed/vector damage impulses */
 
 		direction.k += 0.45f;
 		normalize3d(&direction);
 		acceleration_scale =
 			damage_effect->damage.instantaneous_acceleration *
 			object_definition->object.acceleration_scale *
-			0.033333335f;
+			0.033333335f; HALO2(if (h2_skull_on(10 /* _h2_skull_sputnik */)) acceleration_scale *= 3.f;)
 		scale_vector3d(&direction, acceleration_scale, &acceleration);
+		/* port: MCC extension data cannot be represented by a scalar impulse. */
+		mcc_accelerate_unit = mcc_damage_acceleration(&damage_effect->damage,
+			object_definition->object.acceleration_scale, &direction, &acceleration);
+		/* port: MCC's Sputnik skull, objects "more easily displaced" (mcc_skulls.c) */
+		scale_vector3d(&acceleration, mcc_skulls_impulse_scale(), &acceleration);
+		HALO2(if (h3_op_owned) acceleration = h3_op_acceleration;)
 
 		switch (object->object.type)
 		{
@@ -1089,11 +1161,14 @@ static void object_damage_aftermath(
 			{
 				struct unit_datum const *unit = (struct unit_datum const *)object;
 
-				if (damage_effect->damage.instantaneous_acceleration > _real_epsilon &&
+				if (mcc_accelerate_unit && /* port: MCC admission, legacy scalar gate otherwise */
 					!TEST_FLAG(unit->unit.flags, _unit_impervious_bit))
 				{
 					if (object->object.type == _object_type_biped)
 					{
+						HALO2({ void h3_phys_blast_push(long, struct damage_data const *, real_vector3d *); /* port: a blast's push on a Halo 3 unit (h3_spec_physics.c) */ h3_phys_blast_push(object_index, damage, &acceleration); })
+						HALO2({ boolean h3_anim_bullet_push(long, unsigned long, long, real_vector3d const *); /* port: Halo 3's rounds push a living biped without turning or lifting it (h3_anim.c) */ if (h3_anim_bullet_push(object_index, damage->flags, damage->definition_index, &acceleration)) break; })
+						HALO2({ void h2_spec_death_push(long); /* port: the facing before the push turns the body (h2_spec_play.c) */ h2_spec_death_push(object_index); { boolean h2_spec_bullet_push(long, unsigned long, short, real_vector3d const *); /* port: a round or a melee blow keeps a living Halo 2 biped's facing and footing (h2_spec_play.c) */ if (h2_spec_bullet_push(object_index, damage->flags, damage_effect->damage.category, &acceleration)) break; } })
 						biped_accelerate(object_index, &acceleration);
 					}
 					else if (object->object.type == _object_type_vehicle)
@@ -1115,6 +1190,10 @@ static void object_damage_aftermath(
 		}
 	}
 
+	/* port: a Halo 2 level's kill is told from the dead unit's marks
+	(h2_medals.c): the killing blow's, before its kill is counted below
+	(unit_damage_aftermath's come after it) */
+	HALO2({ boolean h2_rules_level(void); short h2_medals_damage_marks(long, struct damage_data const *, short); if (TEST_FLAG(_object_mask_unit, object->object.type) && TEST_FLAG(being_damaged_flags, _object_being_damaged_body_depleted_bit) && h2_rules_level()) unit_get(object_index)->unit.last_damage_category = h2_medals_damage_marks(object_index, damage, damage_effect->damage.category); else if (TEST_FLAG(_object_mask_unit, object->object.type) && TEST_FLAG(being_damaged_flags, _object_being_damaged_body_depleted_bit)) { boolean h3_medals_level(void); short h3_medals_damage_marks(long, struct damage_data const *, short); if (h3_medals_level()) unit_get(object_index)->unit.last_damage_category = h3_medals_damage_marks(object_index, damage, damage_effect->damage.category); } })
 	if (game_engine_can_score() &&
 		!TEST_FLAG(damage->flags, _damage_no_statistics_bit))
 	{
@@ -1128,24 +1207,29 @@ static void object_damage_aftermath(
 				being_damaged_flags,
 				_object_being_damaged_body_depleted_bit))
 		{
-#ifdef HALO_GAME_BROWSER
+#ifdef HALO_PORT_GAME_REPORTS
 			/* (the damage of the kill about to be counted, for the game
 			list's statistics recorder: port/linux/game/game_stats.c) */
 			void game_stats_kill_damage(long definition_index);
 
 			game_stats_kill_damage(damage->definition_index);
 #endif
-			/* port: whether it is a melee's (Gun Game's demotion: game_modes.c) */
-			game_modes_kill_by_melee(damage_effect->damage.category == _damage_category_melee);
+#ifdef HALO_GAME_MODES
+			/* port: (and its category, for the game modes layer's kill
+			rules: game_modes.c) */
+			game_mode_kill_damage(damage_effect->damage.category);
+#endif
 			game_statistics_record_kill(
 				object_index,
 				damage->owner_player_index,
 				damage->owner_object_index,
 				damage->owner_team_index);
-#ifdef HALO_GAME_BROWSER
+#ifdef HALO_GAME_MODES
+			game_mode_kill_damage(NONE);
+#endif
+#ifdef HALO_PORT_GAME_REPORTS
 			game_stats_kill_damage(NONE);
 #endif
-			game_modes_kill_by_melee(FALSE);
 		}
 	}
 	else if (game_engine_can_score())
@@ -1156,16 +1240,28 @@ static void object_damage_aftermath(
 		no statistics on a machine that joined after, is no player's) */
 		if (player_index != NONE)
 		{
+			/* port: an MCC team change's death is this no-statistics one, not a
+			suicide at the same time (mcc_ui_teams.c) */
+			mcc_ui_team_respawn_damage(player_index, object_index,
+				TEST_FLAG(damage->flags, _damage_no_statistics_bit) != 0);
+			/* port: and a dedicated server's !switch's (server_team_switch.c) */
+			server_team_switch_damage(player_index, object_index,
+				TEST_FLAG(damage->flags, _damage_no_statistics_bit) != 0);
 			game_engine_player_killed(
 				player_index,
 				object_index,
 				player_index,
 				TRUE);
+			mcc_ui_team_respawn_damage(player_index, object_index, FALSE);
+			server_team_switch_damage(player_index, object_index, FALSE);
 		}
 	}
 
 	if (TEST_FLAG(_object_mask_unit, object->object.type))
 	{
+#ifndef HALO_XBOX_CONSOLE
+		damage_port_hit_sound(object_index, damage, shield_damage + body_damage);
+#endif
 		unit_damage_aftermath(
 			object_index,
 			damage,
@@ -1174,10 +1270,52 @@ static void object_damage_aftermath(
 			body_damage,
 			body_damage_multiplier,
 			body_part);
+		/* port: an OpenSauce map's actor may transform from the damage
+		(port/common/modes/opensauce/game/opensauce_transforms.c); any other map, nothing */
+		opensauce_transforms_unit_damaged(object_index, damage);
 	}
 
 	return;
 }
+
+#ifndef HALO_XBOX_CONSOLE
+/* port: audio.hit_sounds, as Halo PC's multiplayer had: a short tone for
+the local player whose damage hit another player's unit (the aftermath
+runs on the host, and on a client as a replay of the host's, so a client
+hears its own hits), once a tick however many hits land in it; off, the
+Xbox's, by default; not in the Xbox's build */
+static void damage_port_hit_sound(
+	long object_index,
+	struct damage_data const *damage,
+	real total_damage)
+{
+	extern int config_boolean(char const *name);
+	extern unsigned long config_changes(void);
+	static unsigned long read_at = (unsigned long)-1;
+	static boolean enabled = FALSE;
+	static long played_tick = NONE;
+	long player_index;
+
+	if (read_at != config_changes())
+	{
+		read_at = config_changes();
+		enabled = config_boolean("audio.hit_sounds") != 0;
+	}
+	if (!enabled || total_damage <= 0.0f || damage->owner_player_index == NONE || !game_engine_running())
+		return;
+	player_index = player_index_from_unit_index(object_index);
+	if (player_index == NONE || player_index == damage->owner_player_index ||
+		player_get(damage->owner_player_index)->local_player_index == NONE)
+	{
+		return;
+	}
+	if (played_tick == game_time_get())
+		return;
+	played_tick = game_time_get();
+	game_engine_play_hit_sound();
+	return;
+}
+#endif
 
 static void object_damage_body(
 	long object_index,
@@ -1228,11 +1366,11 @@ static void object_damage_body(
 		{
 			real difficulty = game_difficulty_get_value(_game_difficulty_value_enemy_damage);
 
-			if (difficulty > 0.f)
+			if (difficulty > 0.f HALO2(&& !__extension__ ({ boolean h2_ai_spec_full_damage(void); h2_ai_spec_full_damage(); })))
 				actual_damage /= difficulty;
 		}
 	}
-	actual_damage *= inverse_maximum_body_vitality;
+	actual_damage *= inverse_maximum_body_vitality; HALO2(real h3_engine_scale = (damage_amount > 0.f ? actual_damage * maximum_body_vitality / damage_amount : (damage_material->body_damage_multiplier > 0.f && total_damage > 0.f ? 0.f : 1.f)) * (inverse_maximum_body_vitality > 0.f ? object_get_maximum_body_vitality(object_index, TRUE) * inverse_maximum_body_vitality : 1.f); /* port: what the engine scales a hit by - friendly-fire resistance, difficulty, the vitality's difficulty scale, "only hurt while occupied" - kept for a Halo 3 vehicle's own points per hit */)
 
 	match_vassert(
 		"c:\\halo\\SOURCE\\objects\\damage.c",
@@ -1241,7 +1379,7 @@ static void object_damage_body(
 		"damage_material->type>=0 && damage_material->type<NUMBER_OF_MATERIAL_TYPES");
 	/* port: a material the modifiers have, or no modifier (a map's type;
 	retail's are 0-32) */
-	if (VALID_INDEX(damage_material->material_type, NUMBER_OF_MATERIAL_TYPES))
+		HALO2(if (__extension__ ({ boolean h3_spec_damage_class_scale(void const *definition, struct damage_resistance_material const *material, real *damage); /* port: a Halo 3 character's body armor class (h3_spec_weapons.c) */ h3_spec_damage_class_scale(damage_definition, damage_material, &actual_damage); })) { } else) HALO2(if (__extension__ ({ boolean h2_damage_class_scale(void const *definition, unsigned short armor_class, real *damage); h2_damage_class_scale(damage_definition, damage_material->pad, &actual_damage); })) { } else) if (VALID_INDEX(damage_material->material_type, NUMBER_OF_MATERIAL_TYPES))
 	{
 		actual_damage *= damage_definition->material_modifiers[damage_material->material_type];
 	}
@@ -1249,19 +1387,32 @@ static void object_damage_body(
 	{
 		damage_material_type_error(damage_material->material_type);
 	}
+	HALO2({ /* port: a Halo 3 vehicle's points per hit (h3_spec_vehicles.c) */ real h3_spec_vehicle_body_damage(long object_index, long damage_definition_index, boolean area, real spartan_points, real damage, real engine_scale); actual_damage = h3_spec_vehicle_body_damage(object_index, damage->definition_index, TEST_FLAG(damage->flags, _damage_area_of_effect_bit), total_damage, actual_damage, h3_engine_scale); })
 
 	if (!TEST_FLAG(object->object.damage_flags, _object_cannot_take_damage_bit))
 	{
+		boolean headshots = TEST_FLAG(damage_definition->flags, _damage_can_cause_headshots_bit);
+
+#ifdef HALO_GAME_MODES
+		/* port: SWAT (game_modes.c, the host's rule): a shot (bullet,
+		sniper, plasma, needle or shotgun damage; not melee, not an
+		explosion) on a player's biped's head kills, as if the damage could
+		cause headshots */
+		if (!headshots && damage_amount > 0.f && object->object.type == _object_type_biped &&
+			unit_get(object_index)->unit.player_index != NONE &&
+			(damage_definition->category == _damage_category_bullet ||
+				damage_definition->category == _damage_category_sniper ||
+				damage_definition->category == _damage_category_plasma ||
+				damage_definition->category == _damage_category_needle ||
+				damage_definition->category == _damage_category_shotgun) &&
+			game_mode_swat_headshot(damage_definition->category))
+		{
+			headshots = TRUE;
+		}
+#endif
 		if (damage_amount > 0.f && TEST_FLAG(damage_material->flags, _damage_material_head_bit))
 		{
-			/* port: SWAT's headshots, a shot of any weapon's (game_modes.c) */
-			if (TEST_FLAG(damage_definition->flags, _damage_can_cause_headshots_bit) ||
-				game_modes_headshot_kills(object_index,
-					damage_definition->category == _damage_category_bullet ||
-					damage_definition->category == _damage_category_sniper ||
-					damage_definition->category == _damage_category_plasma ||
-					damage_definition->category == _damage_category_needle ||
-					damage_definition->category == _damage_category_shotgun))
+			if (headshots)
 			{
 				if (game_engine_running() ||
 					object->object.type != _object_type_biped ||
@@ -1282,7 +1433,7 @@ static void object_damage_body(
 			}
 		}
 
-		object->object.body_vitality -= actual_damage;
+		object->object.body_vitality -= actual_damage; HALO2(if (actual_damage > 0.f && object->object.body_vitality == 0.f && h2_damage_rules_fast()) object->object.body_vitality = -1.0e-6f; if (actual_damage > 0.f) h2_damage_body_damaged(object_index, actual_damage * maximum_body_vitality); if (actual_damage > 0.f && !TEST_FLAG(_object_mask_unit, object->object.type)) { extern void h2_explosive_damaged(long object_index); h2_explosive_damaged(object_index); } if (object->object.type == _object_type_vehicle) { extern void h2_vehicle_damage_body(long vehicle_index, real damage, real_point3d const *point, boolean area, long owner_player_index); extern boolean h2_vehicle_warmup_hold(long vehicle_index, real damage); h2_vehicle_warmup_hold(object_index, actual_damage); h2_damage_vehicle_hold(object_index); h2_vehicle_damage_body(object_index, actual_damage, &damage->epicenter, object_normal == NULL, damage->owner_player_index); })
 	}
 
 	/* port: only a region the resistance has and the object holds damage for
@@ -1315,10 +1466,36 @@ static void object_damage_body(
 
 		object->object.region_damage[region_index] = (byte)(actual_damage*255.f + object->object.region_damage[region_index]);
 		if (region->damage_threshold > 0.f &&
-			object->object.region_damage[region_index]*(1.f/255.f) > region->damage_threshold)
+			object->object.region_damage[region_index]*(1.f/255.f) > region->damage_threshold
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			/* port: unless Stubbs's scripts said it keeps its regions
+			(Stubbs mode only: port/linux/game/stubbs_functions.c) */
+			&& !(stubbs_mode_active() && stubbs_functions_object_cannot(object_index, _stubbs_object_cannot_lose_regions_bit))
+#endif
+			)
 		{
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			/* port: the region's stun is from this damage's owner (Stubbs
+			mode only: port/linux/game/stubbs_horde.c) */
+			stubbs_region_attacker_object_index = damage->owner_object_index;
+#endif
 			object_destroy_region(object_index, region_index);
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			stubbs_region_attacker_object_index = NONE;
+#endif
 			SET_FLAG(*being_damaged_flags, _object_being_damaged_region_destroyed_bit, TRUE);
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			/* port: a region lost with under a second left of a region's
+			stun kills (Stubbs mode only: port/linux/game/stubbs_horde.c) */
+			if (stubbs_mode_active() && stubbs_horde_region_destroyed_kills(object_index))
+			{
+				object->object.body_vitality = 0.f;
+				object_deplete_body(object_index);
+				*being_damaged_flags |=
+					FLAG(_object_being_damaged_body_depleted_bit) |
+					FLAG(_object_being_damaged_killed_instantly_bit);
+			}
+#endif
 		}
 	}
 
@@ -1362,7 +1539,7 @@ static void object_damage_body(
 			if (player_controlled)
 				object->object.body_vitality = 0.f;
 		}
-	}
+	} HALO2({ extern boolean h2_ai_object_cannot_die(long object_index); if (object->object.body_vitality < 0.f && h2_ai_object_cannot_die(object_index)) object->object.body_vitality = 0.f; })
 
 	{
 		real body_vitality = object_get_actual_body_vitality(object_index, FALSE);
@@ -1377,7 +1554,14 @@ static void object_damage_body(
 		}
 		else if (body_vitality < 0.f)
 		{
-			if (!TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+			if (!TEST_FLAG(object->object.damage_flags, _object_dead_bit)
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+				/* port: Stubbs's blows knock out instead (Stubbs mode only:
+				port/linux/game/stubbs_horde.c) */
+				&& !(stubbs_mode_active() &&
+					stubbs_horde_knock_out(object_index, damage_definition, damage, *being_damaged_flags, damage_amount))
+#endif
+				)
 			{
 				short dying_region_index;
 
@@ -1468,21 +1652,23 @@ void object_cause_damage(
 	real body_damage_multiplier;
 	short body_part;
 	short object_number;
-	long damaged_object_indices[16];
+	long damaged_object_indices[16]; HALO2(real h2_shield_before = 0.f, h2_body_before = 0.f; boolean h2_child_hit = FALSE;)
 	/* port: the gametype's friendly fire (game_engine_friendly_damage) */
 	short friendly_damage;
 
 	/* the distributed netcode (port/linux/NETCODE.md): the host deals
 	damage; a client reports its own players' hits instead, and the host
 	deals those (port/linux/game/network_damage.c) */
-	if (!network_damage_deals(damage, object_index, node_index, region_index, material_index, object_normal,
+	HALO2({ extern short h3_spec_head_material(struct damage_data const *damage, long object_index, short node_index, short material_index); material_index = h3_spec_head_material(damage, object_index, node_index, material_index); /* port: Halo 3's Spartan, how far down its head takes a hit (h3_spec_weapons.c) */ }) if (!network_damage_deals(damage, object_index, node_index, region_index, material_index, object_normal,
 		distributed_damage_authorized))
 	{
 		return;
 	}
+	HALO2({ boolean h3_ai3_damage_blocked(struct damage_data const *, long); /* port: spec h3/ai-jackal.md J-8, ai-hunter.md H-7: rounds a Jackal's arm shield or a Hunter's armour stop */ if (h3_ai3_damage_blocked(damage, object_index)) return; })
+	HALO2({ void h3_vehicle_stall_damage(long, struct damage_data const *); /* port: a Halo 3 vehicle an EMP damage effect reaches is stalled (h3_vehicle_stall.c) */ h3_vehicle_stall_damage(object_index, damage); })
 
 	/* port: a player who is gone is credited with nothing */
-	damage_data_validate_owner(damage);
+	damage_data_validate_owner(damage); HALO2(/* port: the node a direct blow to a Halo 2 prop is on (ragdolls_props.c) */ ragdolls_props_note_struck_node(object_index, node_index);) HALO2(if (node_index != NONE && !TEST_FLAG(damage->flags, _damage_area_of_effect_bit) && h2_damage_rules_fast() && object_get(object_index)->object.type == _object_type_vehicle) { h2_child_hit = h2_vehicle_physics_child_part(object_index, node_index); })
 
 	damage_effect = damage_effect_definition_get(damage->definition_index);
 	damage_definition = &damage_effect->damage;
@@ -1501,12 +1687,12 @@ void object_cause_damage(
 	{
 		real random_damage = real_random_range(
 			damage_definition->damage_lower_bound,
-			damage_definition->damage_upper_bound);
+			damage_definition->damage_upper_bound); HALO2({ extern boolean h2_spec_player_melee(struct damage_data const *damage, struct damage_definition const *definition); if (damage_definition->category == _damage_category_melee && h2_spec_player_melee(damage, damage_definition)) random_damage = damage_definition->damage_minimum; })
 
 		total_damage =
 			((1.f - damage->scale) * damage_definition->damage_minimum +
 				random_damage * damage->scale) *
-			damage->multiplier;
+			damage->multiplier; HALO2({ extern real h2_spec_rider_direct_scale(long definition_index, long object_index); total_damage *= h2_spec_rider_direct_scale(damage->definition_index, object_index); }) HALO2({ extern void h2_spec_stuck_damage(long object_index, long definition_index, unsigned long damage_flags, real *total_damage); /* port: a stuck plasma's attached effect 400 raw on a biped, 0 on a vehicle (h2_damage.c) */ h2_spec_stuck_damage(object_index, damage->definition_index, damage->flags, &total_damage); })
 	}
 
 	if (damage->owner_object_index != NONE)
@@ -1529,6 +1715,10 @@ void object_cause_damage(
 
 			if (actor_index != NONE)
 				ai_adjust_damage(actor_index, damage, &total_damage);
+			/* port: MCC's Black Eye skull: a player's melee hit on an enemy
+			recharges their shields (mcc_skulls.c) */
+			if (damage_definition->category == _damage_category_melee)
+				mcc_skulls_melee_hit(damage->owner_object_index, object_index);
 		}
 	}
 
@@ -1537,12 +1727,39 @@ void object_cause_damage(
 		total_damage *= game_engine_get_damage_multiplier(
 			get_player_index_from_object_or_parents(damage->owner_object_index),
 			get_player_index_from_object_or_parents(object_index));
+#ifdef HALO_GAME_MODES
+		/* port: a mode's scale of a melee blow (Infection's zombie with its
+		skull: game_modes.c), the host's own */
+		if (damage_definition->category == _damage_category_melee)
+			total_damage *= game_mode_melee_damage_multiplier(
+				get_player_index_from_object_or_parents(damage->owner_object_index));
+#endif
+#if HALO_MPBOTS
+		/* port: the multiplayer bots (port/common/modes/mpbots/game/mpbots.c): a bot's damage
+		to an enemy player and a player's to an enemy bot scaled by the bots'
+		skill, as Halo CE's difficulty scales an enemy's damage to the player
+		and its vitality (Normal: x1) */
+		mpbots_damage_dealt(
+			damage->owner_player_index != NONE ? damage->owner_player_index :
+				get_player_index_from_object_or_parents(damage->owner_object_index),
+			get_player_index_from_object_or_parents(object_index),
+			&total_damage);
+#endif
 	}
 	else if (damage->owner_team_index != NONE &&
 		game_team_is_enemy(damage->owner_team_index, _game_team_player))
 	{
 		total_damage *= game_difficulty_get_value(_game_difficulty_value_enemy_damage);
 		damage_was_modified = TRUE;
+	}
+
+	/* port: the dedicated server's Lua scripts' EVENT_DAMAGE_APPLICATION
+	(port/linux/game/lua_sapp.c), on a player's unit: the damage changed, or
+	none done; nothing in any other build */
+	if (!lua_sapp_damage(object_index, damage->definition_index, damage->owner_player_index,
+		damage->owner_object_index, &total_damage, NULL, FALSE))
+	{
+		return;
 	}
 
 	damaged_object_count = 0;
@@ -1623,7 +1840,7 @@ void object_cause_damage(
 			struct unit_datum *vehicle = unit_get(object_index);
 			struct unit_definition const *vehicle_definition =
 				unit_definition_get(vehicle->definition_index);
-			long child_object_index = vehicle->object.first_child_object_index;
+			long child_object_index = vehicle->object.first_child_object_index; HALO2(if (h2_damage_rules_fast()) { h2_damage_transferring(TRUE); while (child_object_index != NONE) { struct object_datum *child_object = object_get(child_object_index); long next_object_index = child_object->object.next_object_index; real scale = TEST_FLAG(_object_mask_unit, child_object->object.type) && damage_definition->damage_upper_bound > 0.f && (!h2_child_hit || h2_damage_rider_child_seat(child_object_index)) ? h2_damage_rider_transfer_scale(damage->definition_index, child_object_index, &damage->origin) : 0.f; if (scale > 0.f) { damage->multiplier = scale; if (HALO_ENV_ONCE("HALO_H2_DAMAGE_LOG")) platform_log("h2 damage: %08lx's rider %08lx takes x%.2f of %s", (unsigned long)object_index, (unsigned long)child_object_index, scale, tag_get_name(damage->definition_index)); object_cause_damage(damage, child_object_index, NONE, NONE, NONE, NULL); } child_object_index = next_object_index; } h2_damage_transferring(FALSE); child_object_index = NONE; }) HALO2({ extern boolean h3_spec_turret_rider_hit(struct damage_data *damage, long vehicle_index); /* port: a Halo 3 turret's gunner (h3_spec_vehicles.c) */ if (h3_spec_turret_rider_hit(damage, object_index)) child_object_index = NONE; })
 
 			damage->multiplier =
 				(1.f - damage_definition->vehicle_passthrough_penalty) *
@@ -1799,7 +2016,7 @@ void object_cause_damage(
 
 				if (damage_definition->side_effect ==
 						_damage_side_effect_lethal_to_the_unsuspecting &&
-					unit_unsuspecting(current_object_index, &damage->epicenter) &&
+					HALO2_ELSE((__extension__ ({ boolean h2_damage_rules(void); boolean h2_ai_object_cannot_die(long object_index); boolean unit_unsuspecting_h2(long unit_index, real_vector3d const *direction); h2_damage_rules() ? current_object->object.parent_object_index == NONE && !(h2_ai_object_cannot_die(current_object_index) || (cheat.deathless_player && TEST_FLAG(_object_mask_unit, current_object->object.type) && unit_get(current_object_index)->unit.player_index != NONE)) && unit_unsuspecting_h2(current_object_index, &damage->direction) && (!TEST_FLAG(_object_mask_unit, current_object->object.type) || damage->owner_team_index == NONE || current_object->object.owner_team_index == NONE || game_team_is_enemy(current_object->object.owner_team_index, damage->owner_team_index)) : __extension__ ({ boolean h3_level_direct_loaded(void); boolean h3_spec_unit_can_be_assassinated(long unit_index, real_point3d const *point, short owner_team_index); /* port: on a Halo 3 level Halo 3's assassination test (h2_spec_play.c) */ h3_level_direct_loaded() ? h3_spec_unit_can_be_assassinated(current_object_index, &damage->epicenter, damage->owner_team_index) : unit_unsuspecting(current_object_index, &damage->epicenter); }); })), unit_unsuspecting(current_object_index, &damage->epicenter)) &&
 					!TEST_FLAG(
 						current_object->object.damage_flags,
 						_object_cannot_take_damage_bit))
@@ -1811,10 +2028,11 @@ void object_cause_damage(
 				behind, an instant kill) where the gametype's friendly fire
 				spares the body; a killing blow the host dealt (a client's
 				replay of it) is dealt as the host dealt it */
-				if (force_kill &&
+				if (HALO2_ELSE(force_kill && !__extension__ ({ boolean h2_ai_object_cannot_die(long object_index); h2_ai_object_cannot_die(current_object_index); }), force_kill) &&
 					(friendly_damage == _friendly_damage_all || distributed_damage_authorized) &&
 					!TEST_FLAG(current_object->object.damage_flags, _object_dead_bit))
 				{
+					HALO2({ extern boolean h2_spec_damage_on(void); if (h2_spec_damage_on() && damage_definition->side_effect == _damage_side_effect_lethal_to_the_unsuspecting) current_object->object.shield_vitality = 0.f; })
 					current_object->object.body_vitality = 0.f;
 					object_deplete_body(current_object_index);
 					SET_FLAG(
@@ -1827,7 +2045,7 @@ void object_cause_damage(
 						TRUE);
 				}
 
-				if (friendly_damage != _friendly_damage_none &&
+				HALO2(h2_shield_before = current_object->object.shield_vitality; h2_body_before = current_object->object.body_vitality;) if (friendly_damage != _friendly_damage_none &&
 					!TEST_FLAG(damage->flags, _damage_bypasses_shields_bit) &&
 					!TEST_FLAG(damage_definition->flags, _damage_skips_shields_bit) &&
 					current_object->object.maximum_shield_vitality > 0.f &&
@@ -1945,6 +2163,9 @@ void object_cause_damage(
 					TEST_FLAG(being_damaged_flags, _object_being_damaged_body_depleted_bit));
 			}
 #endif
+			/* port (Halo 2 mode): a player killed by a shot to the head - the
+			carnage report's Head Shots (h2_medals.c) */
+			HALO2(if (TEST_FLAG(being_damaged_flags, _object_being_damaged_body_depleted_bit) && damage_material && TEST_FLAG(damage_material->flags, _damage_material_head_bit) && (TEST_FLAG(damage_definition->flags, _damage_can_cause_headshots_bit) || TEST_FLAG(damage_definition->flags, _damage_can_cause_multiplayer_headshots_bit)) && damage->owner_player_index != NONE && victim_player_index != NONE) { extern void h2_medals_head_shot(long killing_player_index, long dead_player_index); h2_medals_head_shot(damage->owner_player_index, victim_player_index); })
 			object_damage_aftermath(
 				current_object_index,
 				damage,
@@ -1965,7 +2186,7 @@ void object_cause_damage(
 				current_object_index == object_index ? node_index : NONE,
 				current_object_index == object_index ? region_index : NONE,
 				current_object_index == object_index ? material_index : NONE,
-				victim_player_index);
+				victim_player_index); HALO2({ void h2_damage_log(long object_index, long definition_index, real shield_before, real body_before); extern void h2_ai_fire_log_hit(long object_index, long owner_object_index, long definition_index, real shield_before, real body_before); h2_damage_log(current_object_index, damage->definition_index, h2_shield_before, h2_body_before); { void h3_spec_hit_log(long, long, real, real, short); void h3_spec_hit_point_log(long, struct damage_data const *, short, short, short); h3_spec_hit_log(current_object_index, damage->definition_index, h2_shield_before, h2_body_before, material_index); h3_spec_hit_point_log(current_object_index, damage, node_index, region_index, material_index); } h2_ai_fire_log_hit(current_object_index, damage->owner_object_index, damage->definition_index, h2_shield_before, h2_body_before); }) HALO2_RANGE({ extern void h2_range_damage(long object_index, struct damage_data const *damage, real shield_before, real body_before, short node_index, short region_index, short material_index, boolean direct); h2_range_damage(current_object_index, damage, h2_shield_before, h2_body_before, node_index, region_index, material_index, current_object_index == object_index); })
 			if (TEST_FLAG(
 				being_damaged_flags,
 				_object_being_damaged_body_destroyed_bit))
@@ -2005,12 +2226,13 @@ void area_of_effect_cause_damage(
 		return;
 	area_of_effect_nesting++;
 
+	/* port: MCC's Boom skull doubles an explosion's radius (mcc_skulls.c) */
 	object_count = objects_in_sphere(
 		0,
 		0,
 		&damage->location,
 		&damage->origin,
-		definition->cutoff_radius,
+		definition->cutoff_radius * mcc_skulls_blast_scale(),
 		object_indices,
 		NUMBEROF(object_indices));
 	if (object_count > 0)
@@ -2018,13 +2240,17 @@ void area_of_effect_cause_damage(
 		short object_number;
 
 		for (object_number = 0; object_number < object_count; object_number++)
-		{
+		{ HALO2(if (__extension__ ({ boolean h3_equipment_shields(real_point3d const *, long); boolean halo3_mode_active(void); halo3_mode_active() && h3_equipment_shields(&damage->epicenter, object_indices[object_number]); })) continue;)
+			/* port: MCC's flag 15 spares a player's unit in campaign and
+			co-op on an MCC map (mcc_damage.c) */
+			if (mcc_damage_spares_player(&definition->damage, object_indices[object_number]))
+				continue;
 			area_of_effect_cause_damage_to_object(
 				damage,
 				object_indices[object_number],
 				FALSE);
 		}
-	}
+	} HALO2({ void h3_objphys_area(struct damage_data const *); /* port: a Halo 3 blast's push on the crates in its reach (h3_objphys.c) */ h3_objphys_area(damage); }) HALO2(if (h2_damage_rules_fast()) { void h2_crates_area_of_effect(struct damage_data const *); h2_crates_area_of_effect(damage); } if (h2_damage_rules_fast()) { struct h2_area_shake const *area = (struct h2_area_shake const *)definition->area_of_effect_unused; if (area->magic == H2_AREA_SHAKE_MAGIC && area->shake_radius > definition->cutoff_radius) { long player_index; for (player_index = data_next_index(player_data, NONE); player_index != NONE; player_index = data_next_index(player_data, player_index)) { struct player_datum *player = player_get(player_index); struct unit_datum *unit = player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL; struct object_datum *root; real distance, inner, outer, shake_scale; struct damage_data shake_damage; if (!unit) continue; root = object_get(object_get_ultimate_parent(player->unit_index)); distance = distance3d(&root->object.bounding_sphere_center, &damage->origin); inner = definition->cutoff_radius + root->object.bounding_sphere_radius; outer = area->shake_radius + root->object.bounding_sphere_radius; if (distance <= inner || distance > outer) continue; shake_scale = 1.0f - PIN(distance / area->shake_radius, 0.0f, 1.0f); if (shake_scale <= 0.0f) continue; shake_damage = *damage; shake_damage.scale = shake_scale; vector_from_points3d(&damage->origin, &root->object.bounding_sphere_center, &shake_damage.direction); if (normalize3d(&shake_damage.direction) <= 0.0f) shake_damage.direction = damage->direction; network_damage_player_effect(player_index, &shake_damage, -1.0f); if (!network_damage_replaying_kill()) player_effect_start(player_index, &shake_damage, &shake_damage.direction, shake_scale, -1.0f); if (HALO_ENV_ONCE("HALO_H2_SHAKE_LOG")) { void platform_log(char const *format, ...); platform_log("h2 damage: %s shakes player %ld at %.2f (%.2f of its shake radius %.2f, damage radius %.2f)", tag_get_name(damage->definition_index), player_index & 0xFFFF, shake_scale, distance, area->shake_radius, definition->cutoff_radius); } } } })
 
 	breakable_surface_damage_area_of_effect(damage);
 	area_of_effect_nesting--;
@@ -2148,14 +2374,16 @@ void object_damage_update(
 		}
 		else if (object->object.shield_vitality < 1.f)
 		{
-			if (object->object.shield_stun_ticks == 0)
+			/* port: not a player's under MCC's Black Eye skull: their melee
+			hits recharge them instead (mcc_skulls_melee_hit) */
+			if (object->object.shield_stun_ticks == 0 && mcc_skulls_shields_recharge(object_index))
 			{
 				real shield_recharge =
 					collision_model->resistance.runtime_shield_recharge_velocity;
 
 				shield_recharge *= game_difficulty_get_team_value(
 						_game_difficulty_value_enemy_recharge,
-						object->object.owner_team_index);
+						object->object.owner_team_index); HALO2({ extern real h2_ai_spec_shield_recharge(long object_index, real base, real velocity); shield_recharge = h2_ai_spec_shield_recharge(object_index, collision_model->resistance.runtime_shield_recharge_velocity, shield_recharge); })
 
 				if (TEST_FLAG(
 					object->object.damage_flags,
@@ -2193,7 +2421,7 @@ void object_damage_update(
 				object->object.shield_stun_ticks--;
 			}
 		}
-	}
+	} HALO2(if (objects_update_shields(object_index) && h2_damage_rules_fast()) h2_damage_body_update(object_index);)
 
 	if (object->object.body_damage_decay_timer != NONE)
 	{
@@ -2272,7 +2500,15 @@ static long get_player_index_from_object_or_parents(
 			break;
 		}
 
-		object_index = object_get(object_index)->object.parent_object_index;
+		{
+			// the parent may be gone already (a projectile can outlive its owner)
+			struct object_datum *object = object_try_and_get(object_index);
+
+			if (!object)
+				break;
+
+			object_index = object->object.parent_object_index;
+		}
 	}
 
 	return player_index;
@@ -2428,12 +2664,31 @@ static void object_destroy_region(
 				object_deplete_body(object_index);
 
 			SET_FLAG(object->object.regions_destroyed_flags, region_index, TRUE);
-			object_type_handle_region_destroyed(object_index, region_index, region->flags);
+			object_type_handle_region_destroyed(object_index, region_index, region->flags); HALO2({ extern void h2_bipeds_children_region_destroyed(long object_index, char const *region_name); h2_bipeds_children_region_destroyed(object_index, region->name); })
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+			/* port: its stun (Stubbs mode only: port/linux/game/stubbs_horde.c) */
+			if (stubbs_mode_active())
+				stubbs_horde_region_destroyed(object_index, region_index, stubbs_region_attacker_object_index);
+#endif
 		}
 	}
 
 	return;
 }
+
+#if defined(HALO_MAP_LIST) && !defined(HALO_XBOX_CONSOLE)
+/* port: a region torn off by Stubbs's limb tear, as one destroyed by damage
+(Stubbs mode only: port/linux/game/stubbs_horde.c) */
+void stubbs_object_destroy_region(
+	long object_index,
+	short region_index,
+	long attacker_object_index)
+{
+	stubbs_region_attacker_object_index = attacker_object_index;
+	object_destroy_region(object_index, region_index);
+	stubbs_region_attacker_object_index = NONE;
+}
+#endif
 
 static void area_of_effect_cause_damage_to_object(
 	struct damage_data *damage,
@@ -2474,7 +2729,7 @@ static void area_of_effect_cause_damage_to_object(
 
 	if (can_damage &&
 		TEST_FLAG(_object_mask_unit, object->object.type) &&
-		damage_effect->damage.area_of_effect_core_radius > _real_epsilon)
+		damage_effect->damage.area_of_effect_core_radius > _real_epsilon HALO2(&& !(h2_damage_rules_fast() && __extension__ ({ boolean h2_damage_aoe_direct(void); h2_damage_aoe_direct(); }))))
 	{
 		long ray_index;
 		long rays_remaining;
@@ -2526,7 +2781,7 @@ static void area_of_effect_cause_damage_to_object(
 			}
 
 			collision_test_vector(
-				_damage_area_of_effect_collision_flags,
+				_damage_area_of_effect_collision_flags HALO2(| (h2_damage_rules_fast() ? __extension__ ({ unsigned long h2_damage_aoe_flags(void); h2_damage_aoe_flags(); }) : 0)),
 				epicenter,
 				&collision_vector,
 				object_get_ultimate_parent(object_index),
@@ -2534,7 +2789,7 @@ static void area_of_effect_cause_damage_to_object(
 			offset_point = spread_collision.point;
 			ultimate_parent_index = object_get_ultimate_parent(object_index);
 			if (!collision_test_vector(
-				_damage_area_of_effect_collision_flags,
+				_damage_area_of_effect_collision_flags HALO2(| (h2_damage_rules_fast() ? __extension__ ({ unsigned long h2_damage_aoe_flags(void); h2_damage_aoe_flags(); }) : 0)),
 				&offset_point,
 				vector_from_points3d(
 					&offset_point,
@@ -2554,7 +2809,7 @@ static void area_of_effect_cause_damage_to_object(
 		ultimate_parent_index = object_get_ultimate_parent(object_index);
 		epicenter = &damage->epicenter;
 		collision_blocked = collision_test_vector(
-			_damage_area_of_effect_collision_flags,
+			_damage_area_of_effect_collision_flags HALO2(| (h2_damage_rules_fast() ? __extension__ ({ unsigned long h2_damage_aoe_flags(void); h2_damage_aoe_flags(); }) : 0)),
 			epicenter,
 			vector_from_points3d(
 				epicenter,
@@ -2564,7 +2819,7 @@ static void area_of_effect_cause_damage_to_object(
 			&direct_collision);
 	}
 
-	if (collision_blocked)
+	HALO2(if (h2_damage_rules_fast()) { void h2_damage_aoe_note(struct damage_data const *, long, boolean); h2_damage_aoe_note(damage, object_index, collision_blocked); }) if (collision_blocked)
 		can_damage = FALSE;
 
 	match_assert(
@@ -2619,7 +2874,7 @@ static void area_of_effect_cause_damage_to_object(
 		}
 	}
 
-	SET_FLAG(damage->flags, _damage_area_of_effect_bit, TRUE);
+	SET_FLAG(damage->flags, _damage_area_of_effect_bit, TRUE); HALO2(/* port: a Halo 2 prop held by a section: its indirect damage measured from its parts (ragdolls_props.c) */ ragdolls_props_note_area_damage(object_index, damage);)
 	if (can_damage)
 	{
 		real distance;
@@ -2630,13 +2885,14 @@ static void area_of_effect_cause_damage_to_object(
 			epicenter,
 			&object->object.bounding_sphere_center,
 			&damage->direction);
-		distance = normalize3d(&damage->direction);
-		radius_delta = damage_effect->cutoff_radius - damage_effect->falloff_radius;
+		distance = normalize3d(&damage->direction); HALO2({ extern real h2_spec_area_distance(long object_index, real_point3d const *epicenter, real distance); distance = h2_spec_area_distance(object_index, epicenter, distance); }) HALO2({ boolean h3_spec_rules(void); real h3_spec_explosion_capsule(long object_index, real_point3d const *epicenter, real_point3d *point); /* port: a biped's distance to the surface of its body capsule */ if (h3_spec_rules()) { real_point3d h3_point; real h3_radius = h3_spec_explosion_capsule(object_index, epicenter, &h3_point); vector_from_points3d(epicenter, &h3_point, &damage->direction); distance = normalize3d(&damage->direction); distance = h3_radius > 0.f ? (real)fabs(distance - h3_radius) : distance; /* (from inside, to the surface too) */ if (distance < _real_epsilon) vector_from_points3d(epicenter, &object->object.bounding_sphere_center, &damage->direction), normalize3d(&damage->direction); } })
+		/* port: MCC's Boom skull doubles an explosion's radii (mcc_skulls.c) */
+		radius_delta = (damage_effect->cutoff_radius - damage_effect->falloff_radius) * mcc_skulls_blast_scale();
 		if (radius_delta > 0.f)
 		{
 			scale = PIN(
 				1.f -
-					(distance - damage_effect->falloff_radius) /
+					(distance - damage_effect->falloff_radius * mcc_skulls_blast_scale()) /
 					radius_delta,
 				0.f,
 				1.f);
@@ -2653,8 +2909,9 @@ static void area_of_effect_cause_damage_to_object(
 			damage->scale = scale;
 		}
 
+		HALO2({ void h3_spec_log_explosion(long object_index, long definition_index, real distance, real scale); h3_spec_log_explosion(object_index, damage->definition_index, distance, scale); })
 		if (scale > 0.f)
-		{
+		{ HALO2(real h3_multiplier = damage->multiplier; { real h3_spec_explosion_spike_object(long object_index, long definition_index, real distance); /* port: spec h3/grenades.md X-4c: the spike zone's fixed extra (a Spartan only) */ damage->multiplier *= h3_spec_explosion_spike_object(object_index, damage->definition_index, distance); } { real h3_spec_laser_beam(long object_index, struct damage_data const *damage); /* port: spec h3/weapons.md section 1: the Halo 3 laser's beam, 57 a Spartan an update (h3_spec_weapons.c) */ damage->multiplier *= h3_spec_laser_beam(object_index, damage);  { extern void h3_spec_vehicle_blast_begin(long object_index, real_point3d const *epicenter); /* port: whether the blast burst on a Halo 3 vehicle itself (h3_spec_vehicles.c) */ h3_spec_vehicle_blast_begin(object_index, epicenter); } })
 			object_cause_damage(
 				damage,
 				object_index,
@@ -2662,7 +2919,7 @@ static void area_of_effect_cause_damage_to_object(
 				NONE,
 				NONE,
 				NULL);
-				did_damage = TRUE;
+				did_damage = TRUE; HALO2(damage->multiplier = h3_multiplier; { void h3_spec_explosion_spike_done(void); h3_spec_explosion_spike_done(); } { extern void h3_spec_vehicle_blast_end(void); h3_spec_vehicle_blast_end(); })
 		}
 
 		if (object_definition->object.collision_model.index != NONE)
@@ -2719,12 +2976,14 @@ static void object_permutation_shield_regions(
 	struct collision_model *collision_model =
 		collision_model_definition_get(definition->object.collision_model.index);
 	short region_index;
+	short region_count;
+	byte *region_permutations = object_get_region_permutations(object_index, &region_count);
 
 	/* port: no more regions than the object's region_permutations holds (a
 	map's count; past them are the change colors and the node blocks; retail
 	has up to 5) */
 	for (region_index = 0;
-		region_index < MIN(collision_model->resistance.regions.count, MAXIMUM_REGIONS_PER_OBJECT);
+		region_index < MIN(collision_model->resistance.regions.count, region_count);
 		region_index++)
 	{
 		struct damage_region *region = TAG_BLOCK_GET_ELEMENT(
@@ -2735,9 +2994,10 @@ static void object_permutation_shield_regions(
 		if (TEST_FLAG(region->flags, _object_region_missing_when_shield_is_zero_bit) &&
 			region->permutations.count > 1)
 		{
-			object->object.region_permutations[region_index] = !active;
+			region_permutations[region_index] = !active;
 		}
 	}
+	stubbs_regions_changed(object_index); /* port: Stubbs mode only */
 
 	return;
 }
@@ -2807,6 +3067,7 @@ void damage_replay_aftermath(
 	the player's suicide: the damage it records the host's statistics
 	overwrite, and no kill, without the body depleted) */
 	SET_FLAG(damage->flags, _damage_no_statistics_bit, FALSE);
+	HALO2({ void h3_vehicle_stall_damage(long, struct damage_data const *); /* port: the host's EMP damage to a Halo 3 vehicle stalls it here too (h3_vehicle_stall.c) */ h3_vehicle_stall_damage(object_index, damage); })
 	object_damage_aftermath(object_index, damage, being_damaged_flags & ~FLAG(_object_being_damaged_body_depleted_bit),
 		shield_damage, body_damage, body_damage_multiplier, body_part);
 }
@@ -2823,6 +3084,34 @@ void damage_replay_kill(
 	distributed_damage_authorized = TRUE;
 	object_cause_damage(damage, object_index, node_index, region_index, material_index, NULL);
 	distributed_damage_authorized = FALSE;
+}
+
+/* port: an instant kill marks the client's vehicle dead before
+object_damage_body can destroy the regions that die with it */
+void damage_replay_dying_regions(
+	long object_index)
+{
+	struct object_datum *object = object_get(object_index);
+	long collision_model_index =
+		object_definition_get(object->definition_index)->object.collision_model.index;
+	struct damage_resistance const *damage_resistance;
+	short region_index;
+
+	if (collision_model_index == NONE || !TEST_FLAG(object->object.damage_flags, _object_dead_bit))
+		return;
+	damage_resistance = &collision_model_definition_get(collision_model_index)->resistance;
+	for (region_index = 0;
+		region_index < MIN(damage_resistance->regions.count, MAXIMUM_REGIONS_PER_OBJECT);
+		region_index++)
+	{
+		struct damage_region const *region = TAG_BLOCK_GET_ELEMENT(
+			&damage_resistance->regions,
+			region_index,
+			struct damage_region);
+
+		if (TEST_FLAG(region->flags, _object_region_dies_when_object_dies_bit))
+			object_destroy_region(object_index, region_index);
+	}
 }
 
 /* ... damage to scenery or a device, dealt as the host dealt it: the copy
@@ -2860,7 +3149,11 @@ void damage_get_network_state(
 /* kills the object as falling damage does (an act of god), but credited to a
 player, so that the kill counts in the game's scores: the network tests'
 (port/linux/game/network_test.c) and, in every build, the host's kills for
-a player (network_damage_host_kill_for_player: Bomb's goal blast) */
+a player (network_damage_host_kill_for_player: Bomb's goal blast).
+  With no player (NONE) the kill is no one's, the owner left as
+damage_data_new sets it: a Halo 2 machine's crush (h2_machine_riders.c),
+whose damage Halo 2 credits to the machine's own owner, which a level's
+machine does not have (#4868: player_get(NONE) halted the game) */
 void damage_kill_object_for_player(
 	long object_index,
 	long player_index)
@@ -2869,7 +3162,6 @@ void damage_kill_object_for_player(
 		&scenario_get_game_globals()->falling_damage,
 		0,
 		struct game_globals_falling_damage);
-	struct player_datum *player = player_get(player_index);
 	struct damage_data damage;
 
 	if (falling_damage->falling_damage.index == NONE)
@@ -2877,9 +3169,14 @@ void damage_kill_object_for_player(
 	damage_data_new(&damage, falling_damage->falling_damage.index);
 	damage.scale = 1.f;
 	SET_FLAG(damage.flags, _damage_kill_instantly_bit, TRUE);
-	damage.owner_player_index = player_index;
-	damage.owner_object_index = player->unit_index;
-	damage.owner_team_index = (short)player->team_index;
+	if (player_index != NONE)
+	{
+		struct player_datum *player = player_get(player_index);
+
+		damage.owner_player_index = player_index;
+		damage.owner_object_index = player->unit_index;
+		damage.owner_team_index = (short)player->team_index;
+	}
 	object_cause_damage(&damage, object_index, NONE, NONE, NONE, NULL);
 }
 
@@ -2904,3 +3201,41 @@ void damage_kill_object_no_statistics(
 	SET_FLAG(damage.flags, _damage_no_statistics_bit, TRUE);
 	object_cause_damage(&damage, object_index, NONE, NONE, NONE, NULL);
 }
+
+#ifdef HALO_HALO2
+/* (port, Halo 3 mode: Project Ark's damage.c) a Halo 3 character's regions
+whose damage sections take full damage when its shield is depleted
+(h3_characters.c flags them, bit 16): destroyed with it - a Brute's power
+armor and helmet come off as the armor's shield goes. Only a Halo 3 level's
+tags have the bit */
+void object_deplete_shield_halo3_regions(
+	long object_index,
+	long collision_model_index)
+{
+	boolean h3_level_direct_loaded(void);
+	void platform_log(char const *format, ...);
+	struct object_datum *object = object_get(object_index);
+	struct collision_model *collision_model;
+	short region_index;
+
+	if (collision_model_index == NONE || !h3_level_direct_loaded())
+		return;
+	collision_model = collision_model_definition_get(collision_model_index);
+	for (region_index = 0; region_index < MIN(collision_model->resistance.regions.count, OBJECT_REGIONS_WITH_STATE);
+		region_index++)
+	{
+		struct damage_region *region = TAG_BLOCK_GET_ELEMENT(&collision_model->resistance.regions, region_index,
+			struct damage_region);
+
+		if (TEST_FLAG(region->flags, 16) && !TEST_FLAG(object->object.regions_destroyed_flags, region_index))
+		{
+			static unsigned long logged;
+
+			object_destroy_region(object_index, region_index);
+			if (logged++ < 64)
+				platform_log("h3 armor: %s %08lx: its %s gone with its shield", tag_get_name(object->definition_index),
+					(unsigned long)object_index, region->name);
+		}
+	}
+}
+#endif

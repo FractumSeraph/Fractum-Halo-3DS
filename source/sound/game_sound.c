@@ -450,6 +450,7 @@ long object_impulse_sound_new(
 	if (track_object_impulse_sound(object_index, &attachment_data, &source))
 	{
 		source.scale = scale;
+		HALO2({ extern boolean h2_sound_local(long, long); /* port: a Halo 2 level's local player's own sound plays unplaced, as the Xbox's Halo 2 plays it (h2_sound.c) */ if (h2_sound_local(definition_index, object_index)) source.spatialization_mode = _sound_spatialization_mode_none; })
 		sound_index = sound_new_impulse(
 			definition_index,
 			&source,
@@ -514,7 +515,7 @@ long unspatialized_impulse_sound_new(
 		NULL,
 		NULL,
 		0);
-}
+} HALO2(extern boolean h2_sound_gain_impulses(void); extern boolean h2_sound_local(long, long); /* (h2-sfx1: the Halo 2 scenery's and objects' sounds at a gain - h2_sound.c; off, 0 as the stubs were) */ long unspatialized_impulse_sound_new_gain(long definition_index, real scale, real gain) { struct sound_source source; if (!h2_sound_gain_impulses()) return 0; source.spatialization_mode = _sound_spatialization_mode_none; source.scale = scale; source.gain = gain; return sound_new_impulse(definition_index, &source, NONE, NULL, NULL, 0); } long unattached_impulse_sound_new_gain(long definition_index, struct sound_location const *location, real scale, real gain) { struct sound_source source; if (!h2_sound_gain_impulses()) return 0; source.location = *location; source.scale = scale; source.spatialization_mode = _sound_spatialization_mode_absolute; source.gain = gain; return sound_new_impulse(definition_index, &source, NONE, NULL, NULL, 0); } long object_impulse_sound_new_gain(long object_index, long definition_index, short node_index, real_point3d const *position, real_vector3d const *forward, real scale, real gain) { struct sound_attachment_data attachment_data; struct sound_source source; if (!h2_sound_gain_impulses()) return 0; attachment_data.function_index = NONE; attachment_data.node_index = node_index; attachment_data.position = *position; attachment_data.forward = *forward; source.spatialization_mode = _sound_spatialization_mode_absolute; source.gain = gain; source.location.game_location.cluster_index = NONE; if (!track_object_impulse_sound(object_index, &attachment_data, &source)) return NONE; source.scale = scale; if (h2_sound_local(definition_index, object_index)) source.spatialization_mode = _sound_spatialization_mode_none; return sound_new_impulse(definition_index, &source, object_index, track_object_impulse_sound, &attachment_data, sizeof(attachment_data)); })
 
 /* port: a co-op host sends its scripts' sounds to its clients
 (port/linux/game/network_coop.c; the kinds are in network_distributed.h) */
@@ -537,6 +538,10 @@ void scripted_sound_new(
 	real_point3d position;
 	long impulse_sound_index;
 
+	/* port: a source object deleted since the script had it is none, as
+	if none were given (#1861) */
+	if (!object_try_and_get(source_object_index))
+		source_object_index = NONE;
 	if (definition_index != NONE)
 	{
 		network_coop_note_sound(_coop_sound_impulse, definition_index, source_object_index, scale);
@@ -768,6 +773,10 @@ void scripted_looping_sound_start(
 	long looping_sound_index;
 	struct game_looping_sound_datum *looping_sound;
 
+	/* port: a source object deleted since the script had it is none, as
+	if none were given (#1861) */
+	if (!object_try_and_get(source_object_index))
+		source_object_index = NONE;
 	if (sound_index != NONE)
 	{
 		definition = looping_sound_definition_get(sound_index);
@@ -797,6 +806,7 @@ void scripted_looping_sound_start(
 	return;
 }
 
+HALO2(/* port: (h2_hud.c, only on a Halo 2 level) every unattached looping sound of a tag asked to stop: a HUD warning loop that a game state load put back with no handle to it */ long game_sound_port_stop_unattached_loops(long definition_index) { long looping_sound_index, stopped = 0; for (looping_sound_index = data_next_index(game_looping_sound_data, NONE); looping_sound_index != NONE; looping_sound_index = data_next_index(game_looping_sound_data, looping_sound_index)) { struct game_looping_sound_datum *sound = game_looping_sound_get(looping_sound_index); if (sound->definition_index == definition_index && sound->object_index == NONE && TEST_FLAG(sound->flags, _game_looping_sound_unattached_bit)) { SET_FLAG(sound->flags, _game_looping_sound_unattached_stop_bit, TRUE); stopped++; } } return stopped; })
 long unattached_looping_sound_start(
 	long definition_index,
 	long source_object_index,
@@ -835,7 +845,7 @@ void game_sound_update(
 		&sound_environment,
 		&crossed_water_boundary);
 	sound_manager_set_sound_environment(sound_environment);
-	compute_combined_pas();
+	compute_combined_pas(); HALO2({ extern void h2_sounds_update(real dt); h2_sounds_update(dt); })
 
 	if (background_sound_definition_index == NONE)
 	{
@@ -924,12 +934,13 @@ void game_sound_set_mouth_aperture(
 	return;
 }
 
-#ifndef HALO_XBOX_CONSOLE
-/* The native ports draw several frames per game tick (port/linux/game/
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+/* port: the native ports draw several frames per game tick (port/linux/game/
 render_interpolation.c), and the sound manager refreshes every sound each
-frame; on the Xbox, frames and ticks were one. A sound's obstruction, a
-collision test from the camera, is computed once per tick and reused by the
-tick's other frames. */
+frame; on the Xbox, frames and ticks were one. Sounds whose positions share
+a slot share one collision test for the tick. Each sound's own result for
+the tick is kept in sound_manager.c, so a full mixer does not crowd this
+table into testing again every frame. */
 #define OBSTRUCTION_CACHE_SLOTS 128
 
 static struct
@@ -953,13 +964,31 @@ static long obstruction_cache_slot(
 }
 #endif
 
+/* port: whether both clusters are the current structure BSP's (see
+compute_sound_obstruction) */
+static boolean sound_obstruction_clusters_valid(
+	short source_cluster_index,
+	short camera_cluster_index)
+{
+	short cluster_count = global_structure_bsp_get()->clusters.count;
+	boolean valid = source_cluster_index < cluster_count &&
+		camera_cluster_index < cluster_count;
+
+	match_warn(
+		"c:\\halo\\SOURCE\\sound\\game_sound.c",
+		888,
+		valid);
+
+	return valid;
+}
+
 void compute_sound_obstruction(
 	short local_player_index,
 	struct sound_source *source,
 	real distance)
 {
 	struct observer_result const *camera = observer_get_camera(local_player_index);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 	long slot = obstruction_cache_slot(local_player_index, &source->location.position);
 	long now = game_time_get();
 
@@ -990,8 +1019,17 @@ void compute_sound_obstruction(
 		887,
 		source->spatialization_mode==_sound_spatialization_mode_absolute);
 
+	/* port: and both clusters the structure BSP's. A sound whose location
+	still names a cluster of the structure before a switch would be looked
+	up past the end of the cluster sound distances and PVS (a halt in a
+	debug build). It is muffled as a sound with no cluster until its
+	location is made again; sound_reconnect_to_structure_bsp makes the
+	locations again, and a debug build notes a sound it missed */
 	if (source->location.game_location.cluster_index != NONE &&
-		camera->location.cluster_index != NONE)
+		camera->location.cluster_index != NONE &&
+		sound_obstruction_clusters_valid(
+			source->location.game_location.cluster_index,
+			camera->location.cluster_index))
 	{
 		struct structure_bsp *structure_bsp = global_structure_bsp_get();
 		byte encoded_distance = structure_bsp_get_cluster_encoded_sound_distance(
@@ -1010,14 +1048,33 @@ void compute_sound_obstruction(
 				source->location.game_location.cluster_index))
 			{
 				real_vector3d listener_to_source;
+#ifndef HALO_CONSOLE_COLLISION_CACHES
 				struct collision_result collision;
+#endif
 
 				source->obstruction = 0.45f;
 				vector_from_points3d(
 					&camera->position,
 					&source->location.position,
 					&listener_to_source);
-				if (!collision_test_vector(
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+				/* port: only whether the ray meets anything counts: the test
+				stops at the first thing it meets, and a ray asked again keeps
+				its structure test (collisions.c) */
+				if (!collision_test_vector_obstructed(
+					FLAG(_collision_test_front_facing_surfaces_bit) |
+						FLAG(_collision_test_structure_bit) |
+						FLAG(_collision_test_media_bit) |
+						FLAG(_collision_test_objects_bit) |
+						FLAG(_collision_test_objects_scenery_bit) |
+						FLAG(_collision_test_objects_machines_bit),
+					&camera->position,
+					&listener_to_source,
+					NONE))
+#else
+				/* port: whether it is blocked, from a test that ends at its
+				first hit (collision_port_test_vector_blocked) */
+				if (!collision_port_test_vector_blocked(
 					FLAG(_collision_test_front_facing_surfaces_bit) |
 						FLAG(_collision_test_structure_bit) |
 						FLAG(_collision_test_media_bit) |
@@ -1028,6 +1085,7 @@ void compute_sound_obstruction(
 					&listener_to_source,
 					NONE,
 					&collision))
+#endif
 				{
 					source->obstruction = 0.0f;
 					source->occlusion = 0.0f;
@@ -1047,7 +1105,7 @@ void compute_sound_obstruction(
 		926,
 		global_current_collision_user_depth > 1);
 	--global_current_collision_user_depth;
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 	obstruction_cache[slot].valid = TRUE;
 	obstruction_cache[slot].game_time = now;
 	obstruction_cache[slot].local_player_index = local_player_index;
@@ -1178,10 +1236,11 @@ boolean track_object_impulse_sound(
 				node_matrix,
 				&attachment->forward,
 				&source->location.forward);
-			object_get_velocities(
+			/* port: the attachment's velocity, not only the object's */
+			object_get_point_velocity(
 				object_index,
-				&source->location.translational_velocity,
-				NULL);
+				&source->location.position,
+				&source->location.translational_velocity);
 
 			return TRUE;
 		}
@@ -1201,7 +1260,6 @@ static void update_potentially_audible_looping_sound(
 		sound->last_audible_frame_index == NONE
 		|| sound->last_audible_frame_index == game_sound_globals->update_index - 1;
 	boolean audible;
-	real_vector3d unused_velocity;
 	struct sound_source source;
 
 	if (!TEST_FLAG(sound->flags, _game_looping_sound_unattached_bit))
@@ -1232,12 +1290,14 @@ static void update_potentially_audible_looping_sound(
 				location);
 			matrix4x3_transform_point(node_matrix, &sound->position, &source.location.position);
 			matrix4x3_transform_normal(node_matrix, &sound->forward, &source.location.forward);
-			object_get_velocities(
+			/* port: the attachment's velocity, not only the object's */
+			object_get_point_velocity(
 				sound->object_index,
-				&source.location.translational_velocity,
-				&unused_velocity);
+				&source.location.position,
+				&source.location.translational_velocity);
 			source.location.game_location = *location;
 			source.spatialization_mode = _sound_spatialization_mode_absolute;
+			HALO2({ extern boolean h2_sound_local_loop(long); /* port: a Halo 2 level's local player's own vehicle's (or unit's, or weapon's) loop plays unplaced, as the Xbox's Halo 2 plays it (h2_sound.c) */ if (h2_sound_local_loop(sound->object_index)) source.spatialization_mode = _sound_spatialization_mode_none; })
 		}
 		else
 		{

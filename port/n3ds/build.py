@@ -49,7 +49,7 @@ def main():
     parser.add_argument('--clang', default=os.environ.get('CLANG') or shutil.which('clang') or 'clang')
     parser.add_argument('--picasso', default=os.environ.get('PICASSO') or str(ROOT.parent/'picasso-host/picasso.exe'))
     parser.add_argument('--packer', default=os.environ.get('THREEDSXTOOL') or str(ROOT.parent/'3dsxtool.exe'))
-    parser.add_argument('--jobs', type=int, default=2, choices=range(1, 9))
+    parser.add_argument('--jobs', type=int, default=2, choices=range(1, 33))
     parser.add_argument('--test-frames', type=int, default=0, help='0 produces the playable release; positive values stop after that many frames')
     parser.add_argument('--diagnostics', action='store_true', help='Enable renderer checks; requires --test-frames')
     parser.add_argument('--original-memory', action='store_true', help='Constrain heap sizes for original-model emulator tests')
@@ -87,7 +87,7 @@ def main():
     for source in sources: digest.update(source.read_bytes())
     for shader in shaders.values(): digest.update(Path(shader['binary']).read_bytes())
     build_id = int(digest.hexdigest()[:8],16)
-    defines = [f'-DHALO_N3DS_CHECKPOINT_BUILD=0x{build_id:08x}u','-DHALO_N3DS_CHECKPOINT_FEATURE=1',f'-DHALO_N3DS_MISSION_TICKS={args.test_frames}']
+    defines = ['-DHALO_N3DS_CHECKPOINT_FEATURE=1',f'-DHALO_N3DS_MISSION_TICKS={args.test_frames}']
     # (the FractumSeraph/OpenCE fork's ChupathingyCE edition, as its released
     # games are built: the Online Games browser, Bomb, Delta Peer with
     # ChupathingyCE hosts; docs/MULTIPLAYER-PLAN.md)
@@ -115,6 +115,29 @@ def main():
     cache_path=out/'compile-cache.json'
     cache=json.loads(cache_path.read_text()) if cache_path.exists() else {}
     commands=[]; objects=[]; archived=[]
+    # (a unit is compiled again when its command, its source or a file it
+    # includes changed: the files its compiler listed the last time)
+    tools=hashlib.sha256()
+    for path in [gcc, Path(shutil.which(args.clang) or args.clang)]:
+        state=path.resolve().stat(); tools.update(f'{path}:{state.st_size}:{int(state.st_mtime)}'.encode())
+    hashes={}
+    # (the one that names the checkpoints' build: its define changes with any source)
+    checkpoint_units={e['source']:'HALO_N3DS_CHECKPOINT_BUILD' for e in entries
+        if e['source'].startswith('port/n3ds/') and 'engine_checkpoint' in (ROOT/e['source']).read_text(encoding='utf-8',errors='replace')}
+    def file_hash(path):
+        if path not in hashes:
+            try: hashes[path]=hashlib.sha256((ROOT/path).read_bytes()).hexdigest()
+            except OSError: hashes[path]='missing'
+        return hashes[path]
+    def dependencies(listing):
+        try: text=listing.read_text(encoding='utf-8')
+        except OSError: return None
+        text=text.replace('\\\n',' ').split(':',1)[-1]
+        return [name.replace('\0',' ') for name in text.replace('\\ ','\0').split()]
+    def stamp_of(command,listing):
+        names=dependencies(listing)
+        if names is None: return None
+        return hashlib.sha256((tools.hexdigest()+json.dumps(command)+''.join(n+file_hash(n) for n in names)).encode()).hexdigest()
 
     def compile_entry(entry):
         source=ROOT/entry['source']; obj=out/'objects'/(entry['source']+'.o')
@@ -136,11 +159,15 @@ def main():
         if entry['source']=='port/n3ds/src/engine_update.c':
             # (bare, made a string in the unit: the commands go through a shell)
             command+=['-DHALO_N3DS_VERSION_NUMBER=%s'%version]+(['-DHALO_N3DS_RELEASE=1'] if args.release else [])
-        command+=['-MMD','-MF',str(obj.with_suffix('.d')),'-c',str(source),'-o',str(obj)]
-        stamp=hashlib.sha256((digest.hexdigest()+json.dumps(command)).encode()).hexdigest()
+        if 'HALO_N3DS_CHECKPOINT_BUILD' in checkpoint_units.get(entry['source'],''):
+            command.append(f'-DHALO_N3DS_CHECKPOINT_BUILD=0x{build_id:08x}u')
+        listing=obj.with_suffix('.d')
+        command+=['-MD','-MF',str(obj.with_suffix('.d')),'-c',str(source),'-o',str(obj)]
+        stamp=stamp_of(command,listing)
         old=cache.get(entry['source'],{})
-        if old.get('stamp')!=stamp or not obj.exists() or old.get('sha256')!=sha(obj):
+        if not stamp or old.get('stamp')!=stamp or not obj.exists() or old.get('sha256')!=sha(obj):
             run(command,out,'compile/'+entry['source'])
+            stamp=stamp_of(command,listing)
         return entry,obj,command,{'stamp':stamp,'sha256':sha(obj)}
 
     # (every unit compiled before the failures are reported, all of them)

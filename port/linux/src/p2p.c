@@ -36,6 +36,25 @@ link games as if they were on one LAN, without a server of this project's.
   its header (the sender and the packet's number, the nonce) authenticated
   too, and a packet already received, or from further back than the last
   64, is dropped.
+- A machine with a global IPv6 address also has an IPv6 socket for the
+  tunnel, on the same port (network.ipv6), and offers that address too: in
+  its signalling messages as one of the names of its WebRTC
+  (p2p_signal.c's put_addresses), which a native build's never had, so
+  older builds read the messages as they did and leave it. IPv6 has no NAT:
+  two machines behind carrier NATs that let no IPv4 connection through
+  usually reach each other over it, as both send at once and their routers'
+  firewalls take the other's packets as answers. Whichever address answers
+  first carries the tunnel; the packets are the same on either. The socket
+  is bound to the address offered (tunnel6_update), so it stays the source
+  when the system prefers a newer privacy address, and the peer's router
+  keeps taking its packets; it moves to the newest once no peer uses it, or
+  at once when the machine lost it. A packet longer than IPv6's least path
+  (1280 bytes) goes in two (_packet_part): routers do not split IPv6, and many
+  firewalls drop what a machine split itself. Only builds with IPv6 reach
+  each other over it, so no older build is sent one.
+- A connected peer not heard for a while (FAILOVER_SILENCE) is pinged at
+  every address it gave, as while punching: when its path went (IPv6 lost,
+  a NAT's mapping gone), one still open takes over (peer_heard).
 - Each peer gets a virtual address in 100.64.0.0/10, which the game sees
   (XNetXnAddrToInAddr maps the peer's XNADDR to it). The game's datagrams
   to a peer go onto the tunnel from xnet.c at once (p2p_send_datagram);
@@ -65,6 +84,7 @@ only look up and create stand-ins.
 #include "posix.h"
 #include "server_master.h"
 #include "port_config.h"
+#include "network_gate.h"
 #include "p2p_internal.h"
 #include "p2p_probe.h"
 #include "p2p_host_port.h"
@@ -83,6 +103,7 @@ only look up and create stand-ins.
 #include <string.h>
 #ifdef HALO_GAME_BROWSER
 #include "browser.h"
+#include "social.h"
 #endif
 
 enum
@@ -95,6 +116,15 @@ enum
 	datagram (WSAStartup's iMaxUdpDg) with its ports */
 	MAXIMUM_INNER_SIZE = 1400,
 	MAXIMUM_PACKET_SIZE = TUNNEL_HEADER_SIZE + MAXIMUM_INNER_SIZE + P2P_TAG_SIZE,
+	/* the most plaintext a packet over IPv6 carries whole: what fits IPv6's
+	least MTU (1280) with its header (40) and UDP's (8); more goes in two
+	parts (_packet_part), each its id (2 bytes) and which it is (1) */
+	IPV6_MAXIMUM_INNER_SIZE = 1280 - 40 - 8 - TUNNEL_HEADER_SIZE - P2P_TAG_SIZE,
+	PART_HEADER_SIZE = 4,
+	MAXIMUM_PART_SIZE = (MAXIMUM_INNER_SIZE + 1) / 2,
+	/* the packets in parts a peer has under way at once, and for how long */
+	MAXIMUM_PEER_PARTS = 2,
+	PART_TIMEOUT = 2000,
 	/* the packets received out of order that are still taken */
 	REPLAY_WINDOW = 64,
 
@@ -141,6 +171,11 @@ enum
 	sending from ever new ports has a few a second, not one a datagram */
 	PROXY_REPLACE_TIME = 1000,
 	MAXIMUM_STUN_SERVERS = 4,
+	/* the rounds of pings to a peer's addresses before one answers: the
+	first PUNCH_FAST_ROUNDS each PUNCH_INTERVAL, then further apart (the
+	addresses are anyone's who has the invite to give) */
+	PUNCH_FAST_ROUNDS = 10,
+	MAXIMUM_PUNCH_ROUNDS = 20,
 #ifndef P2P_JOINER_ONLY
 	STREAM_BUFFER_SIZE = 16384,
 #else
@@ -157,6 +192,11 @@ enum
 	LOOP_INTERVAL = 10,
 	PUNCH_INTERVAL = 200,
 	PING_INTERVAL = 1000,
+	/* a connected peer not heard for this long is pinged at all its
+	addresses (update_peers), once each PING_INTERVAL */
+	FAILOVER_SILENCE = 3000,
+	/* how often the IPv6 socket's address is looked at (tunnel6_update) */
+	IPV6_CHECK_INTERVAL = 5000,
 	ENDPOINT_SWITCH_TIME = 3000,
 	PEER_TIMEOUT = 20000,
 	PUNCH_TIMEOUT = 30000,
@@ -167,6 +207,10 @@ enum
 	round trip timed over this many pings, and given up after this long */
 	PROBE_PINGS = 3,
 	PROBE_TIMEOUT = 15000,
+	/* a host's failed join is told of only if its request was still
+	repeated this long after it was answered (update_peers): a probe makes
+	the same request, and gives up after PROBE_TIMEOUT */
+	FAILED_JOIN_ASKED = PROBE_TIMEOUT + 5000,
 	STREAM_LINGER_TIME = 10000,
 	PROXY_IDLE_TIME = 60000,
 	STUN_RETRY_INTERVAL = 500,
@@ -198,6 +242,9 @@ enum
 	_packet_datagram,
 	_packet_stream,
 	_packet_bye,
+	/* half of a packet too long for IPv6's least path: its id, 0 or 1, and
+	its bytes (over IPv6 alone, which only builds that have this reach) */
+	_packet_part,
 };
 
 /* the messages of a stream, inside KCP */
@@ -249,9 +296,26 @@ struct peer
 	short proxies[MAXIMUM_PEER_PROXIES];
 	int proxy_count;
 	unsigned long offered_time;
+	/* when its request was last repeated (p2p_peer_reoffered; 0: never) */
+	unsigned long asked_time;
 	unsigned long heard_time;
 	unsigned long endpoint_heard_time;
 	unsigned long sent_time;
+	/* when its addresses were last pinged for its silence (update_peers) */
+	unsigned long failover_time;
+	/* packets in parts: the last id sent, and those arriving */
+	unsigned short part_id;
+	struct
+	{
+		int used;
+		unsigned short id;
+		unsigned char have;
+		unsigned short sizes[2];
+		unsigned char bytes[2][MAXIMUM_PART_SIZE];
+		unsigned long time;
+	} parts[MAXIMUM_PEER_PARTS];
+	/* the rounds of pings sent to its addresses (MAXIMUM_PUNCH_ROUNDS) */
+	int punch_rounds;
 	unsigned long round_trip;
 	/* the pings answered, and the shortest round trip of them */
 	int pongs;
@@ -333,6 +397,8 @@ struct stream
 	int remote_closed;
 	unsigned long created_time;
 	unsigned long closed_time;
+	/* (KCP has messages from this pass that its tick has not sent yet) */
+	int written;
 	unsigned char pending[STREAM_BUFFER_SIZE];
 	int pending_size;
 };
@@ -384,6 +450,13 @@ static struct
 	int tunnel_socket;
 	unsigned short tunnel_port;
 	int handoff_socket;
+	/* the tunnel's IPv6 socket, or -1 (none: no global IPv6 address, or
+	network.ipv6 off), bound to tunnel6_address; when that was last looked at */
+	int ipv6_allowed;
+	int tunnel6_socket;
+	unsigned short tunnel6_port;
+	unsigned char tunnel6_address[16];
+	unsigned long tunnel6_time;
 
 	struct peer peers[P2P_MAXIMUM_PEERS];
 	struct retired_session retired[MAXIMUM_RETIRED_SESSIONS];
@@ -391,8 +464,14 @@ static struct
 	struct proxy proxies[MAXIMUM_PROXIES];
 	struct listener listeners[MAXIMUM_LISTENERS];
 	struct stream streams[MAXIMUM_STREAMS];
-	/* recently finished streams, whose late packets are ignored */
-	IUINT32 finished[16];
+	/* recently finished streams, whose late packets are ignored: each with
+	its peer, as another's stream may have the same number (every browser's
+	first was 2 or 3 until 2026-12-25) */
+	struct
+	{
+		IUINT32 conversation;
+		unsigned char identifier[P2P_IDENTIFIER_SIZE];
+	} finished[16];
 	int finished_next;
 	struct closed_port closed[MAXIMUM_CLOSED_PORTS];
 	int closed_next;
@@ -479,6 +558,15 @@ static struct
 	addresses came), and the tunnel then could not reach it */
 	int join_host_answered;
 	int join_punch_failed;
+	/* hosting: players whose join this host answered, and whose tunnel
+	never got through (p2p_take_failed_joins) */
+	int failed_joins;
+	/* the invite joined is a public game's, without a password: a listing's
+	(the game list's, the server browser's open one) or Discord's Join. A
+	player in the game shares it on Discord too: the host makes a new one
+	when its game goes private or takes a password, so it never opens one
+	that is not public */
+	int join_public;
 	/* a locked invite (a game with a password) waiting for its password
 	(p2p_locked_invite_unlock): its host's key hash, door and check */
 	int locked_waiting;
@@ -515,7 +603,10 @@ static struct
 	which the host's status needs to say "forward it" */
 	int host_port_wanted;
 	int port_fixed;
-} p2p = { 0, 0, -1, 0, -1, .hosting_socket = -1 };
+/* (all zero, so that it is in .bss and not written into an executable:
+112 KB on the console. Its sockets are none, -1, from p2p_initialize on;
+nothing reads them before, as nothing runs until then) */
+} p2p;
 
 /* the router's answer to UPnP, as the host's status says it */
 enum
@@ -607,13 +698,20 @@ void p2p_register_url_scheme(const char *scheme, const char *description)
 	(void)scheme;
 	(void)description;
 #else
+	int result;
+
 	if (config_real("debug.exit_after") > 0.0 || config_boolean("debug.hidden_window") ||
 		config_boolean("debug.null_renderer"))
 		return;
 	/* it may run a program and wait for it */
 	pthread_mutex_unlock(&p2p_lock);
-	posix_register_url_scheme(scheme, description);
+	result = posix_register_url_scheme(scheme, description);
 	pthread_mutex_lock(&p2p_lock);
+	if (result < 0)
+	{
+		platform_log("Internet play: another program opens %s:// links; it is left as it is (party and game "
+			"links open that program)", scheme);
+	}
 #endif
 }
 
@@ -671,8 +769,46 @@ static void make_address(struct sockaddr_in *address, unsigned long ip, unsigned
 	address->sin_addr.s_addr = ip;
 }
 
+void p2p_candidate_ipv4(struct p2p_candidate *candidate, unsigned long address, unsigned short port)
+{
+	memset(candidate, 0, sizeof(*candidate));
+	candidate->address = address;
+	candidate->port = port;
+}
+
+void p2p_candidate_ipv6(struct p2p_candidate *candidate, const unsigned char *address, unsigned short port)
+{
+	memset(candidate, 0, sizeof(*candidate));
+	candidate->ipv6 = 1;
+	memcpy(candidate->address6, address, 16);
+	candidate->port = port;
+}
+
+int p2p_candidate_equal(const struct p2p_candidate *a, const struct p2p_candidate *b)
+{
+	if (a->ipv6 != b->ipv6 || a->port != b->port)
+		return 0;
+	return a->ipv6 ? !memcmp(a->address6, b->address6, 16) : a->address == b->address;
+}
+
+/* a candidate as the log may show it (log_address.h; port, this fork: an
+IPv4 one as a peer's, log_address_ipv4_peer: it logs peers' alone) */
+static const char *log_candidate(const struct p2p_candidate *candidate, char *text, int size)
+{
+	unsigned char port[2];
+
+	if (!candidate->ipv6)
+		return log_address_ipv4_peer(candidate->address, candidate->port, text, size);
+	memcpy(port, &candidate->port, 2);
+	return log_address(candidate->address6, 16, port[0] << 8 | port[1], text, size);
+}
+
+/* (open_socket's last failure, as posix_socket_last_error had it before the
+socket was closed: why a port could not be had, for the log) */
+static int open_socket_error;
+
 /* a UDP or TCP socket bound to ip:port (0 for any), not blocking; its port
-through bound_port; -1 on failure */
+through bound_port; -1 on failure (why: open_socket_error) */
 static int open_socket(int type, unsigned long ip, unsigned short port, unsigned short *bound_port)
 {
 	struct sockaddr_in address;
@@ -680,7 +816,10 @@ static int open_socket(int type, unsigned long ip, unsigned short port, unsigned
 	int result = posix_socket(AF_INET, type, 0);
 
 	if (result < 0)
+	{
+		open_socket_error = posix_socket_last_error();
 		return -1;
+	}
 	make_address(&address, ip, port);
 #if defined(HALO_3DS) || defined(HALO_N3DS)
 	/* port: the 3DS's socket service refuses a bind to port 0 (EINVAL, on
@@ -713,6 +852,7 @@ static int open_socket(int type, unsigned long ip, unsigned short port, unsigned
 		posix_socket_getsockname(result, &address, &length) < 0 ||
 		posix_socket_set_nonblocking(result, 1) < 0)
 	{
+		open_socket_error = posix_socket_last_error();
 		posix_socket_close(result);
 		return -1;
 	}
@@ -722,6 +862,16 @@ static int open_socket(int type, unsigned long ip, unsigned short port, unsigned
 	if (bound_port)
 		*bound_port = address.sin_port;
 	return result;
+}
+
+/* why a chosen port could not be opened (open_socket_error), for the log */
+static const char *port_refused_reason(int error)
+{
+	if (error == WSAEACCES)
+		return "the system doesn't allow it; Linux keeps ports under 1024 for administrators";
+	if (error == WSAEADDRINUSE)
+		return "another program, or another copy of the game, uses it";
+	return "the system refused it";
 }
 
 static int would_block(void)
@@ -857,7 +1007,7 @@ static struct peer *find_peer_by_address(unsigned long address)
 
 /* ---------- this machine's hardware id */
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(HALO_IOS))
 /* win32_p2p.c's: the SMBIOS system UUID, else the registry's MachineGuid;
 posix_net.c's on macOS: the hardware UUID */
 int posix_hardware_id_source(char *text, int size);
@@ -866,10 +1016,11 @@ int posix_hardware_id_source(char *text, int size);
 /* what this machine is known by, as text (none: 0): Windows' SMBIOS UUID or
 MachineGuid (win32_p2p.c); the Mac's hardware UUID (posix_net.c); Linux's
 /etc/machine-id; Android's ANDROID_ID, which only the app's Java can read
-and puts in hardware_id.txt (LauncherActivity.java) */
+and puts in hardware_id.txt (LauncherActivity.java), and iOS's vendor
+identifier, which the iOS port's entry point puts there */
 static int hardware_id_source(char *text, int size)
 {
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(HALO_IOS))
 	return posix_hardware_id_source(text, size);
 #else
 	static const char *const linux_paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
@@ -991,20 +1142,170 @@ void p2p_discord_identity(char *id, int id_size, char *name, int name_size)
 	pthread_mutex_unlock(&p2p_lock);
 }
 
+/* the address a peer's packets come from (else the first it offered), or
+NULL */
+static const struct p2p_candidate *peer_real_candidate(const struct peer *peer)
+{
+	if (peer->endpoint.address || peer->endpoint.ipv6)
+		return &peer->endpoint;
+	return peer->candidate_count > 0 ? &peer->candidates[0] : NULL;
+}
+
 unsigned long p2p_peer_endpoint_address(unsigned long virtual_address)
 {
 	struct peer *peer;
+	const struct p2p_candidate *real;
 	unsigned long address = 0;
 
 	if (!p2p.running)
 		return 0;
 	pthread_mutex_lock(&p2p_lock);
 	peer = find_peer_by_address(virtual_address);
-	if (peer)
-		address = peer->endpoint.address ? peer->endpoint.address :
-			(peer->candidate_count > 0 ? peer->candidates[0].address : 0);
+	real = peer ? peer_real_candidate(peer) : NULL;
+	if (real && real->ipv6)
+	{
+		/* (a household has a /64 at least, and picks its addresses in it at
+		will: 240.0.0.0/4 and 28 bits of the prefix's hash) */
+		unsigned char digest[P2P_SHA256_SIZE];
+
+		p2p_sha256(real->address6, 8, digest);
+		address = network_long(0xF0000000 | ((unsigned long)digest[0] & 0x0F) << 24 |
+			(unsigned long)digest[1] << 16 | (unsigned long)digest[2] << 8 | digest[3]);
+	}
+	else if (real)
+		address = real->address;
 	pthread_mutex_unlock(&p2p_lock);
 	return address;
+}
+
+/* an IPv6 address's /64 as RFC 5952 writes it: "2001:db8:b::/64" (its
+groups, but the zero ones the end's run of zeros takes) */
+static void prefix_text(const unsigned char *bytes, char *text, int size)
+{
+	int groups = 4;
+	int length = 0;
+	int index;
+
+	while (groups > 0 && !bytes[2 * groups - 2] && !bytes[2 * groups - 1])
+		groups--;
+	text[0] = 0;
+	for (index = 0; index < groups && length < size; index++)
+	{
+		length += snprintf(text + length, (size_t)(size - length), "%s%x", index ? ":" : "",
+			bytes[2 * index] << 8 | bytes[2 * index + 1]);
+	}
+	if (length < size)
+		snprintf(text + length, (size_t)(size - length), "::/64");
+}
+
+/* the 16 bytes of an IPv6 address written as text (hexadecimal groups, one
+"::"; no IPv4 part): nonzero if it is one */
+static int parse_ipv6(const char *text, int length, unsigned char *bytes)
+{
+	unsigned short groups[8];
+	int count = 0;
+	int gap = -1;
+	int index = 0;
+
+	if (length >= 2 && text[0] == ':' && text[1] == ':')
+	{
+		gap = 0;
+		index = 2;
+	}
+	else if (length >= 1 && text[0] == ':')
+		return 0;
+	while (index < length)
+	{
+		unsigned int value = 0;
+		int digits = 0;
+
+		while (index < length && digits < 5)
+		{
+			char digit = text[index];
+			int nibble = digit >= '0' && digit <= '9' ? digit - '0' : digit >= 'a' && digit <= 'f' ?
+				digit - 'a' + 10 : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10 : -1;
+
+			if (nibble < 0)
+				break;
+			value = value << 4 | (unsigned int)nibble;
+			digits++;
+			index++;
+		}
+		if (!digits || digits > 4 || count == 8)
+			return 0;
+		groups[count++] = (unsigned short)value;
+		if (index == length)
+			break;
+		if (text[index] != ':')
+			return 0;
+		index++;
+		if (index < length && text[index] == ':')
+		{
+			if (gap >= 0)
+				return 0;
+			gap = count;
+			index++;
+			if (index == length)
+				break;
+		}
+		else if (index == length)
+			return 0;
+	}
+	if (gap < 0 ? count != 8 : count > 7)
+		return 0;
+	memset(bytes, 0, 16);
+	for (index = 0; index < count; index++)
+	{
+		int at = gap >= 0 && index >= gap ? 8 - count + index : index;
+
+		bytes[2 * at] = (unsigned char)(groups[index] >> 8);
+		bytes[2 * at + 1] = (unsigned char)groups[index];
+	}
+	return 1;
+}
+
+int p2p_address_text_normal(const char *text, int length, char *normal, int size)
+{
+	unsigned char bytes[16];
+	const char *slash = memchr(text, '/', (size_t)length);
+	int address_length = slash ? (int)(slash - text) : length;
+
+	if (size <= 0 || !memchr(text, ':', (size_t)length))
+		return 0;
+	/* (a /64, or an address in it) */
+	if (slash && !(length - address_length == 3 && slash[1] == '6' && slash[2] == '4'))
+		return 0;
+	if (!parse_ipv6(text, address_length, bytes))
+		return 0;
+	prefix_text(bytes, normal, size);
+	return 1;
+}
+
+int p2p_peer_endpoint_text(unsigned long virtual_address, char *text, int size)
+{
+	struct peer *peer;
+	const struct p2p_candidate *real;
+	int found = 0;
+
+	if (!p2p.running || size <= 0)
+		return 0;
+	pthread_mutex_lock(&p2p_lock);
+	peer = find_peer_by_address(virtual_address);
+	real = peer ? peer_real_candidate(peer) : NULL;
+	if (real && real->ipv6)
+	{
+		prefix_text(real->address6, text, size);
+		found = 1;
+	}
+	else if (real && real->address)
+	{
+		const unsigned char *bytes = (const unsigned char *)&real->address;
+
+		snprintf(text, (size_t)size, "%u.%u.%u.%u", bytes[0], bytes[1], bytes[2], bytes[3]);
+		found = 1;
+	}
+	pthread_mutex_unlock(&p2p_lock);
+	return found;
 }
 
 static int is_virtual_address(unsigned long address)
@@ -1079,6 +1380,22 @@ static void peer_send_to(struct peer *peer, const struct p2p_candidate *to, cons
 
 	if ((p2p.tunnel_socket < 0 && peer->connection < 0) || size > MAXIMUM_INNER_SIZE)
 		return;
+	if (to->ipv6 && peer->connection < 0 && size > IPV6_MAXIMUM_INNER_SIZE)
+	{
+		unsigned char part[PART_HEADER_SIZE + MAXIMUM_PART_SIZE];
+		int first = (size + 1) / 2;
+
+		part[0] = _packet_part;
+		peer->part_id++;
+		memcpy(part + 1, &peer->part_id, 2);
+		part[3] = 0;
+		memcpy(part + PART_HEADER_SIZE, inner, (size_t)first);
+		peer_send_to(peer, to, part, PART_HEADER_SIZE + first);
+		part[3] = 1;
+		memcpy(part + PART_HEADER_SIZE, inner + first, (size_t)(size - first));
+		peer_send_to(peer, to, part, PART_HEADER_SIZE + size - first);
+		return;
+	}
 	/* the header, authenticated with the rest */
 	counter = ++peer->send_counter;
 	packet[0] = TUNNEL_MAGIC;
@@ -1094,6 +1411,14 @@ static void peer_send_to(struct peer *peer, const struct p2p_candidate *to, cons
 		p2p_webrtc_send(peer->connection, packet, TUNNEL_HEADER_SIZE + sealed);
 		return;
 	}
+	if (to->ipv6)
+	{
+		if (p2p.tunnel6_socket >= 0)
+			posix_socket_sendto6(p2p.tunnel6_socket, packet, TUNNEL_HEADER_SIZE + sealed, to->address6, to->port);
+		return;
+	}
+	if (p2p.tunnel_socket < 0)
+		return;
 	make_address(&address, to->address, to->port);
 	posix_socket_sendto(p2p.tunnel_socket, packet, TUNNEL_HEADER_SIZE + sealed, 0, &address, sizeof(address));
 }
@@ -1209,18 +1534,81 @@ static void drop_peer(struct peer *peer, const char *reason)
 		p2p_signal_join(p2p.join_host_hash, p2p.join_token);
 }
 
-/* whether an offered address could be a machine's: not 0.0.0.0/8,
-multicast, reserved or broadcast (224.0.0.0 up), nor port 0. Loopback and
-LAN addresses stay: two copies on one machine or network use them */
+/* whether an offered address could be a machine's: an IPv4 one not in
+0.0.0.0/8, multicast, reserved or broadcast (224.0.0.0 up); an IPv6 one
+not unspecified, multicast, link-local (which needs an interface) nor an
+IPv4 one written as IPv6; and not port 0. Loopback and LAN addresses stay:
+two copies on one machine or network use them */
 static int candidate_usable(const struct p2p_candidate *candidate)
 {
-	unsigned long first = network_long(candidate->address) >> 24;
+	if (candidate->port == 0)
+		return 0;
+	if (candidate->ipv6)
+	{
+		static const unsigned char zero[12] = { 0 };
+		const unsigned char *bytes = candidate->address6;
 
-	return first != 0 && first < 224 && candidate->port != 0;
+		if (bytes[0] == 0xFF || (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80))
+			return 0;
+		/* ::/96 but for ::1, and ::ffff:0:0/96 */
+		if (!memcmp(bytes, zero, 10) && bytes[10] == bytes[11] && (bytes[10] == 0 || bytes[10] == 0xFF))
+			return !memcmp(bytes, zero, 12) && !bytes[12] && !bytes[13] && !bytes[14] && bytes[15] == 1;
+		return 1;
+	}
+	{
+		unsigned long first = network_long(candidate->address) >> 24;
+
+		return first != 0 && first < 224;
+	}
+}
+
+/* whether an address is one inside a network, not on the internet:
+loopback, private (RFC 1918), shared (RFC 6598) or link-local */
+static int address_inside(unsigned long address)
+{
+	unsigned long host = network_long(address);
+
+	return (host >> 24) == 127 || (host >> 24) == 10 || (host >> 20) == 0xAC1 || (host >> 16) == 0xC0A8 ||
+		(host >> 22) == (0x64400000UL >> 22) || (host >> 16) == 0xA9FE;
+}
+
+static int own_public_address(unsigned long address);
+static int public_address_known(void);
+
+/* whether a peer that gave these addresses (and those it gave before) is
+behind this machine's public address, or knows no public address of its
+own (it gave none outside a network, as p2p_local_candidates does then),
+or no public address is known here: then the addresses inside its network
+are worth reaching */
+static int peer_on_this_network(const struct peer *peer, const struct p2p_candidate *candidates, int count)
+{
+	int outside = 0;
+	int index;
+
+	if (!public_address_known())
+		return 1;
+	for (index = 0; index < count; index++)
+		outside |= candidate_usable(&candidates[index]) && !address_inside(candidates[index].address);
+	for (index = 0; index < peer->candidate_count; index++)
+		outside |= !address_inside(peer->candidates[index].address);
+	if (!outside)
+		return 1;
+	for (index = 0; index < count; index++)
+	{
+		if (own_public_address(candidates[index].address))
+			return 1;
+	}
+	for (index = 0; index < peer->candidate_count; index++)
+	{
+		if (own_public_address(peer->candidates[index].address))
+			return 1;
+	}
+	return 0;
 }
 
 static void add_candidates(struct peer *peer, const struct p2p_candidate *candidates, int count)
 {
+	int same_network = peer_on_this_network(peer, candidates, count);
 	int index;
 
 	for (index = 0; index < count; index++)
@@ -1229,10 +1617,13 @@ static void add_candidates(struct peer *peer, const struct p2p_candidate *candid
 
 		if (!candidate_usable(&candidates[index]))
 			continue;
+		/* (an address inside a network is another network's to anyone
+		else: it is not reached) */
+		if (!same_network && address_inside(candidates[index].address))
+			continue;
 		for (known = 0; known < peer->candidate_count; known++)
 		{
-			if (peer->candidates[known].address == candidates[index].address &&
-				peer->candidates[known].port == candidates[index].port)
+			if (p2p_candidate_equal(&peer->candidates[known], &candidates[index]))
 				break;
 		}
 		if (known < peer->candidate_count)
@@ -1241,6 +1632,9 @@ static void add_candidates(struct peer *peer, const struct p2p_candidate *candid
 			peer->candidates[peer->candidate_count++] = candidates[index];
 		else
 			peer->candidates[P2P_MAXIMUM_CANDIDATES - 1] = candidates[index];
+		/* (a new address, a late UPnP one say, gets the fast rounds too) */
+		peer->punch_rounds = 0;
+		peer->sent_time = 0;
 	}
 }
 
@@ -1363,6 +1757,7 @@ int p2p_peer_reoffered(const unsigned char *peer_identifier, const unsigned char
 
 	if (!peer || memcmp(peer->secret, secret, P2P_SHA256_SIZE))
 		return 0;
+	peer->asked_time = p2p_now();
 	add_candidates(peer, candidates, count);
 	if (count || webrtc->ufrag[0])
 	{
@@ -1406,12 +1801,25 @@ static void packet_received(struct peer *peer, unsigned long long counter)
 	peer->receive_window |= 1ULL << (peer->receive_highest - counter);
 }
 
+/* how long after the last round of pings to a peer's addresses the next
+goes: PUNCH_INTERVAL for the first rounds, while the other side starts
+its own (each side's pings open its router to the other's), then a
+second, two and four */
+static unsigned long punch_interval(const struct peer *peer)
+{
+	int slower = peer->punch_rounds - PUNCH_FAST_ROUNDS;
+
+	if (slower < 0)
+		return PUNCH_INTERVAL;
+	return 1000UL << (slower < 2 ? slower : 2);
+}
+
 /* newest: the packet is the highest numbered yet (a replayed or delayed one
 does not move the peer's endpoint) */
-static void peer_heard(struct peer *peer, unsigned long address, unsigned short port, int newest)
+static void peer_heard(struct peer *peer, const struct p2p_candidate *from, int newest)
 {
 	unsigned long now = p2p_now();
-	int same = peer->endpoint.address == address && peer->endpoint.port == port;
+	int same = p2p_candidate_equal(&peer->endpoint, from);
 
 	peer->heard_time = now;
 	if (!peer->connected)
@@ -1419,13 +1827,12 @@ static void peer_heard(struct peer *peer, unsigned long address, unsigned short 
 		char text[LOG_ADDRESS_SIZE];
 
 		peer->connected = 1;
-		peer->endpoint.address = address;
-		peer->endpoint.port = port;
+		peer->endpoint = *from;
 		peer->endpoint_heard_time = now;
 		if (peer->probe)
 			return;
 		platform_log("Internet play: connected to %s %s at %s", peer->is_host && !peer->is_player ? "host" : "player",
-			peer->name, log_address_ipv4(address, port, text, sizeof(text)));
+			peer->name, log_candidate(from, text, sizeof(text)));
 		if (peer->is_host && !peer->is_player)
 		{
 			if (p2p.joining && !memcmp(p2p.join_host, peer->identifier, P2P_IDENTIFIER_SIZE))
@@ -1443,8 +1850,7 @@ static void peer_heard(struct peer *peer, unsigned long address, unsigned short 
 	else if (newest && elapsed(peer->endpoint_heard_time, ENDPOINT_SWITCH_TIME))
 	{
 		/* its address changed (a NAT's mapping, or a better path) */
-		peer->endpoint.address = address;
-		peer->endpoint.port = port;
+		peer->endpoint = *from;
 		peer->endpoint_heard_time = now;
 	}
 }
@@ -1462,32 +1868,65 @@ static void update_peers(void)
 		if (peer->connected)
 		{
 			if (elapsed(peer->heard_time, PEER_TIMEOUT))
+			{
 				drop_peer(peer, "lost the connection");
-			else if (elapsed(peer->sent_time, PING_INTERVAL))
+				continue;
+			}
+			if (elapsed(peer->sent_time, PING_INTERVAL))
 			{
 				peer_ping(peer, &peer->endpoint);
 				peer->sent_time = p2p_now();
 			}
+			/* (silent: its path may be gone, the game's traffic still going
+			to it. Every other address it gave, as while punching; one that
+			answers becomes its endpoint) */
+			if (peer->connection < 0 && elapsed(peer->heard_time, FAILOVER_SILENCE) &&
+				elapsed(peer->failover_time, PING_INTERVAL))
+			{
+				int candidate;
+
+				for (candidate = 0; candidate < peer->candidate_count; candidate++)
+				{
+					if (!p2p_candidate_equal(&peer->candidates[candidate], &peer->endpoint))
+						peer_ping(peer, &peer->candidates[candidate]);
+				}
+				peer->failover_time = p2p_now();
+			}
 		}
 		else if (elapsed(peer->offered_time, PUNCH_TIMEOUT))
 		{
-			drop_peer(peer, "could not connect (both networks' NATs may be too strict for a direct "
-				"connection; forwarding network.tunnel_port on one router helps, as UPnP does where the "
-				"router allows it: network.allow_upnp)");
+			/* (a player's: a join this host answered. This fork's and
+			OpenCE's server browsers time their pings with the same request
+			(p2p_probe_start), which nothing in it tells from a join's: only
+			one repeated for longer than a probe lasts is a player's) */
+			if (!peer->is_host && p2p.hosting && peer->asked_time &&
+				peer->asked_time - peer->offered_time > FAILED_JOIN_ASKED)
+			{
+				p2p.failed_joins++;
+			}
+			drop_peer(peer, "could not connect (a strict NAT on this side, the other or both; "
+				"network.allow_upnp, or network.tunnel_port forwarded on either router, can help)");
 		}
-		else if (elapsed(peer->sent_time, PUNCH_INTERVAL))
+		/* (port, this fork: a browser's pings go over its WebRTC connection
+		each PUNCH_INTERVAL, as before; the UDP addresses' rounds are
+		ChupathingyCE's, fewer and further apart) */
+		else if (peer->connection >= 0 ? elapsed(peer->sent_time, PUNCH_INTERVAL) :
+			peer->punch_rounds < MAXIMUM_PUNCH_ROUNDS && elapsed(peer->sent_time, punch_interval(peer)))
 		{
 			int candidate;
 
 			/* (every address it gave, until a packet sealed by it arrives
 			from one: then only that one, above. The addresses are anyone's
 			who has the invite to give, so they are sent to no longer than
-			this. A browser's go over its WebRTC connection, once it is open) */
+			this, and a few times in all. A browser's go over its WebRTC
+			connection, once it is open) */
 			if (peer->connection >= 0)
 				peer_ping(peer, &peer->endpoint);
 			for (candidate = 0; candidate < peer->candidate_count && peer->connection < 0; candidate++)
 				peer_ping(peer, &peer->candidates[candidate]);
 			peer->sent_time = p2p_now();
+			if (peer->connection < 0)
+				peer->punch_rounds++;
 		}
 	}
 }
@@ -1608,12 +2047,18 @@ static void public_address_update(void)
 	address = p2p_resolve(host);
 	if (!address)
 	{
-		platform_log("Internet play: cannot look up network.public_address %s", host);
+		{
+			/* (a host name of this machine's own leads to it: a tag, as
+			log_address_name writes it) */
+			char tag[LOG_ADDRESS_SIZE];
+
+			platform_log("Internet play: cannot look up network.public_address %s",
+				log_address_name(host, tag, sizeof(tag)));
+		}
 		p2p.has_public = 0;
 		return;
 	}
-	p2p.public_candidate.address = address;
-	p2p.public_candidate.port = port ? network_short((unsigned short)port) : p2p.tunnel_port;
+	p2p_candidate_ipv4(&p2p.public_candidate, address, port ? network_short((unsigned short)port) : p2p.tunnel_port);
 	if (!p2p.has_public || !p2p.public_logged)
 	{
 		char text[64];
@@ -1688,19 +2133,19 @@ static void stun_update(void)
 	}
 }
 
-static void stun_received(const unsigned char *packet, int size, const struct sockaddr_in *from)
+static void stun_received(const unsigned char *packet, int size, const struct p2p_candidate *from)
 {
 	int index;
 	int offset;
 
-	if (size < 20 || packet[0] != 0x01 || packet[1] != 0x01)
+	if (size < 20 || packet[0] != 0x01 || packet[1] != 0x01 || from->ipv6)
 		return;
 	/* the answer of a server asked, from it */
 	for (index = 0; index < p2p.stun_count; index++)
 	{
 		struct stun_server const *server = &p2p.stun[index];
 
-		if (server->address && server->address == from->sin_addr.s_addr && server->port == from->sin_port &&
+		if (server->address && server->address == from->address && server->port == from->port &&
 			!memcmp(packet + 8, server->transaction, 12))
 		{
 			break;
@@ -1764,20 +2209,160 @@ static void stun_received(const unsigned char *packet, int size, const struct so
 	}
 }
 
-int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count)
+/* whether an IPv6 address is one the internet reaches: a global one
+(2000::/3), not a tunnel's of IPv4 (Teredo's 2001::/32 and 6to4's
+2002::/16, whose relays mostly are gone) */
+static int ipv6_global(const unsigned char *address)
+{
+	return (address[0] & 0xE0) == 0x20 && !(address[0] == 0x20 && address[1] == 0x01 && !address[2] && !address[3]) &&
+		!(address[0] == 0x20 && address[1] == 0x02);
+}
+
+/* this machine's IPv6 address the tunnel's IPv6 socket is reached at (its
+own, tunnel6_update); nonzero if it has one */
+static int local_ipv6_candidate(struct p2p_candidate *candidate)
+{
+	if (p2p.tunnel6_socket < 0)
+		return 0;
+	p2p_candidate_ipv6(candidate, p2p.tunnel6_address, p2p.tunnel6_port);
+	return 1;
+}
+
+static void close_socket(int *socket);
+
+/* whether a peer is reached, or being reached, over IPv6 (the socket's
+address is what it was given), or a join under way offered it */
+static int ipv6_in_use(void)
+{
+	int index;
+
+	if (p2p.joining)
+		return 1;
+	for (index = 0; index < P2P_MAXIMUM_PEERS; index++)
+	{
+		const struct peer *peer = &p2p.peers[index];
+		int candidate;
+
+		if (!peer->used)
+			continue;
+		if (peer->connected ? peer->endpoint.ipv6 : 0)
+			return 1;
+		for (candidate = 0; candidate < peer->candidate_count && !peer->connected; candidate++)
+		{
+			if (peer->candidates[candidate].ipv6)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* the IPv6 socket, on the machine's preferred global address: kept on the
+one it has while the machine still has it and a peer uses it (a privacy
+address, deprecated, lasts days), else moved to the newest (or closed, with
+none). Under the lock, on the p2p thread or before it starts */
+static void tunnel6_update(void)
+{
+	unsigned char preferred[16];
+	int has_preferred;
+	char text[LOG_ADDRESS_SIZE];
+	struct p2p_candidate shown;
+
+	if (!p2p.ipv6_allowed)
+		return;
+	p2p.tunnel6_time = p2p_now();
+	has_preferred = posix_local_ipv6_address(preferred) && ipv6_global(preferred);
+	if (p2p.tunnel6_socket >= 0)
+	{
+		int present = posix_ipv6_address_present(p2p.tunnel6_address);
+
+		if (present && (!has_preferred || !memcmp(preferred, p2p.tunnel6_address, 16) || ipv6_in_use()))
+			return;
+		p2p_candidate_ipv6(&shown, p2p.tunnel6_address, p2p.tunnel6_port);
+		platform_log("Internet play: IPv6 leaves %s (%s)", log_candidate(&shown, text, sizeof(text)),
+			present ? "a newer address is preferred" : "the machine no longer has it");
+		close_socket(&p2p.tunnel6_socket);
+	}
+	if (!has_preferred)
+		return;
+	/* (its port the IPv4 socket's if it is free, so that one firewall rule,
+	or forwarded port, is for both) */
+	p2p.tunnel6_socket = posix_socket_udp6(preferred, p2p.tunnel_port, &p2p.tunnel6_port);
+	if (p2p.tunnel6_socket < 0)
+		p2p.tunnel6_socket = posix_socket_udp6(preferred, 0, &p2p.tunnel6_port);
+	if (p2p.tunnel6_socket < 0)
+	{
+		platform_log("Internet play: cannot open its IPv6 socket; it uses IPv4 alone");
+		return;
+	}
+	{
+		int size = 1 << 20;
+
+		posix_socket_setsockopt(p2p.tunnel6_socket, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+		posix_socket_setsockopt(p2p.tunnel6_socket, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+	}
+	memcpy(p2p.tunnel6_address, preferred, 16);
+	p2p_candidate_ipv6(&shown, p2p.tunnel6_address, p2p.tunnel6_port);
+	platform_log("Internet play: IPv6 at %s", log_candidate(&shown, text, sizeof(text)));
+}
+
+/* whether an address is one this machine is reached at from outside its
+network: the public address set (network.public_address), the router's
+(UPnP) or STUN's */
+static int own_public_address(unsigned long address)
+{
+	int index;
+
+	if (!address)
+		return 0;
+	if (p2p.has_public && p2p.public_candidate.address == address)
+		return 1;
+	if (p2p.upnp_forwarded && p2p.upnp_candidate.address == address)
+		return 1;
+	for (index = 0; index < p2p.stun_count; index++)
+	{
+		if (p2p.stun[index].has_mapped && p2p.stun[index].mapped.address == address)
+			return 1;
+	}
+	return 0;
+}
+
+/* whether this machine knows any address it is reached at from outside */
+static int public_address_known(void)
+{
+	int index;
+
+	if (p2p.has_public || p2p.upnp_forwarded)
+		return 1;
+	for (index = 0; index < p2p.stun_count; index++)
+	{
+		if (p2p.stun[index].has_mapped)
+			return 1;
+	}
+	return 0;
+}
+
+int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count, const struct p2p_candidate *peer,
+	int peer_count)
 {
 	unsigned long lan = posix_local_ipv4_address();
 	int count = 0;
 	int index;
+	int same_network = !public_address_known();
 
 	/* (network.public_address first: the operator's word for it) */
 	if (p2p.has_public && count < maximum_count)
 		candidates[count++] = p2p.public_candidate;
-	if (lan && count < maximum_count)
-	{
-		candidates[count].address = lan;
-		candidates[count++].port = p2p.tunnel_port;
-	}
+	/* (the address on the home network goes only to a machine behind the
+	same public address, which may need it where the router does not loop
+	back; or where no public address is known, as there is nothing else to
+	give. Anyone else gets the public ones alone) */
+	for (index = 0; index < peer_count && !same_network; index++)
+		same_network = own_public_address(peer[index].address);
+	if (lan && same_network && count < maximum_count)
+		p2p_candidate_ipv4(&candidates[count++], lan, p2p.tunnel_port);
+	/* (before the rest, which there may be more of than fit) */
+	if (count < maximum_count && local_ipv6_candidate(&candidates[count]))
+		count++;
 	/* (the port the router forwards here, UPnP; STUN's addresses are offered
 	too, even where the router names another: then either may be the one
 	that works, and a machine on the LAN that answers as the router cannot
@@ -1792,8 +2377,7 @@ int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count)
 			continue;
 		for (known = 0; known < count; known++)
 		{
-			if (candidates[known].address == p2p.stun[index].mapped.address &&
-				candidates[known].port == p2p.stun[index].mapped.port)
+			if (p2p_candidate_equal(&candidates[known], &p2p.stun[index].mapped))
 				break;
 		}
 		if (known == count)
@@ -1801,10 +2385,7 @@ int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count)
 	}
 	/* two copies of the game on one machine without a network */
 	if (!count && maximum_count)
-	{
-		candidates[count].address = network_long(0x7F000001);
-		candidates[count++].port = p2p.tunnel_port;
-	}
+		p2p_candidate_ipv4(&candidates[count++], network_long(0x7F000001), p2p.tunnel_port);
 	return count;
 }
 
@@ -1825,7 +2406,7 @@ suspended (a phone app in the background) or the machine slept (a laptop).
 The NAT's mapping of the tunnel may have lapsed, so this machine's public
 address is asked again before an offer names it, and the brokers'
 connections, which the network may have dropped, are made anew rather than
-at their silence timeout */
+at their silence timeout (OpenCE #272, bmanturner) */
 static void network_resumed(unsigned long stopped)
 {
 	int index;
@@ -1834,6 +2415,7 @@ static void network_resumed(unsigned long stopped)
 	{
 		p2p.stun[index].has_mapped = 0;
 		p2p.stun[index].attempts = 0;
+		p2p.stun[index].sent_time = 0;
 	}
 	p2p_signal_reconnect();
 	platform_log("Internet play: the game was stopped for %lu seconds; its public address is asked again and "
@@ -2116,6 +2698,32 @@ int p2p_incoming(int stream, unsigned long *address, unsigned short *port)
 	if (!result)
 		result = find_closed(stream, address, port);
 	pthread_mutex_unlock(&p2p_lock);
+	return result;
+}
+
+int p2p_spoofed_source(unsigned long address)
+{
+	int result;
+
+	/* (every datagram the game receives asks: a peer's come from the local
+	address, which is no virtual one, so the lock is not taken for them) */
+	if (!p2p.running || !is_virtual_address(address))
+		return 0;
+	pthread_mutex_lock(&p2p_lock);
+	result = find_peer_by_address(address) != NULL || address_retired(address);
+	pthread_mutex_unlock(&p2p_lock);
+	if (result)
+	{
+		static unsigned long logged_time;
+
+		/* (once in 10 seconds at most: they can come as fast as anyone sends
+		them) */
+		if (elapsed(logged_time, 10000))
+		{
+			platform_log("Internet play: dropped traffic to the game's port that claimed to come from a peer");
+			logged_time = p2p_now() | 1;
+		}
+	}
 	return result;
 }
 
@@ -2419,6 +3027,16 @@ static void game_datagram_send(struct peer *peer, unsigned short source_port, un
 #endif
 }
 
+/* whether a failed read leaves the datagrams behind it to be read: one too
+big for the buffer (dropped), or Windows' word that an earlier datagram
+found no one. Anything else (would-block above all) ends the reads */
+static int receive_error_passes(void)
+{
+	int error = posix_socket_last_error();
+
+	return error == WSAEMSGSIZE || error == WSAECONNRESET;
+}
+
 /* a datagram from the game to a peer, through its stand-in (from a socket
 connected to it, or not bound yet: p2p_send_datagram sends the rest) */
 static void proxy_readable(struct proxy *proxy)
@@ -2437,7 +3055,11 @@ static void proxy_readable(struct proxy *proxy)
 		int size = posix_socket_recvfrom(proxy->socket, data, sizeof(data), 0, &from, &from_length);
 
 		if (size < 0)
+		{
+			if (receive_error_passes())
+				continue;
 			break;
+		}
 		/* only the game's own sockets use a stand-in */
 		if (from.sin_addr.s_addr != p2p.local_address && from.sin_addr.s_addr != network_long(0x7F000001))
 			continue;
@@ -2550,7 +3172,12 @@ static void stream_free(struct stream *stream)
 	close_socket(&stream->socket);
 	if (stream->kcp)
 		ikcp_release(stream->kcp);
-	p2p.finished[p2p.finished_next++ % 16] = stream->conversation;
+	{
+		int finished = p2p.finished_next++ % 16;
+
+		p2p.finished[finished].conversation = stream->conversation;
+		memcpy(p2p.finished[finished].identifier, p2p.peers[stream->peer].identifier, P2P_IDENTIFIER_SIZE);
+	}
 	memset(stream, 0, offsetof(struct stream, pending));
 	stream->pending_size = 0;
 	stream->socket = -1;
@@ -2561,8 +3188,11 @@ static void stream_message(struct stream *stream, unsigned char type, const void
 	unsigned char message[1 + STREAM_CHUNK_SIZE];
 
 	message[0] = type;
-	memcpy(message + 1, data, (size_t)size);
+	/* (a message of no data, a close, may come with no pointer) */
+	if (size > 0)
+		memcpy(message + 1, data, (size_t)size);
 	ikcp_send(stream->kcp, (const char *)message, size + 1);
+	stream->written = 1;
 }
 
 static void stream_local_closed(struct stream *stream)
@@ -2675,8 +3305,11 @@ static void stream_received(struct peer *peer, const unsigned char *data, int si
 	{
 		for (index = 0; index < 16; index++)
 		{
-			if (p2p.finished[index] == conversation)
+			if (p2p.finished[index].conversation == conversation &&
+				!memcmp(p2p.finished[index].identifier, peer->identifier, P2P_IDENTIFIER_SIZE))
+			{
 				return;
+			}
 		}
 		/* a peer has a few at a time: no peer takes them all */
 		if (count >= MAXIMUM_PEER_STREAMS || opening >= MAXIMUM_PEER_OPENING_STREAMS)
@@ -2711,6 +3344,16 @@ static void stream_update(struct stream *stream)
 	unsigned char message[1 + STREAM_CHUNK_SIZE];
 
 	ikcp_update(stream->kcp, p2p_now());
+	/* what this pass wrote goes out now, not on KCP's next tick up to
+	LOOP_INTERVAL later. The same messages in the same format, only
+	sooner; one flush a pass however many writes the pass made.
+	Reworked for our engine, based on
+	work by goatbutt and the OpenH1 team. */
+	if (stream->written)
+	{
+		stream->written = 0;
+		ikcp_flush(stream->kcp);
+	}
 	/* what the peer sent */
 	for (;;)
 	{
@@ -2793,9 +3436,14 @@ static void stream_writeable(struct stream *stream)
 
 /* ---------- the tunnel */
 
-static void probe_packet(const unsigned char *packet, int size, const struct sockaddr_in *from);
+static void probe_packet(const unsigned char *packet, int size, const struct p2p_candidate *from);
 
-static void tunnel_received(const unsigned char *packet, int size, const struct sockaddr_in *from)
+static void inner_received(struct peer *peer, const struct p2p_candidate *from, unsigned char *inner,
+	int inner_size);
+static void part_received(struct peer *peer, const struct p2p_candidate *from, const unsigned char *part,
+	int size);
+
+static void tunnel_received(const unsigned char *packet, int size, const struct p2p_candidate *from)
 {
 	unsigned char inner[MAXIMUM_INNER_SIZE];
 	unsigned char nonce[P2P_NONCE_SIZE];
@@ -2817,9 +3465,9 @@ static void tunnel_received(const unsigned char *packet, int size, const struct 
 		int answer_size;
 
 		/* (a master server's probe of a dedicated server's port, answered
-		to where it came from: server_master.c) */
-		if (server_master_probe(packet, size, from->sin_addr.s_addr, answer, &answer_size))
-			posix_socket_sendto(p2p.tunnel_socket, answer, answer_size, 0, from, sizeof(*from));
+		to where it came from: server_master.c; the masters probe over IPv4) */
+		if (!from->ipv6 && server_master_probe(packet, size, from->address, answer, &answer_size))
+			p2p_tunnel_send(from->address, from->port, answer, answer_size);
 		else if (size >= 20 && packet[4] == 0x21 && packet[5] == 0x12 && packet[6] == 0xA4 && packet[7] == 0x42)
 			stun_received(packet, size, from);
 		return;
@@ -2841,21 +3489,24 @@ static void tunnel_received(const unsigned char *packet, int size, const struct 
 		return;
 	newest = counter > peer->receive_highest;
 	packet_received(peer, counter);
-	peer_heard(peer, from->sin_addr.s_addr, from->sin_port, newest);
+	peer_heard(peer, from, newest);
 #ifdef P2P_TRACE_DATAGRAMS
 	p2p_trace_packet(inner[0], inner_size);
 #endif
+	inner_received(peer, from, inner, inner_size);
+}
+
+/* a packet's plaintext, from a peer, which from carried */
+static void inner_received(struct peer *peer, const struct p2p_candidate *from, unsigned char *inner,
+	int inner_size)
+{
 	switch (inner[0])
 	{
 	case _packet_ping:
 		if (inner_size >= 5)
 		{
-			struct p2p_candidate to;
-
 			inner[0] = _packet_pong;
-			to.address = from->sin_addr.s_addr;
-			to.port = from->sin_port;
-			peer_send_to(peer, &to, inner, 5);
+			peer_send_to(peer, from, inner, 5);
 		}
 		break;
 	case _packet_pong:
@@ -2879,14 +3530,68 @@ static void tunnel_received(const unsigned char *packet, int size, const struct 
 	case _packet_bye:
 		drop_peer(peer, "left");
 		break;
+	case _packet_part:
+		part_received(peer, from, inner, inner_size);
+		break;
 	}
+}
+
+/* half of a packet (peer_send_to): the whole, once both are here */
+static void part_received(struct peer *peer, const struct p2p_candidate *from, const unsigned char *part, int size)
+{
+	unsigned char whole[MAXIMUM_INNER_SIZE];
+	unsigned short id;
+	int which;
+	int slot;
+	int oldest = 0;
+
+	if (size <= PART_HEADER_SIZE || size > PART_HEADER_SIZE + MAXIMUM_PART_SIZE || part[3] > 1)
+		return;
+	memcpy(&id, part + 1, 2);
+	which = part[3];
+	for (slot = 0; slot < MAXIMUM_PEER_PARTS; slot++)
+	{
+		if (peer->parts[slot].used && elapsed(peer->parts[slot].time, PART_TIMEOUT))
+			peer->parts[slot].used = 0;
+		if (peer->parts[slot].used && peer->parts[slot].id == id)
+			break;
+	}
+	if (slot == MAXIMUM_PEER_PARTS)
+	{
+		/* (an unused one, else the oldest: its other half was lost) */
+		for (slot = 0; slot < MAXIMUM_PEER_PARTS && peer->parts[slot].used; slot++)
+		{
+			if (peer->parts[slot].time - peer->parts[oldest].time > 0x7FFFFFFFUL)
+				oldest = slot;
+		}
+		if (slot == MAXIMUM_PEER_PARTS)
+			slot = oldest;
+		peer->parts[slot].used = 1;
+		peer->parts[slot].id = id;
+		peer->parts[slot].have = 0;
+		peer->parts[slot].time = p2p_now();
+	}
+	peer->parts[slot].sizes[which] = (unsigned short)(size - PART_HEADER_SIZE);
+	memcpy(peer->parts[slot].bytes[which], part + PART_HEADER_SIZE, (size_t)(size - PART_HEADER_SIZE));
+	peer->parts[slot].have |= (unsigned char)(1 << which);
+	if (peer->parts[slot].have != 3)
+		return;
+	peer->parts[slot].used = 0;
+	size = peer->parts[slot].sizes[0] + peer->parts[slot].sizes[1];
+	if (size > MAXIMUM_INNER_SIZE)
+		return;
+	memcpy(whole, peer->parts[slot].bytes[0], peer->parts[slot].sizes[0]);
+	memcpy(whole + peer->parts[slot].sizes[0], peer->parts[slot].bytes[1], peer->parts[slot].sizes[1]);
+	/* (parts of parts are none's) */
+	if (whole[0] != _packet_part)
+		inner_received(peer, from, whole, size);
 }
 
 void p2p_tunnel_packet(const unsigned char *packet, int size, unsigned long address, unsigned short port)
 {
-	struct sockaddr_in from;
+	struct p2p_candidate from;
 
-	make_address(&from, address, port);
+	p2p_candidate_ipv4(&from, address, port);
 	tunnel_received(packet, size, &from);
 }
 
@@ -2917,12 +3622,44 @@ static void tunnel_readable(void)
 		struct sockaddr_in from;
 		int from_length = sizeof(from);
 		int size = posix_socket_recvfrom(p2p.tunnel_socket, packet, sizeof(packet), 0, &from, &from_length);
+		struct p2p_candidate candidate;
 
 		if (size < 0)
+		{
+			if (receive_error_passes())
+				continue;
 			break;
+		}
 		/* (a browser's ICE checks and DTLS, which carries its tunnel) */
 		if (!p2p_webrtc_received(packet, size, from.sin_addr.s_addr, from.sin_port))
-			tunnel_received(packet, size, &from);
+		{
+			p2p_candidate_ipv4(&candidate, from.sin_addr.s_addr, from.sin_port);
+			tunnel_received(packet, size, &candidate);
+		}
+	}
+}
+
+/* (no browser's: a page's WebRTC is IPv4's, web_p2p.c) */
+static void tunnel6_readable(void)
+{
+	unsigned char packet[2048];
+	int count;
+
+	for (count = 0; count < 256; count++)
+	{
+		unsigned char address[16];
+		unsigned short port;
+		struct p2p_candidate candidate;
+		int size = posix_socket_recvfrom6(p2p.tunnel6_socket, packet, sizeof(packet), address, &port);
+
+		if (size < 0)
+		{
+			if (receive_error_passes())
+				continue;
+			break;
+		}
+		p2p_candidate_ipv6(&candidate, address, port);
+		tunnel_received(packet, size, &candidate);
 	}
 }
 
@@ -3047,8 +3784,10 @@ static int probe_taken_up(const unsigned char *host)
 
 /* ---------- invites */
 
-/* an invite given before internet play started, joined once it has */
+/* an invite given before internet play started, joined once it has (and
+whether it is a public game's: join_public) */
 static char pending_startup_invite[256];
+static int pending_startup_public;
 
 /* the host's key hash and the token in an invite link or code within text:
 1 if it holds one, 2 if it is a locked one (a game with a password: its
@@ -3063,9 +3802,6 @@ static int parse_invite(const char *text, unsigned char *host_hash, unsigned cha
 (p2p_join_listing), till another invite is joined: its identifier */
 static unsigned char listed_host[P2P_IDENTIFIER_SIZE];
 static int listed_host_known;
-/* the listing joined is a dedicated server's that a master server lists (an
-approved operator's, by its key: a player's host cannot say it is one) */
-static int listed_host_dedicated;
 /* ... and the masters that listed it, by their key ids */
 static unsigned char listed_host_masters[P2P_LISTING_MAXIMUM_MASTERS][P2P_LISTING_MASTER_KEY_ID_SIZE];
 static int listed_host_master_count;
@@ -3080,8 +3816,9 @@ static void join_progress_begin(int answered)
 	p2p.join_refused = -1;
 }
 
-/* under p2p_lock: parse_invite's result */
-static int join_invite(const char *text)
+/* under p2p_lock: parse_invite's result. public: the invite is a public
+game's (join_public) */
+static int join_invite(const char *text, int public)
 {
 	unsigned char hash[P2P_KEY_HASH_SIZE], host[P2P_IDENTIFIER_SIZE], token[P2P_TOKEN_SIZE];
 	unsigned char check[P2P_INVITE_CHECK_SIZE];
@@ -3100,7 +3837,6 @@ static int join_invite(const char *text)
 		return parsed;
 	/* (any invite's game is no listed one, unless p2p_join_listing says) */
 	listed_host_known = 0;
-	listed_host_dedicated = 0;
 	listed_host_master_count = 0;
 	p2p_identifier_from_hash(hash, host);
 	if (!memcmp(host, identifier, P2P_IDENTIFIER_SIZE))
@@ -3147,12 +3883,24 @@ static int join_invite(const char *text)
 	peer = find_peer(host);
 	if (peer && peer->connected)
 	{
+		/* (joined again through the invite: it is the joined one, as for
+		any join. A game hosted in between forgot it (p2p_joining_host),
+		and without it the host's verified names and this machine's game
+		report have no invite to go by) */
+		p2p.join_public = public;
+		memcpy(p2p.join_host, host, sizeof(host));
+		memcpy(p2p.join_host_hash, hash, sizeof(hash));
+		memcpy(p2p.join_token, token, sizeof(token));
 		platform_log("Internet play: already connected to that invite's host");
 		return 1;
 	}
 	if ((p2p.joining || p2p.join_requested) && !memcmp(hash, p2p.join_host_hash, sizeof(hash)) &&
 		!memcmp(token, p2p.join_token, sizeof(token)))
+	{
+		p2p.join_public |= public;
 		return 1;
+	}
+	p2p.join_public = public;
 	memcpy(p2p.join_host, host, sizeof(host));
 	memcpy(p2p.join_host_hash, hash, sizeof(hash));
 	memcpy(p2p.join_token, token, sizeof(token));
@@ -3183,7 +3931,17 @@ int p2p_join_failure(void)
 	return failure;
 }
 
-#ifdef HALO_GAME_BROWSER
+int p2p_take_failed_joins(void)
+{
+	int count;
+
+	pthread_mutex_lock(&p2p_lock);
+	count = p2p.failed_joins;
+	p2p.failed_joins = 0;
+	pthread_mutex_unlock(&p2p_lock);
+	return count;
+}
+
 #ifdef HALO_GAME_BROWSER
 /* the game list's confirmed players (browser.c): the public address a peer
 is heard from, for the game's address of it (its virtual address), 0 if
@@ -3216,6 +3974,10 @@ unsigned long p2p_public_address_number(void)
 	return result;
 }
 
+#endif
+
+/* (and a console's reports of the games it joins: port/console/reports) */
+#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_GAME_REPORTS)
 /* a game is being joined, whichever way (a listed game, an invite, a direct
 address, the local network, a server's change of game): the invite stays
 only if the host is the invite's, its identifier the one p2p_identifier_from_hash
@@ -3231,6 +3993,7 @@ void p2p_joining_host(const unsigned char *identifier)
 	{
 		memset(p2p.join_host_hash, 0, sizeof(p2p.join_host_hash));
 		memset(p2p.join_token, 0, sizeof(p2p.join_token));
+		p2p.join_public = 0;
 	}
 	pthread_mutex_unlock(&p2p_lock);
 }
@@ -3258,6 +4021,7 @@ int p2p_joined_invite(char *text, int size)
 }
 
 #endif
+#ifdef HALO_GAME_BROWSER
 int p2p_hosting_invite(char *text, int size)
 {
 	int result;
@@ -3280,6 +4044,40 @@ int p2p_hosting_listable_invite(char *text, int size)
 	result = p2p.running && p2p.hosting && p2p.has_token && !p2p.has_join_key && p2p_lobby_hosting_open();
 	if (result)
 		snprintf(text, (size_t)size, "%s", p2p.invite + strlen("halo://join/"));
+	pthread_mutex_unlock(&p2p_lock);
+	return result;
+}
+
+/* (network_game_globals.c's network_game_host_cheats_refused) whether this
+copy hosts an internet game anyone may join: public, without a password, as
+the game list lists it (whether or not network.list_hosted_games lists it
+there) */
+int p2p_hosting_public_game(void)
+{
+	int result;
+
+	pthread_mutex_lock(&p2p_lock);
+	result = p2p.running && p2p.hosting && p2p_lobby_hosting_open();
+	pthread_mutex_unlock(&p2p_lock);
+	return result;
+}
+
+int p2p_hosting_internet(void)
+{
+	int result;
+
+	pthread_mutex_lock(&p2p_lock);
+	result = !p2p.hosting_lan_only;
+	pthread_mutex_unlock(&p2p_lock);
+	return result;
+}
+
+int p2p_hosting_has_password(void)
+{
+	int result;
+
+	pthread_mutex_lock(&p2p_lock);
+	result = p2p.has_join_key;
 	pthread_mutex_unlock(&p2p_lock);
 	return result;
 }
@@ -3332,7 +4130,7 @@ const char *p2p_invite_log_text(const char *invite, char *text, int size)
 	return text;
 }
 
-int p2p_join_invite(const char *text)
+static int join_invite_text(const char *text, int public)
 {
 	int result;
 
@@ -3343,6 +4141,14 @@ int p2p_join_invite(const char *text)
 	/* (a restored player key's link, not an invite: browser.c) */
 	if (browser_key_link(text))
 		return 1;
+#ifndef HALO_CONSOLE_NO_GUIDE
+	/* (a party's link: the Guide's party joins it, browser.c) */
+	if (browser_party_link(text))
+		return 1;
+	/* (FIND GAME's link: the menus open it, browser.c) */
+	if (browser_find_link(text))
+		return 1;
+#endif
 	if (browser_dedicated())
 	{
 		platform_log("dedicated server: the invite is not joined");
@@ -3352,14 +4158,19 @@ int p2p_join_invite(const char *text)
 	if (!text || !*text)
 		return 0;
 	p2p_identifier();
+	/* (off since the start, or turned off in the menus since) */
+	if (!network_online_allowed())
+	{
+		platform_log("Internet play is off (network.online in config.toml): the invite is ignored");
+		return 0;
+	}
 	if (!p2p.running)
 	{
+		/* (port, this fork: the browser's page plays online itself) */
 		if (!p2p_native_online())
-		{
-			platform_log("Internet play is off (network.online in config.toml): the invite is ignored");
 			return 0;
-		}
 		snprintf(pending_startup_invite, sizeof(pending_startup_invite), "%s", text);
+		pending_startup_public = public;
 		{
 			char shown[128];
 
@@ -3369,7 +4180,7 @@ int p2p_join_invite(const char *text)
 		return 1;
 	}
 	pthread_mutex_lock(&p2p_lock);
-	result = join_invite(text);
+	result = join_invite(text, public);
 	pthread_mutex_unlock(&p2p_lock);
 	return result > 0;
 }
@@ -3378,7 +4189,9 @@ int p2p_join_listing(const struct p2p_listing *listing)
 {
 	unsigned char hash[P2P_KEY_HASH_SIZE], token[P2P_TOKEN_SIZE];
 
-	if (!p2p_join_invite(listing->invite))
+	/* (an open listing's invite is a public game's, which a player in it
+	shares on Discord too; a password game's never) */
+	if (!(listing->locked ? p2p_join_invite(listing->invite) : p2p_join_listed_invite(listing->invite)))
 		return 0;
 	/* (its host as the invite names it, as the tunnel knows its peers) */
 	pthread_mutex_lock(&p2p_lock);
@@ -3386,7 +4199,6 @@ int p2p_join_listing(const struct p2p_listing *listing)
 	{
 		p2p_identifier_from_hash(hash, listed_host);
 		listed_host_known = 1;
-		listed_host_dedicated = listing->dedicated && listing->master;
 		listed_host_master_count = listing->master ? listing->master_key_id_count : 0;
 		if (listed_host_master_count > P2P_LISTING_MAXIMUM_MASTERS)
 			listed_host_master_count = P2P_LISTING_MAXIMUM_MASTERS;
@@ -3408,18 +4220,6 @@ int p2p_joined_listed_host(void)
 	reached = peer && peer->connected;
 	pthread_mutex_unlock(&p2p_lock);
 	return reached;
-}
-
-int p2p_joined_listed_dedicated(void)
-{
-	int dedicated;
-
-	if (!p2p_joined_listed_host())
-		return 0;
-	pthread_mutex_lock(&p2p_lock);
-	dedicated = listed_host_dedicated;
-	pthread_mutex_unlock(&p2p_lock);
-	return dedicated;
 }
 
 int p2p_joined_listing_masters(unsigned char (*key_ids)[P2P_LISTING_MASTER_KEY_ID_SIZE], int maximum)
@@ -3481,10 +4281,93 @@ void p2p_join_refused(int rejection_code)
 	pthread_mutex_unlock(&p2p_lock);
 }
 
-void p2p_invite_received(const char *text)
+int p2p_join_invite(const char *text)
 {
+	return join_invite_text(text, 0);
+}
+
+int p2p_join_listed_invite(const char *text)
+{
+	return join_invite_text(text, 1);
+}
+
+#ifdef HALO_GAME_BROWSER
+/* an invite link opened from outside the game (the command line it was
+started with, a link handed over by a second copy, macOS's open event,
+Android's join_link.txt, Discord's Join): held for the menus, which join it
+through Online Games once the main menu is up, as a party's link is, so the
+link starts the game and goes straight in (#994). In a game it is joined
+as before, its host listed under System Link (invite_prompt.c,
+p2p_take_link_join). Not held for a dedicated server or the probe, which
+have no menus. Under a lock of its own: the p2p thread holds p2p_lock
+while it hands a link over (handoff_readable, Discord's Join,
+poll_invite_file), and the game thread takes the link. */
+static pthread_mutex_t link_join_lock = PTHREAD_MUTEX_INITIALIZER;
+static char link_join[256];
+static int link_join_public;
+
+static int hold_link_join(const char *text, int public)
+{
+	unsigned char hash[P2P_KEY_HASH_SIZE], token[P2P_TOKEN_SIZE];
+	char shown[128];
+
+	if (!text || browser_headless() ||
+		p2p_parse_invite(text, hash, token, NULL) <= 0)
+	{
+		return 0;
+	}
+	pthread_mutex_lock(&link_join_lock);
+	snprintf(link_join, sizeof(link_join), "%s", text);
+	link_join_public = public;
+	pthread_mutex_unlock(&link_join_lock);
+	platform_log("Internet play: opened %s; it is joined once the menus are up",
+		p2p_invite_log_text(text, shown, sizeof(shown)));
+	return 1;
+}
+
+int p2p_take_link_join(char *text, int size, int *public)
+{
+	int result;
+
+	pthread_mutex_lock(&link_join_lock);
+	result = link_join[0] != 0 && size > (int)strlen(link_join);
+	if (result)
+	{
+		snprintf(text, (size_t)size, "%s", link_join);
+		*public = link_join_public;
+		link_join[0] = 0;
+	}
+	pthread_mutex_unlock(&link_join_lock);
+	return result;
+}
+#endif
+
+void p2p_link_opened(const char *text, int public)
+{
+#ifdef HALO_GAME_BROWSER
+	if (hold_link_join(text, public))
+		return;
+#endif
+	join_invite_text(text, public);
+}
+
+void p2p_invite_received(const char *text, int public)
+{
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_GUIDE)
+	/* (a party's link opened while the game runs: the Guide asks about it,
+	browser.c; join_invite alone would drop it) */
+	if (browser_party_link(text))
+		return;
+	/* (FIND GAME's: the menus open it with the playlist chosen) */
+	if (browser_find_link(text))
+		return;
+#endif
+#ifdef HALO_GAME_BROWSER
+	if (hold_link_join(text, public))
+		return;
+#endif
 	/* (an older version's is logged as such) */
-	if (!join_invite(text))
+	if (!join_invite(text, public))
 		platform_log("Internet play: that is not an invite");
 }
 
@@ -3515,7 +4398,7 @@ static void update_joining(void)
 		p2p.join_gave_up = 1;
 		p2p_signal_stop_joining();
 		platform_log(p2p.join_host_answered ? "Internet play: could not connect to the invite's host (a strict NAT "
-			"on one side; the host can forward its UDP port or turn on UPnP)" :
+			"on this side, the host's or both; UPnP or a forwarded UDP port on either router can help)" :
 			"Internet play: no answer from the invite's host; it may have stopped hosting or quit");
 	}
 }
@@ -3670,6 +4553,25 @@ void p2p_new_invite_if_listed(void)
 	}
 }
 
+#ifdef HALO_GAME_BROWSER
+void p2p_new_invite(void)
+{
+	pthread_mutex_lock(&p2p_lock);
+	if (p2p.has_token)
+	{
+		make_invite();
+		if (p2p.hosting)
+		{
+			p2p_signal_host(p2p.token);
+			memcpy(p2p.clipboard, p2p.invite, sizeof(p2p.clipboard));
+			p2p.has_clipboard = 1;
+		}
+		platform_log("Internet play: a new invite for the next match (the last one joins no more)");
+	}
+	pthread_mutex_unlock(&p2p_lock);
+}
+#endif
+
 void p2p_new_invite_for_password(const unsigned char *join_key)
 {
 	p2p.has_join_key = join_key != NULL;
@@ -3738,7 +4640,7 @@ int p2p_locked_invite_unlock(const char *password)
 	p2p_hex(bytes, sizeof(bytes), text + 12);
 	pthread_mutex_lock(&p2p_lock);
 	p2p.locked_waiting = 0;
-	opened = join_invite(text) > 0;
+	opened = join_invite(text, 0) > 0;
 	pthread_mutex_unlock(&p2p_lock);
 	memset(token, 0, sizeof(token));
 	memset(bytes, 0, sizeof(bytes));
@@ -3972,6 +4874,10 @@ static void *upnp_thread(void *unused)
 	posix_ulong address = 0;
 	unsigned short external_port = 0;
 	char error[160] = "";
+	/* (the last refusal said, under the lock: said once while the answer
+	stays the same, as a server asks again each time it hosts and its log
+	had the same line every game) */
+	static char said[160];
 	int forwarded;
 
 	(void)unused;
@@ -4001,12 +4907,16 @@ static void *upnp_thread(void *unused)
 		}
 		p2p.upnp_forwarded = 1;
 		p2p.upnp_status = _upnp_forwarded;
-		p2p.upnp_candidate.address = address;
-		p2p.upnp_candidate.port = external_port;
+		said[0] = 0;
+		p2p_candidate_ipv4(&p2p.upnp_candidate, address, external_port);
 	}
 	else if (!p2p.upnp_forwarded)
 	{
-		platform_log("Internet play: UPnP: %s", error);
+		if (strcmp(said, error))
+		{
+			platform_log("Internet play: UPnP: %s", error);
+			snprintf(said, sizeof(said), "%s", error);
+		}
 		p2p.upnp_status = strstr(error, "no UPnP router") ? _upnp_no_router : _upnp_refused;
 	}
 	pthread_mutex_unlock(&p2p_lock);
@@ -4180,7 +5090,7 @@ int p2p_hosting_status(char *text, int size)
 
 	if (upnp == _upnp_forwarded)
 	{
-		snprintf(text, (size_t)size, "Reachable: port forwarded by your router (UPnP).");
+		snprintf(text, (size_t)size, "Reachable. Your router forwards the port with UPnP.");
 		return 1;
 	}
 	if (strict)
@@ -4196,7 +5106,7 @@ int p2p_hosting_status(char *text, int size)
 		else
 		{
 			snprintf(text, (size_t)size, "Friends on strict networks may not reach you. Set a fixed PORT, "
-				"then forward it (UDP) on your router%s.", upnp_allowed && upnp == _upnp_not_asked ?
+				"then forward that UDP port on your router%s.", upnp_allowed && upnp == _upnp_not_asked ?
 				", or turn on UPnP there" : "");
 		}
 		if (upnp == _upnp_no_router || upnp == _upnp_refused)
@@ -4216,9 +5126,9 @@ int p2p_hosting_status(char *text, int size)
 			snprintf(text, (size_t)size, "%s If friends can't join, forward UDP %u on your router to this computer.",
 				reach, port);
 		else if (mapped >= 2)
-			snprintf(text, (size_t)size, "Reachable: most players can connect to you (UDP port %u).", port);
+			snprintf(text, (size_t)size, "Most players can reach you on UDP port %u.", port);
 		else
-			snprintf(text, (size_t)size, "Players can likely reach you (UDP port %u).", port);
+			snprintf(text, (size_t)size, "Players can likely reach you on UDP port %u.", port);
 		return 1;
 	}
 	if (!settled)
@@ -4231,7 +5141,43 @@ int p2p_hosting_status(char *text, int size)
 		snprintf(text, (size_t)size, "Can't check your network. If friends can't join, forward UDP %u on your "
 			"router to this computer.", port);
 	else
-		snprintf(text, (size_t)size, "Can't check your network: the STUN servers didn't answer.");
+		snprintf(text, (size_t)size, "Can't check your network right now.");
+	return 1;
+}
+
+int p2p_hosting_reach(struct p2p_reach *reach)
+{
+	int index;
+
+	memset(reach, 0, sizeof(*reach));
+	if (!p2p.running)
+		return 0;
+	pthread_mutex_lock(&p2p_lock);
+	reach->port = network_short(p2p.tunnel_port);
+	reach->port_fixed = p2p.port_fixed;
+	for (index = 0; index < p2p.stun_count; index++)
+	{
+		int other;
+
+		if (!p2p.stun[index].has_mapped)
+			continue;
+		reach->stun_answers++;
+		for (other = 0; other < index; other++)
+		{
+			if (p2p.stun[other].has_mapped && p2p.stun[other].mapped.port != p2p.stun[index].mapped.port)
+				reach->strict = 1;
+		}
+	}
+	reach->settled = p2p.stun_started && stun_settled();
+	switch (p2p.upnp_forwarded ? _upnp_forwarded : p2p.upnp_status)
+	{
+	case _upnp_forwarded: reach->upnp = P2P_UPNP_FORWARDED; break;
+	case _upnp_no_router: reach->upnp = P2P_UPNP_NO_ROUTER; break;
+	case _upnp_refused: reach->upnp = P2P_UPNP_REFUSED; break;
+	default: reach->upnp = P2P_UPNP_NOT_ASKED; break;
+	}
+	pthread_mutex_unlock(&p2p_lock);
+	reach->upnp_allowed = config_boolean("network.allow_upnp");
 	return 1;
 }
 
@@ -4252,6 +5198,31 @@ static int command_line_invite(char *text, int size)
 	}
 	return 0;
 }
+
+#ifndef HALO_ANDROID
+/* the first command line argument a copy of the game started for a link
+hands over to the one running: an invite (command_line_invite), or a
+party's link (halo://party/CODE, which the running copy's Guide asks about:
+p2p_invite_received), or FIND GAME's (halo://find/<playlist>, which its
+menus open) */
+static int command_line_link(char *text, int size)
+{
+	int index;
+
+	if (command_line_invite(text, size))
+		return 1;
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_GUIDE)
+	for (index = 1; posix_command_line_argument(index, text, (posix_ulong)size); index++)
+	{
+		if (social_link_handed_over(text))
+			return 1;
+	}
+#else
+	(void)index;
+#endif
+	return 0;
+}
+#endif
 
 /* the key of this user's copies of the game, from a secret only they can
 read: another user's program may have the port, and must neither read the
@@ -4291,7 +5262,7 @@ int p2p_hand_off_invite(void)
 	int attempt;
 	int result = 0;
 
-	if (!command_line_invite(invite, sizeof(invite)) || !handoff_key(key))
+	if (!command_line_link(invite, sizeof(invite)) || !handoff_key(key))
 		return 0;
 	socket = open_socket(SOCK_DGRAM, network_long(0x7F000001), 0, NULL);
 	if (socket < 0)
@@ -4316,7 +5287,7 @@ int p2p_hand_off_invite(void)
 	}
 	posix_socket_close(socket);
 	if (result)
-		platform_log("Internet play: passed the invite to the copy of the game already running");
+		platform_log("Internet play: passed the link to the copy of the game already running");
 	return result;
 #endif
 }
@@ -4339,7 +5310,7 @@ static void handoff_readable(void)
 	invite[size] = 0;
 	handoff_answer(p2p.handoff_key, message, answer);
 	posix_socket_sendto(p2p.handoff_socket, answer, sizeof(answer), 0, &from, sizeof(from));
-	p2p_invite_received(invite);
+	p2p_invite_received(invite, 0);
 }
 
 /* (not on the Switch, which builds as Android too: there is no app to write
@@ -4372,13 +5343,13 @@ static void poll_invite_file(void)
 	fclose(file);
 	remove(taken);
 	text[size] = 0;
-	p2p_invite_received(text);
+	p2p_invite_received(text, 0);
 }
 #endif
 
 /* ---------- the thread */
 
-/* ---------- pings before joining (p2p_probe.c; docs/delta.md) */
+/* ---------- pings before joining (p2p_probe.c; docs/delta/list.md) */
 
 /* a probe is never a peer: the host keeps its id a few seconds and answers
 its pings, and the game never hears of it. Addresses stay in memory: none is
@@ -4408,11 +5379,12 @@ static int probe_allowed(void)
 	return !delta_capability_disabled(_delta_capability_ping);
 }
 
-static void probe_packet(const unsigned char *packet, int size, const struct sockaddr_in *from)
+static void probe_packet(const unsigned char *packet, int size, const struct p2p_candidate *from)
 {
 	unsigned char answer[P2P_PROBE_PACKET_SIZE];
 
-	if (!probe_allowed())
+	/* (pings are IPv4's: probe_send has the IPv4 socket) */
+	if (!probe_allowed() || from->ipv6)
 		return;
 	if (size == P2P_PROBE_PACKET_SIZE && packet[1] == P2P_PROBE_PING)
 	{
@@ -4421,14 +5393,14 @@ static void probe_packet(const unsigned char *packet, int size, const struct soc
 		{
 			struct p2p_probe_address to;
 
-			to.address = from->sin_addr.s_addr;
-			to.port = from->sin_port;
+			to.address = from->address;
+			to.port = from->port;
 			probe_send(&to, answer);
 		}
 	}
 	else if (probe.prober_started)
 	{
-		p2p_probe_prober_packet(&probe.prober, p2p_now(), packet, size, from->sin_addr.s_addr, from->sin_port);
+		p2p_probe_prober_packet(&probe.prober, p2p_now(), packet, size, from->address, from->port);
 	}
 }
 
@@ -4436,6 +5408,7 @@ int p2p_probe_request_heard(const unsigned char *message, int size, unsigned cha
 {
 	struct p2p_probe_address addresses[P2P_PROBE_MAXIMUM_ADDRESSES];
 	struct p2p_candidate candidates[P2P_MAXIMUM_CANDIDATES];
+	struct p2p_candidate prober[P2P_MAXIMUM_CANDIDATES];
 	unsigned char text[P2P_PROBE_MAXIMUM_MESSAGE + 32];
 	unsigned char id[P2P_PROBE_ID_SIZE];
 	int count, index, answer_size, text_size;
@@ -4446,8 +5419,7 @@ int p2p_probe_request_heard(const unsigned char *message, int size, unsigned cha
 	{
 		struct p2p_candidate candidate;
 
-		candidate.address = addresses[index].address;
-		candidate.port = addresses[index].port;
+		p2p_candidate_ipv4(&candidate, addresses[index].address, addresses[index].port);
 		/* (the punch goes only where a datagram may: never to a multicast,
 		reserved or broadcast address, nor port 0) */
 		if (!candidate_usable(&candidate))
@@ -4457,13 +5429,21 @@ int p2p_probe_request_heard(const unsigned char *message, int size, unsigned cha
 	}
 	if (!p2p_probe_host_request(&probe.host, p2p_now(), id, addresses, count))
 		return 0;
-	count = p2p_local_candidates(candidates, P2P_MAXIMUM_CANDIDATES);
-	if (count > P2P_PROBE_MAXIMUM_ADDRESSES)
-		count = P2P_PROBE_MAXIMUM_ADDRESSES;
-	for (index = 0; index < count; index++)
+	/* (the prober's addresses say whether it is on this network) */
+	for (index = 0; index < count && index < P2P_MAXIMUM_CANDIDATES; index++)
+		p2p_candidate_ipv4(&prober[index], addresses[index].address, addresses[index].port);
 	{
-		addresses[index].address = candidates[index].address;
-		addresses[index].port = candidates[index].port;
+		/* (IPv4's alone: a probe's addresses are IPv4's) */
+		int local_count = p2p_local_candidates(candidates, P2P_MAXIMUM_CANDIDATES, prober, index);
+
+		count = 0;
+		for (index = 0; index < local_count && count < P2P_PROBE_MAXIMUM_ADDRESSES; index++)
+		{
+			if (candidates[index].ipv6)
+				continue;
+			addresses[count].address = candidates[index].address;
+			addresses[count++].port = candidates[index].port;
+		}
 	}
 	answer_size = p2p_probe_put_answer(answer, id, p2p_signing_key(), addresses, count);
 	text_size = p2p_probe_signed_text(answer, answer_size, text);
@@ -4526,8 +5506,7 @@ void p2p_probe_answer_heard(const unsigned char *token, const unsigned char *mes
 	{
 		struct p2p_candidate candidate;
 
-		candidate.address = addresses[index].address;
-		candidate.port = addresses[index].port;
+		p2p_candidate_ipv4(&candidate, addresses[index].address, addresses[index].port);
 		if (!candidate_usable(&candidate))
 			addresses[index--] = addresses[--count];
 	}
@@ -4579,15 +5558,18 @@ static void update_ping_probes(void)
 			struct p2p_candidate candidates[P2P_MAXIMUM_CANDIDATES];
 			struct p2p_probe_address addresses[P2P_PROBE_MAXIMUM_ADDRESSES];
 			unsigned char message[P2P_PROBE_MAXIMUM_MESSAGE];
-			int candidate_count = p2p_local_candidates(candidates, P2P_MAXIMUM_CANDIDATES);
+			/* (whether the host is on this network is not known yet) */
+			int local_count = p2p_local_candidates(candidates, P2P_MAXIMUM_CANDIDATES, NULL, 0);
+			int candidate_count = 0;
 			int size;
 
-			if (candidate_count > P2P_PROBE_MAXIMUM_ADDRESSES)
-				candidate_count = P2P_PROBE_MAXIMUM_ADDRESSES;
-			for (index = 0; index < candidate_count; index++)
+			/* (IPv4's alone: a probe's addresses are IPv4's) */
+			for (index = 0; index < local_count && candidate_count < P2P_PROBE_MAXIMUM_ADDRESSES; index++)
 			{
-				addresses[index].address = candidates[index].address;
-				addresses[index].port = candidates[index].port;
+				if (candidates[index].ipv6)
+					continue;
+				addresses[candidate_count].address = candidates[index].address;
+				addresses[candidate_count++].port = candidates[index].port;
 			}
 			size = p2p_probe_put_request(message, target->id, probe.prober.reply, addresses, candidate_count);
 			p2p_signal_send_probe(target->host_hash, target->token, message, size);
@@ -4603,6 +5585,28 @@ static void update_ping_probes(void)
 				probe_send(&to[index], packets[index]);
 		}
 	}
+}
+
+int p2p_doorbell(const char *doorbell)
+{
+	if (!p2p.running)
+		return 0;
+	pthread_mutex_lock(&p2p_lock);
+	p2p_signal_doorbell(doorbell);
+	pthread_mutex_unlock(&p2p_lock);
+	return 1;
+}
+
+int p2p_doorbell_rings(void)
+{
+	int rings;
+
+	if (!p2p.running)
+		return 0;
+	pthread_mutex_lock(&p2p_lock);
+	rings = p2p_signal_doorbell_rings();
+	pthread_mutex_unlock(&p2p_lock);
+	return rings;
 }
 
 void p2p_probe_browse(int on)
@@ -4696,7 +5700,8 @@ static void update_host_port(void)
 			platform_log("Internet play: UDP %u to %u are in use (another program, or another copy of the game); "
 				"hosting on UDP %u, a new port each run", ports[0], ports[count - 1], bound);
 		else
-			platform_log("Internet play: network.tunnel_port %u is in use; hosting on UDP %u", ports[0], bound);
+			platform_log("Internet play: cannot open network.tunnel_port %u (%s); hosting on UDP %u", ports[0],
+				port_refused_reason(open_socket_error), bound);
 		return;
 	}
 	{
@@ -4709,6 +5714,13 @@ static void update_host_port(void)
 	p2p.tunnel_socket = socket;
 	p2p.tunnel_port = network_short(ports[index]);
 	p2p.port_fixed = 1;
+	/* (and the IPv6 socket to the same port, as tunnel6_update opens it:
+	one firewall rule, or forwarded port, for both; no peer uses it now) */
+	if (p2p.tunnel6_socket >= 0)
+	{
+		close_socket(&p2p.tunnel6_socket);
+		tunnel6_update();
+	}
 	/* (the NAT maps the new port anew: learned again, and UPnP asked for it) */
 	for (index = 0; index < p2p.stun_count; index++)
 	{
@@ -4727,13 +5739,37 @@ static void update_host_port(void)
 }
 #endif
 
+/* a player's share of the public game it joined (join_public) on Discord:
+the host's invite, under the host's party, while the host is reached */
+static void discord_share_joined(void)
+{
+	static const unsigned char none[P2P_KEY_HASH_SIZE];
+	struct peer *peer = p2p.join_public && !p2p.hosting && memcmp(p2p.join_host_hash, none, sizeof(none)) ?
+		find_peer(p2p.join_host) : NULL;
+	unsigned char code[P2P_KEY_HASH_SIZE + P2P_TOKEN_SIZE];
+	char text[2 * (P2P_KEY_HASH_SIZE + P2P_TOKEN_SIZE) + 1];
+	char party[2 * P2P_IDENTIFIER_SIZE + 1];
+
+	if (!peer || !peer->connected || !peer->is_host)
+	{
+		p2p_discord_set_join(NULL, NULL, 0, 0);
+		return;
+	}
+	memcpy(code, p2p.join_host_hash, P2P_KEY_HASH_SIZE);
+	memcpy(code + P2P_KEY_HASH_SIZE, p2p.join_token, P2P_TOKEN_SIZE);
+	p2p_hex(code, sizeof(code), text);
+	p2p_hex(p2p.join_host, P2P_IDENTIFIER_SIZE, party);
+	p2p_discord_set_join(text, party, 0, 0);
+}
+
 static void *p2p_thread(void *unused)
 {
 	enum
 	{
-		MAXIMUM_SOCKETS = 2 + MAXIMUM_PROXIES + MAXIMUM_LISTENERS + MAXIMUM_STREAMS + 16,
+		MAXIMUM_SOCKETS = 3 + MAXIMUM_PROXIES + MAXIMUM_LISTENERS + MAXIMUM_STREAMS + 16,
 		/* what each socket waited for is (owners) */
 		_owner_tunnel = 0,
+		_owner_tunnel6,
 		_owner_handoff,
 		_owner_proxy,
 		_owner_listener,
@@ -4748,6 +5784,7 @@ static void *p2p_thread(void *unused)
 	static int read_owners[MAXIMUM_SOCKETS], write_owners[MAXIMUM_SOCKETS];
 	/* WebRTC's connections opening or open (their timers) */
 	int webrtc_busy = 0;
+	int offline, was_offline = 0;
 
 	(void)unused;
 #ifdef HALO_PROFILE
@@ -4760,7 +5797,7 @@ static void *p2p_thread(void *unused)
 	pthread_mutex_lock(&p2p_lock);
 #ifndef HALO_ANDROID
 	/* (here: it may wait for a program) */
-	p2p_register_url_scheme("halo", "Halo: Combat Evolved invite");
+	p2p_register_url_scheme("halo", "Chupathingy link");
 #endif
 	/* (until the game's end asks the platform layer's threads to stop,
 	thread_stop.h: a pass at most LOOP_INTERVAL * 5 away) */
@@ -4777,6 +5814,11 @@ static void *p2p_thread(void *unused)
 		/* what to wait for */
 		read_owners[read_count] = _owner_tunnel;
 		read[read_count++] = p2p.tunnel_socket;
+		if (p2p.tunnel6_socket >= 0)
+		{
+			read_owners[read_count] = _owner_tunnel6;
+			read[read_count++] = p2p.tunnel6_socket;
+		}
 		if (p2p.handoff_socket >= 0)
 		{
 			read_owners[read_count] = _owner_handoff;
@@ -4884,6 +5926,10 @@ static void *p2p_thread(void *unused)
 				profile_trace_end(p2p_profile_names.tunnel_receive);
 #endif
 				break;
+			case _owner_tunnel6:
+				if (socket == p2p.tunnel6_socket)
+					tunnel6_readable();
+				break;
 			case _owner_handoff:
 				if (socket == p2p.handoff_socket)
 					handoff_readable();
@@ -4932,6 +5978,18 @@ static void *p2p_thread(void *unused)
 #ifdef HALO_PROFILE
 		profile_trace_end(p2p_profile_names.streams);
 #endif
+		/* (internet play turned off since, network_gate.h: the brokers let
+		go, and no address looked up, no STUN, no probes and no UPnP from
+		here on; a game already joined or hosted keeps its players until it
+		ends) */
+		offline = !network_online_allowed();
+		if (offline != was_offline)
+		{
+			platform_log(offline ? "Internet play: turned off; no connections to the internet from now on" :
+				"Internet play: turned on again");
+			was_offline = offline;
+		}
+		p2p_signal_offline(offline);
 		p2p_signal_update(read, read_count, write, write_count);
 
 #ifdef HALO_PROFILE
@@ -4946,15 +6004,19 @@ static void *p2p_thread(void *unused)
 		profile_trace_end(p2p_profile_names.kcp_update);
 #endif
 		update_peers();
+		if (elapsed(p2p.tunnel6_time, IPV6_CHECK_INTERVAL))
+			tunnel6_update();
 		update_probes();
 		webrtc_busy = p2p_webrtc_update();
 		expire_proxies();
-		public_address_update();
+		if (!offline)
+			public_address_update();
 		update_hosting();
 		update_host_port();
-		stun_update();
+		if (!offline)
+			stun_update();
 		/* the server browser (p2p_lobby.c): signalling while browsing too */
-		if (p2p_lobby_browsing())
+		if (p2p_lobby_browsing() && !offline)
 			p2p_signal_start();
 		{
 			int count, maximum;
@@ -4974,12 +6036,25 @@ static void *p2p_thread(void *unused)
 		update_joining();
 		update_answering();
 		update_reaching();
-		update_ping_probes();
-		update_upnp();
+		if (!offline)
+		{
+			update_ping_probes();
+			update_upnp();
+		}
 		/* (a public game's invite is in everyone's server browser already:
-		its Join game button on Discord) */
-		p2p_discord_set_join(p2p.hosting && p2p.has_token && p2p_lobby_open() ?
-			p2p.invite + strlen("halo://join/") : NULL);
+		its join secret on Discord; a password game's never) */
+		{
+			int count = 0, maximum = 0;
+			int joinable = p2p.hosting && p2p.has_token && !p2p.has_join_key && p2p_lobby_open();
+
+			if (joinable)
+			{
+				hosted_player_counts(&count, &maximum);
+				p2p_discord_set_join(p2p.invite + strlen("halo://join/"), NULL, count, maximum);
+			}
+			else
+				discord_share_joined();
+		}
 		p2p_discord_update();
 #if defined(HALO_ANDROID) && !defined(HALO_SWITCH_CONSOLE)
 		poll_invite_file();
@@ -4992,6 +6067,29 @@ static void *p2p_thread(void *unused)
 	return NULL;
 }
 
+/* the tunnel's socket, on port (0: one the system picks). A chosen port
+that can't be opened (a port under 1024, which Linux keeps for
+administrators, or one another program uses) is said in the log, and the
+tunnel takes a port the system picks, so internet play stays on; -1 only if
+that fails too */
+static int open_tunnel_socket(long port)
+{
+	int socket = open_socket(SOCK_DGRAM, 0, network_short((unsigned short)port), &p2p.tunnel_port);
+
+	if (socket >= 0 || !port)
+		return socket;
+	platform_log("Internet play: cannot open network.tunnel_port %ld (%s); using a port the system picks",
+		port, port_refused_reason(open_socket_error));
+	socket = open_socket(SOCK_DGRAM, 0, 0, &p2p.tunnel_port);
+	if (socket >= 0)
+	{
+		/* (a new port each run: not one to forward) */
+		p2p.port_fixed = 0;
+		platform_log("Internet play: on UDP %u for this run", network_short(p2p.tunnel_port));
+	}
+	return socket;
+}
+
 void p2p_initialize(unsigned long local_address)
 {
 	char invite[256];
@@ -4999,6 +6097,13 @@ void p2p_initialize(unsigned long local_address)
 	int chosen = config_chosen("network.tunnel_port");
 	int index;
 
+	if (!p2p.running)
+	{
+		p2p.tunnel_socket = -1;
+		p2p.tunnel6_socket = -1;
+		p2p.handoff_socket = -1;
+		p2p.hosting_socket = -1;
+	}
 	p2p_identifier();
 	if (p2p.running || !p2p_native_online())
 		return;
@@ -5019,11 +6124,11 @@ void p2p_initialize(unsigned long local_address)
 	for (index = 0; index < MAXIMUM_STREAMS; index++)
 		p2p.streams[index].socket = -1;
 	p2p.local_address = local_address;
-	p2p.tunnel_socket = open_socket(SOCK_DGRAM, 0, network_short((unsigned short)tunnel_port), &p2p.tunnel_port);
+	p2p.tunnel_socket = open_tunnel_socket(tunnel_port);
 	if (p2p.tunnel_socket < 0)
 	{
-		platform_log("Internet play: cannot open its socket (network.tunnel_port %ld in use?); it is off",
-			tunnel_port);
+		platform_log("Internet play: cannot open its socket (%s); it is off",
+			port_refused_reason(open_socket_error));
 		return;
 	}
 	{
@@ -5040,6 +6145,12 @@ void p2p_initialize(unsigned long local_address)
 
 		posix_socket_setsockopt(p2p.tunnel_socket, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 		posix_socket_setsockopt(p2p.tunnel_socket, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+		/* (port, this fork: not in its browser build either, whose sockets
+		are the page's: posix_net.c's IPv6 is none there) */
+#if !defined(HALO_WEB) && !defined(HALO_BROWSER)
+		p2p.ipv6_allowed = config_boolean("network.ipv6");
+		tunnel6_update();
+#endif
 	}
 #ifndef HALO_ANDROID
 	/* the first copy of the game takes the invites later ones are opened
@@ -5052,6 +6163,7 @@ void p2p_initialize(unsigned long local_address)
 	if (thread_stop_create("internet play", p2p_thread, NULL) != 0)
 	{
 		close_socket(&p2p.tunnel_socket);
+		close_socket(&p2p.tunnel6_socket);
 		close_socket(&p2p.handoff_socket);
 		return;
 	}
@@ -5063,10 +6175,34 @@ void p2p_initialize(unsigned long local_address)
 		platform_log("Internet play: applying stashed startup invite: %s",
 			p2p_invite_log_text(pending_startup_invite, shown, sizeof(shown)));
 		pthread_mutex_lock(&p2p_lock);
-		join_invite(pending_startup_invite);
+		join_invite(pending_startup_invite, pending_startup_public);
 		pthread_mutex_unlock(&p2p_lock);
 		pending_startup_invite[0] = '\0';
+		pending_startup_public = 0;
 	}
 	else if (command_line_invite(invite, sizeof(invite)))
-		p2p_join_invite(invite);
+		p2p_link_opened(invite, 0);
+	/* (a listed game of another title, this copy started in its mode to
+	join it: launcher.c's launcher_switch_title) */
+	else if (getenv("HALO_TITLE_JOIN") && getenv("HALO_TITLE_JOIN")[0] &&
+		strlen(getenv("HALO_TITLE_JOIN")) < sizeof(invite))
+	{
+		snprintf(invite, sizeof(invite), "%s", getenv("HALO_TITLE_JOIN"));
+#ifdef _WIN32
+		_putenv_s("HALO_TITLE_JOIN", "");
+#else
+		unsetenv("HALO_TITLE_JOIN");
+#endif
+		p2p_link_opened(invite, 1);
+#ifdef HALO_HALO2
+		/* (Halo 2 mode's menu: this join taken as its own, h2_menu.c) */
+		{
+			void h2_menu_join_from_outside(int system_link);
+			unsigned char halo3_mode_active(void);
+
+			if (!halo3_mode_active())
+				h2_menu_join_from_outside(0);
+		}
+#endif
+	}
 }

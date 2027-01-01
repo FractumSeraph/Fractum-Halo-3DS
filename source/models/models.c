@@ -71,8 +71,12 @@ symbols in this file:
 #include "model_definitions.h"
 
 #include "game/game.h"
+#include "game/game_engine.h" /* port: distinguish CTF flags from oddballs */
 #include "math/real_math.h"
 #include "objects/objects.h"
+#include "stubbs_mode.h" /* port: port/common/modes/stubbs/game/stubbs_mode.c */
+#include "stubbs_regions.h" /* port: port/common/modes/stubbs/game/stubbs_regions.c */
+#include "stubbs_looks.h" /* port: port/common/modes/stubbs/game/stubbs_looks.c */
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "render/render.h"
@@ -83,10 +87,12 @@ symbols in this file:
 #include "shaders/shaders.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "rasterizer/rasterizer_model_types.h"
+#include "rasterizer/rasterizer_vertex_byte_order.h" /* port: model_rigid_render_radius */
 #include "cache/cache_files.h"
 /* port: static enclosure recognition at map initialization. */
 #include "rasterizer/rasterizer_transparent_geometry.h"
 #include "items/equipment_definitions.h"
+#include "halo2_mode.h" /* port: port/linux/game/halo2_mode.c (halo3_mode_sky_depth) */
 #include <float.h>
 #include <xtl.h>
 #include "model_detail.h" /* port: port/linux/game/model_detail.c */
@@ -360,7 +366,7 @@ static void render_model_parts_uncached(
 							&model->shaders,
 							part->shader_index,
 							struct model_shader_reference);
-						shader = shader_definition_get(shader_reference->shader.index);
+						shader = shader_definition_get(HALO2_ELSE(__extension__ ({ extern long h2_weapon_counter_shader(long, long); h2_weapon_counter_shader(object_index, shader_reference->shader.index); }), shader_reference->shader.index));
 
 						if (shader_type_is_valid_for_model(shader->base.type) &&
 							!TEST_FLAG(part->flags, _model_geometry_part_stripped_bit))
@@ -798,10 +804,12 @@ static boolean model_rigid_render_radius(
 			if (!vertices) valid = FALSE;
 			for (i = 0; valid && i < buffer->count; ++i)
 			{
-				real_point3d point;
+				real_point3d position, point;
 				real squared;
-				matrix4x3_transform_point(&root->runtime_default_inverse_matrix,
-					(real_point3d const *)(vertices + i * stride), &point);
+				/* (the map's little-endian floats on every machine:
+				rasterizer_vertex_byte_order.h) */
+				vertex_data_read_point(vertices + i * stride, position.n);
+				matrix4x3_transform_point(&root->runtime_default_inverse_matrix, &position, &point);
 				squared = distance_squared3d(&point, center);
 				if (!(squared >= 0.0f && squared < FLT_MAX)) valid = FALSE;
 				else maximum_squared = MAX(maximum_squared, squared);
@@ -1136,6 +1144,34 @@ void model_node_matrices_from_orientations(
 	return;
 }
 
+#ifdef HALO_CONSOLE_MARKER_LOOKUPS
+/* port: the last 128 answers of model_find_marker, by model and the name's
+address (the callers pass string literals and tag strings, whose addresses
+hold). A hit is returned only when the marker it names bears the name asked
+for, so an entry that is stale, torn (another thread asking at once: there
+is no lock) or shared by two lookups can only miss. Forgotten as a map's
+tags go (model_marker_lookups_forget), so a remembered index is always one
+this map's own search found */
+enum
+{
+	MODEL_MARKER_LOOKUPS = 128
+};
+static struct
+{
+	long model_index;
+	char const *name;
+	short marker_index;
+} model_marker_lookups[MODEL_MARKER_LOOKUPS];
+
+void model_marker_lookups_forget(
+	void)
+{
+	csmemset(model_marker_lookups, 0, sizeof(model_marker_lookups));
+
+	return;
+}
+#endif
+
 short model_find_marker(
 	long model_index,
 	char const *name)
@@ -1145,6 +1181,21 @@ short model_find_marker(
 		struct model *model = model_definition_get(model_index);
 		short lower_bound = 0;
 		short upper_bound = (short)model->markers.count - 1;
+#ifdef HALO_CONSOLE_MARKER_LOOKUPS
+		unsigned long slot = (((unsigned long)model_index * 2654435761UL) ^
+			((unsigned long)(size_t)name >> 2)) % MODEL_MARKER_LOOKUPS;
+
+		if (model_marker_lookups[slot].model_index == model_index && model_marker_lookups[slot].name == name)
+		{
+			short remembered = model_marker_lookups[slot].marker_index;
+
+			if (remembered >= 0 && remembered < model->markers.count &&
+				!_stricmp(name, TAG_BLOCK_GET_ELEMENT(&model->markers, remembered, struct model_marker)->name))
+			{
+				return remembered;
+			}
+		}
+#endif
 
 		while (lower_bound <= upper_bound)
 		{
@@ -1157,6 +1208,11 @@ short model_find_marker(
 
 			if (comparison == 0)
 			{
+#ifdef HALO_CONSOLE_MARKER_LOOKUPS
+				model_marker_lookups[slot].model_index = model_index;
+				model_marker_lookups[slot].name = name;
+				model_marker_lookups[slot].marker_index = marker_index;
+#endif
 				return marker_index;
 			}
 			if (comparison < 0)
@@ -1296,7 +1352,7 @@ short model_get_marker_by_name(
 			/* port: a marker on a region or node the model doesn't have is
 			skipped (a map's indices); the permutations passed in are an
 			object's (retail's markers are on regions 5 at most) */
-			if ((region_permutations && instance->region_index>=MAXIMUM_REGIONS_PER_OBJECT) ||
+			if ((region_permutations && instance->region_index>=(stubbs_mode_active() ? STUBBS_MAXIMUM_REGIONS_PER_OBJECT : MAXIMUM_REGIONS_PER_OBJECT)) ||
 				instance->node_index>=MIN(model->nodes.count, MAXIMUM_NODES_PER_MODEL))
 			{
 				model_data_error(model, "marker");
@@ -1304,7 +1360,7 @@ short model_get_marker_by_name(
 			}
 
 			if (!region_permutations ||
-				region_permutations[instance->region_index]==instance->permutation_index)
+				region_permutations[instance->region_index]==instance->permutation_index HALO2(|| (instance->permutation_index==0xFF && __extension__ ({ boolean h2_model_marker_every_permutation(void); /* port: a made Halo 2 model's marker on every permutation of its region (h2_level.c) */ h2_model_marker_every_permutation(); }))))
 			{
 				struct object_marker *object_marker;
 				short marker_node_index;
@@ -1397,9 +1453,17 @@ static void model_data_error(
 int config_boolean(const char *name);
 unsigned long config_changes(void);
 
+#ifdef HALO_CONSOLE_PERFORMANCE_MODE
+/* port: what performance mode multiplies a model's size on the screen by, 1
+while it is off (halo_console_features.h) */
+real console_performance_model_detail(void);
+#endif
+
 /* port: display.full_model_detail, every model drawn with its most detailed
 geometry wherever it is, not the coarser ones the game swaps in as it gets
 smaller on the screen. Drawing only: the game's state never reads it. */
+#define FULL_MODEL_DETAIL_MAXIMUM_PIXELS 1000.0f
+
 static boolean full_model_detail(
 	void)
 {
@@ -1413,6 +1477,118 @@ static boolean full_model_detail(
 	}
 
 	return full;
+}
+
+#ifdef HALO_CONSOLE_FILL_SAVERS
+/* port: render_window's late sky (render.c, #1555): box (x0, y0, x1, y1,
+the viewport's -1 to 1, y down) grown by the screen box of a model's parts
+as node_matrices skin them (every geometry, whichever detail level is
+drawn), seen through frustum at the first-person weapon's view width
+(scale: first_person_weapon_projection_scale); its transparent parts only,
+unless all_parts. Each vertex as the skinning draws it: its two nodes'
+points, weighted. FALSE: no box can be told (a vertex at or behind the
+eye, a part without compressed vertices, a node the matrices lack): the
+caller takes the whole screen */
+boolean model_screen_box_grow(
+	long model_definition_index,
+	real_matrix4x3 const *node_matrices,
+	short node_count,
+	struct render_frustum const *frustum,
+	real scale,
+	boolean all_parts,
+	real *box)
+{
+	struct model *model = model_definition_get(model_definition_index);
+	short geometry_index;
+
+	for (geometry_index = 0; geometry_index<model->geometries.count; geometry_index++)
+	{
+		struct model_geometry *geometry = TAG_BLOCK_GET_ELEMENT(&model->geometries, geometry_index, struct model_geometry);
+		short part_index;
+
+		for (part_index = 0; part_index<geometry->parts.count; part_index++)
+		{
+			struct model_geometry_part *part = TAG_BLOCK_GET_ELEMENT(&geometry->parts, part_index, struct model_geometry_part);
+			struct model_vertex_compressed const *vertices;
+			long vertex_index;
+
+			if (TEST_FLAG(part->flags, _model_geometry_part_stripped_bit) ||
+				!VALID_INDEX(part->shader_index, model->shaders.count))
+			{
+				continue;
+			}
+			if (!all_parts)
+			{
+				struct model_shader_reference *shader_reference = TAG_BLOCK_GET_ELEMENT(
+					&model->shaders, part->shader_index, struct model_shader_reference);
+				struct shader *shader = shader_definition_get(shader_reference->shader.index);
+
+				if (!shader_type_is_transparent(shader->base.type))
+				{
+					continue;
+				}
+			}
+			if (part->compressed_vertices.count<=0)
+			{
+				return FALSE;
+			}
+			vertices = (struct model_vertex_compressed const *)xbox_pointer(part->compressed_vertices.address);
+			for (vertex_index = 0; vertex_index<part->compressed_vertices.count; vertex_index++)
+			{
+				struct model_vertex_compressed const *vertex = &vertices[vertex_index];
+				short node_index0 = (short)(vertex->nodes[0] / 3);
+				short node_index1 = (short)(vertex->nodes[1] / 3);
+				real weight0 = (real)vertex->node_weight * (1.f / 32767.f);
+				real weight1 = 1.f - weight0;
+				real_point3d point0 = { 0.f, 0.f, 0.f };
+				real_point3d point1 = { 0.f, 0.f, 0.f };
+				real_point3d point;
+				real_point3d view_point;
+				real x, y;
+
+				if (node_index0>=node_count || node_index1>=node_count)
+				{
+					return FALSE;
+				}
+				matrix4x3_transform_point(&node_matrices[node_index0], &vertex->position, &point0);
+				matrix4x3_transform_point(&node_matrices[node_index1], &vertex->position, &point1);
+				point.x = point0.x * weight0 + point1.x * weight1;
+				point.y = point0.y * weight0 + point1.y * weight1;
+				point.z = point0.z * weight0 + point1.z * weight1;
+				matrix4x3_transform_point(&frustum->world_to_view, &point, &view_point);
+				if (view_point.z > -0.001f)
+				{
+					return FALSE;
+				}
+				x = (frustum->projection_matrix[0][0] * view_point.x + frustum->projection_matrix[2][0] * view_point.z) / -view_point.z;
+				y = (frustum->projection_matrix[1][1] * view_point.y + frustum->projection_matrix[2][1] * view_point.z) / -view_point.z;
+				x = x * scale - (1.f - scale) * frustum->projection_matrix[2][0];
+				y = -(y * scale - (1.f - scale) * frustum->projection_matrix[2][1]);
+				if (x<box[0]) box[0] = x;
+				if (y<box[1]) box[1] = y;
+				if (x>box[2]) box[2] = x;
+				if (y>box[3]) box[3] = y;
+			}
+		}
+	}
+
+	return TRUE;
+}
+
+#endif
+/* port: an oddball uses the same weapon bit but its owner is the ball number */
+unsigned long model_flag_team_flags(long definition_index, struct _object_datum const *object)
+{
+	if (object->type != _object_type_weapon || object->forced_shader_permutation_index ||
+		!game_engine_running() || game_engine_get_variant()->game_engine_index != game_engine_ctf ||
+		definition_index == NONE || definition_index != get_flag_definition_index())
+		return 0;
+
+	if (object->owner_team_index == _team_red)
+		return FLAG(_rasterizer_geometry_red_flag_bit);
+	if (object->owner_team_index == _team_blue)
+		return FLAG(_rasterizer_geometry_blue_flag_bit);
+	return 0;
 }
 
 void render_model(
@@ -1432,6 +1608,7 @@ void render_model(
 {
 	struct model *model = model_definition_get(model_index);
 
+	HALO2(HALO2_DRAW_LABEL_MODEL(model_index, lighting, flags, TEST_FLAG(flags, _render_model_first_person_bit) ? 1 : 0))
 	profile_enter(render_model_section);
 
 	match_assert("c:\\halo\\SOURCE\\models\\models.c", 82, lighting);
@@ -1446,6 +1623,12 @@ void render_model(
 		rasterizer_model_cortana_hack = FALSE;
 	}
 
+#ifdef HALO_CONSOLE_PERFORMANCE_MODE
+	/* port: models count as smaller, so that they go to their coarser
+	geometry sooner and the smallest are not drawn at all */
+	level_of_detail_pixels *= console_performance_model_detail();
+#endif
+
 	/* port: the model measured as display.model_detail says
 	(halo_model_detail_scale, port/linux/src/d3d8_gl.c): stock, in the lines
 	of the 480-line screen */
@@ -1459,7 +1642,7 @@ void render_model(
 		/* port: how many regions the permutations passed in hold (an
 		object's; the default's otherwise) */
 		short region_permutation_count = region_permutation_indices ?
-			MAXIMUM_REGIONS_PER_OBJECT :
+			(stubbs_mode_active() ? STUBBS_MAXIMUM_REGIONS_PER_OBJECT : MAXIMUM_REGIONS_PER_OBJECT) :
 			MAXIMUM_REGIONS_PER_MODEL;
 		/* port: no more nodes than relative_node_matrices holds (a map's count) */
 		short node_count = (short)MIN(model->nodes.count, MAXIMUM_NODES_PER_MODEL);
@@ -1480,6 +1663,7 @@ void render_model(
 		{
 			change_colors = default_render_model_change_colors;
 		}
+		HALO2({ extern void const *h3_obj8_draw_colours(long, int, void const *); change_colors = (real_rgb_color const *)h3_obj8_draw_colours(unique_identifier, TEST_FLAG(flags, _render_model_first_person_bit) ? 1 : 0, change_colors); })
 		if (!function_values)
 		{
 			function_values = default_function_values;
@@ -1517,7 +1701,21 @@ void render_model(
 		}
 		if (full_model_detail())
 		{
-			geometry_detail_level_index = NUMBER_OF_DETAIL_LEVELS_PER_MODEL-1;
+			/* port: the most detailed level a model gets when it is drawn
+			whole on the screen, not one the game keeps for a camera that is
+			inside or right against it: a cutoff past FULL_MODEL_DETAIL_MAXIMUM_PIXELS
+			marks one, as the cryo tube's on The Pillar of Autumn has (its
+			super high geometry has no Master Chief's head, so the camera in
+			the tube can see out). Such a level is still drawn when the model
+			is that big on the screen. */
+			short full_detail_level_index = NUMBER_OF_DETAIL_LEVELS_PER_MODEL-1;
+
+			while (full_detail_level_index>geometry_detail_level_index &&
+				model->detail_cutoff_pixels[full_detail_level_index]>FULL_MODEL_DETAIL_MAXIMUM_PIXELS)
+			{
+				full_detail_level_index--;
+			}
+			geometry_detail_level_index = full_detail_level_index;
 		}
 		if (rasterizer_debug_options.debug_model_lod!=NONE)
 		{
@@ -1739,7 +1937,7 @@ void render_model(
 		RASTERIZER_MAXIMUM_NODES_PER_MODEL). A Custom Edition model may have
 		more nodes, up to the model's maximum (a first-person weapon's, the
 		arms' nodes and its own), whose vertices are checked to be skinned to
-		none past them (port/linux/game/ce_models.c) */
+		none past them (port/common/content/game/ce_models.c) */
 		model_parameters.skinning.node_matrix_count =
 			MIN(node_count, RASTERIZER_MAXIMUM_NODES_PER_MODEL - 1);
 #else
@@ -1774,9 +1972,20 @@ void render_model(
 				FLAG(_rasterizer_geometry_no_fog_bit) |
 				FLAG(_rasterizer_geometry_no_zbuffer_bit) |
 				FLAG(_rasterizer_geometry_sky_bit);
+			/* port: (Halo 3 mode) its sky depth-tested (halo3_mode_sky_depth; render_window clears the
+			depth after it) */
+			if (halo3_mode_sky_depth())
+				SET_FLAG(model_parameters.geometry_flags, _rasterizer_geometry_no_zbuffer_bit, FALSE);
 		}
 		SET_FLAG(model_parameters.geometry_flags, _rasterizer_geometry_atmospheric_fog_but_no_planar_fog_bit, TEST_FLAG(flags, _render_model_no_planar_fog_bit));
 		SET_FLAG(model_parameters.geometry_flags, _rasterizer_geometry_first_person_bit, TEST_FLAG(flags, _render_model_first_person_bit));
+
+		/* port: only a depth-writing draw of these legs can hide a casing. */
+		SET_FLAG(model_parameters.geometry_flags, _rasterizer_geometry_first_person_legs_bit,
+			TEST_FLAG(flags, _render_model_first_person_legs_bit));
+
+		/* port: deferred draws need the flag's team without forcing all its shaders */
+		model_parameters.geometry_flags |= flags & RASTERIZER_FLAG_TEAM_MASK;
 
 		if (TEST_FLAG(flags, _render_model_shadow_bit))
 		{
@@ -1784,6 +1993,10 @@ void render_model(
 		}
 		else
 		{
+			/* port: Stubbs's model shaders' bump maps are drawn by the
+			detail level (stubbs_looks.c) */
+			if (stubbs_mode_active())
+				stubbs_looks_model_detail_level(geometry_detail_level_index);
 			rasterizer_model_begin(&model_parameters, FALSE);
 		}
 		render_model_parts(
@@ -1803,6 +2016,8 @@ void render_model(
 		else
 		{
 			rasterizer_model_end();
+			if (stubbs_mode_active())
+				stubbs_looks_model_detail_level(NONE);
 		}
 	}
 

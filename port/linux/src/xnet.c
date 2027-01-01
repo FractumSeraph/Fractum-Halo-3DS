@@ -50,6 +50,7 @@ alone peers reach.
 #include "port_config.h"
 #include "p2p.h"
 #include "log_address.h"
+#include "listen_address.h"
 
 #ifdef HALO_BROWSER
 #include "../../web/src/web_loopback_net.h"
@@ -62,6 +63,11 @@ alone peers reach.
 this file, as halo_linux_prefix.h has the others do) */
 #include <stdio.h>
 #endif
+
+/* whether the game hosted here is its own players' alone (split screen),
+from before its server's sockets are made (source/networking/
+network_game_globals.c); 0 with no game hosted (its boolean: a byte) */
+unsigned char network_game_port_hosting_local(void);
 
 /* ---------- address settings */
 
@@ -258,6 +264,24 @@ static int peer_outgoing_address(int stream, int connecting, const struct sockad
 	return 1;
 }
 
+/* (tests) HALO_TEST_LOOPBACK_HOSTING=1: note_socket_port's */
+static int test_loopback_hosting(void)
+{
+#ifndef HALO_RELEASE
+	static int on = -1;
+
+	if (on < 0)
+	{
+		char const *setting = getenv("HALO_TEST_LOOPBACK_HOSTING");
+
+		on = setting && !strcmp(setting, "1");
+	}
+	return on;
+#else
+	return 0;
+#endif
+}
+
 /* tells internet play the local port the game's socket has (bound, given
 one by a connection or a send, or listening) */
 #if defined(HALO_3DS) || defined(HALO_N3DS)
@@ -290,8 +314,12 @@ static void note_socket_port(SOCKET socket, int listening)
 #endif
 	posix_socket_getsockopt((int)socket, SOL_SOCKET, SO_TYPE, &type, &type_length);
 	/* (one bound to this machine alone, as the telnet console's, is not for
-	peers to reach, and is not hosting; its port is still no stand-in's) */
-	if (bound.sin_addr.s_addr == loopback_address())
+	peers to reach, and is not hosting; its port is still no stand-in's.
+	Tests: HALO_TEST_LOOPBACK_HOSTING=1, a game listening on 127.0.0.1 hosts
+	for internet play all the same, so that two copies on one machine play
+	through a loopback broker and site without either using this machine's
+	shared addresses) */
+	if (bound.sin_addr.s_addr == loopback_address() && !(listening && type == SOCK_STREAM && test_loopback_hosting()))
 		p2p_port_taken(type == SOCK_STREAM, bound.sin_port);
 	else
 		p2p_socket_port((int)socket, type == SOCK_STREAM, listening, bound.sin_port);
@@ -316,6 +344,32 @@ static void peer_incoming_address(int stream, struct sockaddr *address, const in
 		}
 	}
 	incoming_address(address, address_length);
+}
+
+/* whether a source as the system gave it (before peer_incoming_address) is
+an internet play peer's address: the game's socket was reached directly,
+not through the peer's stand-in, so it is not the peer (p2p_spoofed_source),
+and what came from it is dropped */
+static int spoofed_peer_source(const struct sockaddr *address, int address_length)
+{
+	return address && address_length >= (int)sizeof(struct sockaddr_in) && address->sa_family == AF_INET &&
+		p2p_spoofed_source(((const struct sockaddr_in *)address)->sin_addr.s_addr);
+}
+
+/* copies a source the system gave into the caller's address, as much as it
+has room for (as the system would have) */
+static void copy_source(struct sockaddr *address, int *address_length, const struct sockaddr_in *from,
+	int from_length)
+{
+	int copied;
+
+	if (!address || !address_length)
+		return;
+	copied = from_length < *address_length ? from_length : *address_length;
+	if (copied < 0)
+		copied = 0;
+	memcpy(address, from, (size_t)copied);
+	*address_length = copied;
 }
 
 /* the local port the game's socket is bound to (network byte order), or 0
@@ -389,6 +443,21 @@ int WSAAPI WSAStartup(WORD version_requested, LPWSADATA data)
 	unsigned long local;
 
 	/* here, before the game's network threads start */
+#ifndef HALO_RELEASE
+	/* (tests: HALO_TEST_PORT_BASE=N, a test game's ports 5150 to 5189 at N
+	to N + 39 on this machine - its game port N, Delta Peer's N + 10 - so
+	that test games on other bases run side by side and never see each
+	other: posix_net.c) */
+	{
+		char const *base = getenv("HALO_TEST_PORT_BASE");
+
+		if (base && atoi(base) > 0)
+		{
+			posix_socket_set_port_base(atoi(base));
+			platform_log("network: test ports from %d (HALO_TEST_PORT_BASE)", atoi(base));
+		}
+	}
+#endif
 	net_settings_read();
 	delayed_enabled();
 	p2p_initialize(local_address_setting(&local) ? local : loopback_address());
@@ -468,16 +537,31 @@ int WSAAPI halo_ws_closesocket(SOCKET socket)
 int WSAAPI halo_ws_bind(SOCKET socket, const struct sockaddr *address, int address_length)
 {
 	struct sockaddr_in local;
-	unsigned long override;
+	unsigned long override = 0;
 	int result;
 
-	if (address && address->sa_family == AF_INET && address_length >= (int)sizeof(local) &&
-		((const struct sockaddr_in *)address)->sin_addr.s_addr == INADDR_ANY &&
-		local_address_setting(&override))
+	/* a socket asked to listen on every interface: on network.address when
+	it is set; on this machine alone while the game hosted here is its own
+	players' (split screen: no one else can join, so its ports are not
+	opened to the network); else as asked (listen_address.h) */
+	if (address && address->sa_family == AF_INET && address_length >= (int)sizeof(local))
 	{
-		memcpy(&local, address, sizeof(local));
-		local.sin_addr.s_addr = override;
-		address = (const struct sockaddr *)&local;
+		switch (listen_address_choose(((const struct sockaddr_in *)address)->sin_addr.s_addr == INADDR_ANY,
+			local_address_setting(&override), network_game_port_hosting_local()))
+		{
+		case _listen_address_local_address:
+			memcpy(&local, address, sizeof(local));
+			local.sin_addr.s_addr = override;
+			address = (const struct sockaddr *)&local;
+			break;
+		case _listen_address_loopback:
+			memcpy(&local, address, sizeof(local));
+			local.sin_addr.s_addr = loopback_address();
+			address = (const struct sockaddr *)&local;
+			break;
+		default:
+			break;
+		}
 	}
 	result = posix_socket_bind((int)socket, address, address_length);
 	if (result == 0)
@@ -564,13 +648,24 @@ int WSAAPI halo_ws_listen(SOCKET socket, int backlog)
 
 SOCKET WSAAPI halo_ws_accept(SOCKET socket, struct sockaddr *address, int *address_length)
 {
-	int result = posix_socket_accept((int)socket, address, address_length);
+	struct sockaddr_in from;
+	int from_length = (int)sizeof(from);
+	int result = posix_socket_accept((int)socket, &from, &from_length);
 
 	if (result < 0)
 	{
 		WSASetLastError(posix_socket_last_error());
 		return INVALID_SOCKET;
 	}
+	/* (a connection from a peer's address that is not its stand-in's:
+	closed, and the game sees none) */
+	if (spoofed_peer_source((struct sockaddr *)&from, from_length))
+	{
+		posix_socket_close(result);
+		WSASetLastError(WSAEWOULDBLOCK);
+		return INVALID_SOCKET;
+	}
+	copy_source(address, address_length, &from, from_length);
 	posix_socket_set_nodelay(result);
 	peer_incoming_address(1, address, address_length);
 #if defined(HALO_3DS) || defined(HALO_N3DS)
@@ -579,12 +674,87 @@ SOCKET WSAAPI halo_ws_accept(SOCKET socket, struct sockaddr *address, int *addre
 	return (SOCKET)result;
 }
 
-int WSAAPI halo_ws_send(SOCKET socket, const char *buffer, int length, int flags)
+/* the datagrams the game's sockets sent and received, and their bytes, for
+the server monitor (port/linux/game/net_monitor.c), counted once it first
+asks; any thread may count */
+static unsigned long xnet_datagrams[4];
+/* (and the streams': the game's reliable connection is TCP; reads and
+writes, and their bytes) */
+static unsigned long xnet_streams[4];
+static int xnet_counting;
+
+static void xnet_count_datagram(int received, int length);
+
+/* (a connected socket's: counted when it is a datagram socket, the game's
+own connection, not a stream) */
+static void xnet_count_connected(SOCKET socket, int received, int length)
 {
-	return winsock_result(posix_socket_send((int)socket, buffer, length, flags));
+	int type = SOCK_STREAM;
+	int type_length = sizeof(type);
+
+	if (!__atomic_load_n(&xnet_counting, __ATOMIC_RELAXED) || length < 0)
+		return;
+	posix_socket_getsockopt((int)socket, SOL_SOCKET, SO_TYPE, &type, &type_length);
+	if (type == SOCK_DGRAM)
+		xnet_count_datagram(received, length);
+	else if (type == SOCK_STREAM && length > 0)
+	{
+		__atomic_fetch_add(&xnet_streams[received ? 2 : 0], 1UL, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&xnet_streams[received ? 3 : 1], (unsigned long)length, __ATOMIC_RELAXED);
+	}
 }
 
+void xnet_stream_counts(unsigned long *writes, unsigned long *written_bytes, unsigned long *reads,
+	unsigned long *read_bytes)
+{
+	__atomic_store_n(&xnet_counting, 1, __ATOMIC_RELAXED);
+	*writes = __atomic_load_n(&xnet_streams[0], __ATOMIC_RELAXED);
+	*written_bytes = __atomic_load_n(&xnet_streams[1], __ATOMIC_RELAXED);
+	*reads = __atomic_load_n(&xnet_streams[2], __ATOMIC_RELAXED);
+	*read_bytes = __atomic_load_n(&xnet_streams[3], __ATOMIC_RELAXED);
+}
+
+int WSAAPI halo_ws_send(SOCKET socket, const char *buffer, int length, int flags)
+{
+	int result = winsock_result(posix_socket_send((int)socket, buffer, length, flags));
+
+	if (result != SOCKET_ERROR)
+		xnet_count_connected(socket, 0, result);
+	return result;
+}
+
+void xnet_datagram_counts(unsigned long *sent, unsigned long *sent_bytes, unsigned long *received,
+	unsigned long *received_bytes)
+{
+	__atomic_store_n(&xnet_counting, 1, __ATOMIC_RELAXED);
+	*sent = __atomic_load_n(&xnet_datagrams[0], __ATOMIC_RELAXED);
+	*sent_bytes = __atomic_load_n(&xnet_datagrams[1], __ATOMIC_RELAXED);
+	*received = __atomic_load_n(&xnet_datagrams[2], __ATOMIC_RELAXED);
+	*received_bytes = __atomic_load_n(&xnet_datagrams[3], __ATOMIC_RELAXED);
+}
+
+static void xnet_count_datagram(int received, int length)
+{
+	if (length < 0 || !__atomic_load_n(&xnet_counting, __ATOMIC_RELAXED))
+		return;
+	__atomic_fetch_add(&xnet_datagrams[received ? 2 : 0], 1UL, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&xnet_datagrams[received ? 3 : 1], (unsigned long)length, __ATOMIC_RELAXED);
+}
+
+static int xnet_sendto(SOCKET socket, const char *buffer, int length, int flags,
+	const struct sockaddr *address, int address_length);
+
 int WSAAPI halo_ws_sendto(SOCKET socket, const char *buffer, int length, int flags,
+	const struct sockaddr *address, int address_length)
+{
+	int result = xnet_sendto(socket, buffer, length, flags, address, address_length);
+
+	if (result != SOCKET_ERROR)
+		xnet_count_datagram(0, result);
+	return result;
+}
+
+static int xnet_sendto(SOCKET socket, const char *buffer, int length, int flags,
 	const struct sockaddr *address, int address_length)
 {
 	/* the rewritten destination: it must outlive the send */
@@ -952,6 +1122,10 @@ static int delayed_receive_locked(SOCKET socket, char *buffer, int length, int f
 			posix_socket_recvfrom((int)socket, packet->data, DELAYED_PACKET_SIZE, flags,
 				(struct sockaddr *)&packet->address, &address_size) :
 			posix_socket_recv((int)socket, packet->data, DELAYED_PACKET_SIZE, flags);
+		/* (from a peer's address that is not its stand-in's: dropped, as
+		halo_ws_recvfrom drops it) */
+		if (datagram && result >= 0 && spoofed_peer_source((struct sockaddr *)&packet->address, address_size))
+			continue;
 
 		if (result < 0)
 		{
@@ -1038,44 +1212,59 @@ static int delayed_receive(SOCKET socket, char *buffer, int length, int flags,
 
 int WSAAPI halo_ws_recv(SOCKET socket, char *buffer, int length, int flags)
 {
+	int result;
+
 	if (delayed_enabled())
-		return delayed_receive(socket, buffer, length, flags, NULL, NULL, 0);
-	return winsock_result(posix_socket_recv((int)socket, buffer, length, flags));
+		result = delayed_receive(socket, buffer, length, flags, NULL, NULL, 0);
+	else
+		result = winsock_result(posix_socket_recv((int)socket, buffer, length, flags));
+	if (result != SOCKET_ERROR)
+		xnet_count_connected(socket, 1, result);
+	return result;
 }
+
+/* the most datagrams halo_ws_recvfrom drops in one call (those from a
+peer's address that are not its stand-in's) */
+#define MAXIMUM_DROPPED_PER_RECEIVE 64
 
 int WSAAPI halo_ws_recvfrom(SOCKET socket, char *buffer, int length, int flags,
 	struct sockaddr *address, int *address_length)
 {
+	int dropped;
 	int result;
 
 	if (delayed_enabled())
-		return delayed_receive(socket, buffer, length, flags, address, address_length, 1);
-	result = posix_socket_recvfrom((int)socket, buffer, length, flags, address, address_length);
-#ifdef HALO_N3DS_NET_TRACE
-	/* (development: the first datagrams received, logged) */
 	{
-		static int traced;
-		static unsigned long calls, empty;
-
-		calls++;
-		if (result < 0)
-			empty++;
-		if (calls % 900 == 0)
-			platform_log("NET TRACE: recvfrom calls %lu, %lu empty (last socket %u, port %u)", calls, empty,
-				(unsigned)socket, socket_port(socket));
-		if (result >= 0 && traced < 60 && address)
-		{
-			const struct sockaddr_in *from = (const struct sockaddr_in *)address;
-			unsigned long a = halo_ws_ntohl(from->sin_addr.s_addr);
-
-			traced++;
-			platform_log("NET TRACE: recvfrom socket %u: %d bytes from %lu.%lu.%lu.%lu:%u (port %u)", (unsigned)socket, result,
-				a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255, halo_ws_ntohs(from->sin_port), socket_port(socket));
-		}
+		result = delayed_receive(socket, buffer, length, flags, address, address_length, 1);
+		if (result != SOCKET_ERROR)
+			xnet_count_datagram(1, result);
+		return result;
 	}
-#endif
-	if (result >= 0)
-		peer_incoming_address(0, address, address_length);
+	for (dropped = 0;; dropped++)
+	{
+		struct sockaddr_in from;
+		int from_length = (int)sizeof(from);
+
+		/* (no more than so many dropped in one call: the rest wait for the
+		next, as if none had come) */
+		if (dropped == MAXIMUM_DROPPED_PER_RECEIVE)
+		{
+			WSASetLastError(WSAEWOULDBLOCK);
+			return SOCKET_ERROR;
+		}
+		result = posix_socket_recvfrom((int)socket, buffer, length, flags, &from, &from_length);
+		/* (from a peer's address that is not its stand-in's: dropped, and the
+		next one read) */
+		if (result >= 0 && spoofed_peer_source((struct sockaddr *)&from, from_length))
+			continue;
+		if (result >= 0)
+		{
+			copy_source(address, address_length, &from, from_length);
+			peer_incoming_address(0, address, address_length);
+			xnet_count_datagram(1, result);
+		}
+		break;
+	}
 	return winsock_result(result);
 }
 
@@ -1387,10 +1576,18 @@ INT WSAAPI XNetXnAddrToInAddr(const XNADDR *address, const XNKID *key_identifier
 }
 
 /* this machine's system link address: network.address, else the first
-non-loopback IPv4 address */
+non-loopback IPv4 address. A dedicated server (HALO_DEDICATED) with no
+address but loopback, as in a container or a network namespace of its own,
+takes 127.0.0.1: without an address its link reads as down, and every
+lobby it opens closes at once (the game's "network connection went down")
+before its game starts. A player's copy keeps the link down there, as the
+menus show it. */
 static unsigned long title_address(void)
 {
+	static int said_loopback;
 	unsigned long override;
+	unsigned long address;
+	char const *dedicated;
 
 	if (local_address_setting(&override))
 		return override;
@@ -1412,7 +1609,18 @@ static unsigned long title_address(void)
 		return cached;
 	}
 #else
-	return posix_local_ipv4_address();
+	address = posix_local_ipv4_address();
+	dedicated = getenv("HALO_DEDICATED");
+	if (!address && dedicated && dedicated[0])
+	{
+		if (!said_loopback)
+		{
+			platform_log("network: no address but loopback; this dedicated server uses 127.0.0.1");
+			said_loopback = 1;
+		}
+		address = loopback_address();
+	}
+	return address;
 #endif
 }
 

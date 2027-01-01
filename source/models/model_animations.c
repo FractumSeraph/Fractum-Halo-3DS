@@ -194,11 +194,41 @@ static void animation_points_interpolate(
 	points_interpolate(&this_value, &next_value, fraction, result);
 }
 
-/* port: a PowerPC's float loads need their 4 bytes aligned, and a map's
-keyframes are where the map put them: there they are copied out before
-use; elsewhere they are read in place, as the Xbox read them */
-#if defined(__powerpc__) || defined(__PPC__) || defined(_M_PPC)
+
+/* port: a PowerPC's float loads need their 4 bytes aligned (32-bit ARM's
+VFP loads too), and a map's keyframes are where the map put them: there
+they are copied out before use; elsewhere they are read in place, as the
+Xbox read them */
+#if defined(__powerpc__) || defined(__PPC__) || defined(_M_PPC) || defined(__arm__)
 #define ANIMATION_ALIGNED_COPIES 1
+#endif
+
+/* (a map's point or real where it lies: copied out where the macro above
+says so, read in place elsewhere) */
+#ifdef HALO_N3DS
+/* (the 3DS: out of line, above, so that no copy is turned back into a
+floating-point load) */
+#define animation_point_at(address) animation_read_point(address)
+#define animation_real_at(address) animation_read_real(address)
+#elif defined(ANIMATION_ALIGNED_COPIES)
+static __inline real_point3d animation_point_at(void const *address)
+{
+	real_point3d point;
+
+	memcpy(&point, address, sizeof(point));
+	return point;
+}
+
+static __inline real animation_real_at(void const *address)
+{
+	real value;
+
+	memcpy(&value, address, sizeof(value));
+	return value;
+}
+#else
+#define animation_point_at(address) (*(real_point3d const *)(address))
+#define animation_real_at(address) (*(real const *)(address))
 #endif
 
 /* ---------- constants */
@@ -378,6 +408,20 @@ static void animation_data_error(
 static void animation_set_rest_orientations(
 	struct real_orientation *node_orientations,
 	short node_count);
+
+/* port: the frame index of a real frame index, fast_ftol(floor(x)): for
+x >= 0 truncation is floor, the same integer without the library's floor,
+which the keyframe readers called for each node of each animation a tick.
+A negative index or a NaN goes the old way */
+#ifdef HALO_CONSOLE_ANIMATION_FRAMES
+static __inline long animation_frame_floor(
+	real value)
+{
+	return value >= 0.f ? (long)value : fast_ftol((real)floor(value));
+}
+#else
+#define animation_frame_floor(value) fast_ftol((real)floor(value))
+#endif
 
 /* ---------- globals */
 
@@ -722,10 +766,12 @@ void animation_frame_get_xy_translation(
 {
 	if (animation->frame_info_type == 1)
 	{
-		*translation = *(real_vector2d const *)animation_get_frame_info(
+		/* port (OpenCE): the frame info may sit off 4 bytes, where 32-bit ARM's
+		float loads fault: copied out */
+		memcpy(translation, animation_get_frame_info(
 			animation,
 			frame_index,
-			sizeof(struct animation_frame_info_dx_dy));
+			sizeof(struct animation_frame_info_dx_dy)), sizeof(*translation));
 	}
 	else
 	{
@@ -979,7 +1025,7 @@ static void animation_get_node_orientations_uncached(
 				}
 				else
 				{
-					orientation->translation = animation_read_point(data);
+					orientation->translation = animation_point_at(data);
 					data += sizeof(real_point3d);
 				}
 			}
@@ -996,7 +1042,7 @@ static void animation_get_node_orientations_uncached(
 					1,
 					sizeof(real_point3d)))
 				{
-					orientation->translation = animation_read_point((real_point3d *)(data+header->default_translations_offset)+node_index);
+					orientation->translation = animation_point_at((real_point3d const *)(data+header->default_translations_offset)+node_index);
 				}
 				else
 				{
@@ -1006,7 +1052,7 @@ static void animation_get_node_orientations_uncached(
 			}
 			else
 			{
-				orientation->translation = animation_read_point(default_data);
+				orientation->translation = animation_point_at(default_data);
 				default_data += sizeof(real_point3d);
 			}
 			translation_flags >>= 1;
@@ -1019,7 +1065,7 @@ static void animation_get_node_orientations_uncached(
 				}
 				else
 				{
-					orientation->scale = animation_read_real(data);
+					orientation->scale = animation_real_at(data);
 					data += sizeof(real);
 				}
 			}
@@ -1029,7 +1075,7 @@ static void animation_get_node_orientations_uncached(
 			}
 			else
 			{
-				orientation->scale = animation_read_real(default_data);
+				orientation->scale = animation_real_at(default_data);
 				default_data += sizeof(real);
 			}
 			scale_flags >>= 1;
@@ -1191,7 +1237,7 @@ void replacement_animation_apply(
 				}
 				else
 				{
-					orientation->translation = animation_read_point(data);
+					orientation->translation = animation_point_at(data);
 					data += sizeof(real_point3d);
 				}
 			}
@@ -1205,7 +1251,7 @@ void replacement_animation_apply(
 				}
 				else
 				{
-					orientation->scale = animation_read_real(data);
+					orientation->scale = animation_real_at(data);
 					data += sizeof(real);
 				}
 			}
@@ -1281,7 +1327,7 @@ void overlay_animation_apply(
 				}
 				else
 				{
-					translation = animation_read_point(data);
+					translation = animation_point_at(data);
 					data += sizeof(real_point3d);
 				}
 				orientation->translation.x += translation.x;
@@ -1300,7 +1346,7 @@ void overlay_animation_apply(
 				}
 				else
 				{
-					scale = animation_read_real(data);
+					scale = animation_real_at(data);
 					data += sizeof(real);
 				}
 				orientation->scale *= scale;
@@ -1381,7 +1427,7 @@ void overlay_animation_apply_scaled(
 				}
 				else
 				{
-					translation = animation_read_point(data);
+					translation = animation_point_at(data);
 					data += sizeof(real_point3d);
 				}
 				orientation->translation.x += translation.x*animation_scale;
@@ -1400,7 +1446,7 @@ void overlay_animation_apply_scaled(
 				}
 				else
 				{
-					scale = animation_read_real(data);
+					scale = animation_real_at(data);
 					data += sizeof(real);
 				}
 				orientation->scale *= scale*animation_scale+inverse_animation_scale;
@@ -1434,7 +1480,7 @@ void overlay_animation_apply_continuous(
 	}
 
 	fraction = (real)fmod((double)real_frame_index, 1.0);
-	frame_index = (short)fast_ftol((real)floor(fabs(real_frame_index)));
+	frame_index = (short)animation_frame_floor(fabs(real_frame_index));
 
 	if (real_frame_index < 0.0f || real_frame_index > (real)animation->frame_count)
 	{
@@ -1491,7 +1537,7 @@ void overlay_animation_apply_continuous(
 				{
 					animation_get_keyframe_rotation(
 						animation,
-						(real)frame_index,
+						HALO2_ELSE(__extension__ ({ boolean halo2_mode_active(void); /* port: Halo 2 mode, the rotation at the fraction too, as the translation (a rider's acceleration overlays, three keyframes: stepped, a pose flipped between two) */ halo2_mode_active() ? real_frame_index : (real)frame_index; }), (real)frame_index),
 						(short)rotation_index++,
 						node_index,
 						&rotation);
@@ -1695,7 +1741,7 @@ void overlay_animation_apply_continuous_scaled(
 {
 	real inverse_animation_scale = 1.0f-animation_scale;
 	real fraction = (real)fmod((double)real_frame_index, 1.0);
-	short frame_index = (short)fast_ftol((real)floor(real_frame_index));
+	short frame_index = (short)animation_frame_floor(real_frame_index);
 
 	/* port: no frames, no overlay (a map's frame count of 0 made the frame
 	-1, read before the animation's data, every frame) */
@@ -1760,7 +1806,7 @@ void overlay_animation_apply_continuous_scaled(
 				{
 					animation_get_keyframe_rotation(
 						animation,
-						(real)frame_index,
+						HALO2_ELSE(__extension__ ({ boolean halo2_mode_active(void); /* port: Halo 2 mode, the rotation at the fraction too, as the translation (a rider's acceleration overlays, three keyframes: stepped, a pose flipped between two) */ halo2_mode_active() ? real_frame_index : (real)frame_index; }), (real)frame_index),
 						(short)rotation_index++,
 						node_index,
 						&rotation);
@@ -2332,7 +2378,7 @@ static void animation_get_keyframe_rotation(
 
 	keyframe_rotations = (struct compressed_quaternion_6byte const *)(data+header->rotation_keyframes_offset)+first_keyframe_index;
 	keyframe_frame_indices = (word const *)(data+header->rotation_keyframe_frame_indices_offset)+first_keyframe_index;
-	frame_index = (short)fast_ftol(floor(real_frame_index));
+	frame_index = (short)animation_frame_floor(real_frame_index);
 
 	match_assert(
 		"c:\\halo\\SOURCE\\models\\model_animations.c",
@@ -2468,7 +2514,7 @@ static void animation_get_keyframe_translation(
 	{
 		real_point3d const *keyframe_translations = (real_point3d const *)(data+header->translation_keyframes_offset)+first_keyframe_index;
 		word const *keyframe_frame_indices = (word const *)(data+header->translation_keyframe_frame_indices_offset)+first_keyframe_index;
-		short frame_index = (short)fast_ftol(floor(real_frame_index));
+		short frame_index = (short)animation_frame_floor(real_frame_index);
 		real_point3d const *this_keyframe;
 		real_point3d const *next_keyframe;
 		short this_keyframe_frame_index;
@@ -2602,7 +2648,7 @@ static void animation_get_keyframe_scale(
 	{
 		real const *keyframe_scales = (real const *)(data+header->scale_keyframes_offset)+first_keyframe_index;
 		word const *keyframe_frame_indices = (word const *)(data+header->scale_keyframe_frame_indices_offset)+first_keyframe_index;
-		short frame_index = (short)fast_ftol(floor(real_frame_index));
+		short frame_index = (short)animation_frame_floor(real_frame_index);
 		real this_keyframe_scale;
 		real next_keyframe_scale;
 		short this_keyframe_frame_index;
@@ -2935,6 +2981,11 @@ tag data (bytes to the tag system), laid out as the readers above read them:
 made the machine's as the map loads (port/console/game/tag_byte_swap.c),
 each part within the data's size. */
 
+/* port/console/game/tag_byte_swap.c's: an animation graph's animations can
+share one frame info or one frames' data (Halo CE+'s maps do), so each word
+is swapped once, as the first to reach it */
+int tag_byte_swap_mark(const void *at, unsigned long size);
+
 static void animation_swap_words(byte *data, long size, long offset, long count, long word_size)
 {
 	long index;
@@ -2946,6 +2997,10 @@ static void animation_swap_words(byte *data, long size, long offset, long count,
 	data += offset;
 	for (index = 0; index<count; index++, data += word_size)
 	{
+		if (tag_byte_swap_mark(data, (unsigned long)word_size))
+		{
+			continue;
+		}
 		if (word_size==2)
 		{
 			byte swap = data[0];

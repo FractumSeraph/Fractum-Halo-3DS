@@ -75,9 +75,6 @@ symbols in this file:
 /* ---------- headers */
 
 #include "cseries/cseries.h"
-#ifdef HALO_PORT_CONSOLE_LIMITS
-#include "cseries/errors.h"
-#endif
 
 #include "game/game_engine_place.h"
 #include "game/game_engine.h"
@@ -89,6 +86,9 @@ symbols in this file:
 #include "text/text_group.h"
 #include "text/unicode.h"
 #include "units/units.h"
+#ifdef HALO_GAME_MODES
+#include "game/game_modes.h" /* port: a mode that keeps the scores (docs/modes.md) */
+#endif
 
 
 /* ---------- constants */
@@ -250,7 +250,7 @@ static void slayer_engine_player_added(
 
 static void slayer_engine_game_starting(
 	void)
-{
+{ HALO2(if (!__extension__ ({ extern boolean h3_hud_messages_level(void); h3_hud_messages_level(); })) /* port: a Halo 3 level's start is its own event's (h3_hud_messages.c) */)
 	game_engine_play_multiplayer_sound(
 		game_engine_has_teams()
 			? _multiplayer_sound_team_slayer
@@ -266,6 +266,12 @@ static boolean slayer_engine_allow_pick_up(
 	return TRUE;
 }
 
+/* port: the team keeps its score when its last player leaves. */
+long slayer_get_team_score(long team_index)
+{
+	return slayer_globals.team_score[team_index];
+}
+
 static long slayer_get_score(
 	long player_index,
 	enum get_score_type score_type)
@@ -273,7 +279,7 @@ static long slayer_get_score(
 	struct player_datum *player = player_get(player_index);
 
 	if (score_type == _get_score_team)
-		return slayer_globals.team_score[player->team_index];
+		return slayer_get_team_score(player->team_index);
 
 	return slayer_globals.individual_score[
 		DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)];
@@ -357,7 +363,7 @@ void update_speed_for_score(
 	long killing_player_index)
 {
 	struct player_datum *killing_player = player_get(killing_player_index);
-	struct player_datum *dead_player = player_get(dead_player_index);
+	struct player_datum *dead_player = player_get(dead_player_index); HALO2({ extern boolean h2_rules_speed_for_score(void); /* port: no speed for a kill or a death on a Halo 2 or Halo 3 level (h2_rules.c) */ if (!h2_rules_speed_for_score()) return; })
 
 	if (!game_engine_get_variant()->game_engine_variant.slayer.no_kill_penalty)
 	{
@@ -407,7 +413,7 @@ static void slayer_engine_adjust_score(
 	return;
 }
 
-/* port: slayer_engine_adjust_score, for port/linux/game/gun_game.c */
+/* port: slayer_engine_adjust_score, for Gun Game (game_modes.c) */
 void game_engine_slayer_adjust_score(
 	long player_index,
 	long score_delta)
@@ -486,6 +492,11 @@ static void slayer_engine_player_killed_player(
 {
 	struct player_datum *dead_player = player_get(dead_player_index);
 
+#ifdef HALO_GAME_MODES
+	/* port: a mode that keeps the scores itself (Infection: game_modes.c) */
+	if (game_mode_owns_scores())
+		return;
+#endif
 	/* (a client of the distributed netcode has the host's scores,
 	game_engine_slayer_read_network_state: its copy of a kill may come before
 	or after the state with it, and would count twice) */
@@ -505,11 +516,12 @@ static void slayer_engine_player_killed_player(
 				find_next_target(killing_player_index);
 			}
 
+			HALO2({ extern boolean h3_gametypes_kill_scores(long killing_player_index, long dead_player_index); if (!h3_gametypes_kill_scores(killing_player_index, dead_player_index)) return; /* port: Halo 3's VIP: the other team's VIP's death alone scores (h3_gametypes.c) */ })
 			slayer_engine_adjust_score(killing_player_index, 1);
 		}
 		else
 		{
-			slayer_engine_adjust_score(killing_player_index, -1);
+			slayer_engine_adjust_score(killing_player_index, HALO2_ELSE(__extension__ ({ extern long h3_gametypes_slayer_penalty(long killing_player_index, long dead_player_index); /* port: one of Halo 3's built-in variants: its own points for a suicide or a betrayal (h3_gametypes.c) */ HALO2_MODE() ? h3_gametypes_slayer_penalty(killing_player_index, dead_player_index) : -1; }), -1));
 		}
 	}
 
@@ -527,6 +539,8 @@ static boolean slayer_engine_display_score(
 	struct player_datum *target_player;
 	wchar_t string[128];
 	boolean result = TRUE;
+	/* port: (the name the scoreboard shows: game_engine_player_shown_name) */
+	wchar_t shown_name[GAME_ENGINE_SHOWN_NAME_LENGTH];
 
 	player_get(player_index);
 	target_player = NULL;
@@ -561,7 +575,7 @@ static boolean slayer_engine_display_score(
 			buffer,
 			buffer_character_count,
 			ustring_format_checked(GET_MULTIPLAYER_GAME_TEXT(_string_new_target_name), "s"),
-			target_player->name);
+			game_engine_player_shown_name(message_data, shown_name, NUMBEROF(shown_name)));
 		break;
 
 	case _game_engine_message_show_score:
@@ -678,6 +692,10 @@ static void slayer_player_update(
 
 	/* (a client ends the game when the host has) */
 	if (!network_game_distributed_client() &&
+#ifdef HALO_GAME_MODES
+		/* port: (not where a mode ends its own game: game_modes.c) */
+		!game_mode_ends_own_game() &&
+#endif
 		slayer_get_score(index, _get_score_team) >=
 		game_engine_get_variant()->universal_variant.score_to_win)
 	{
@@ -771,7 +789,7 @@ long game_engine_slayer_write_network_state(
 
 		if (absolute_index < HALO_PORT_MAXIMUM_NETWORK_PLAYERS)
 		{
-			state.targets[absolute_index] = distributed_player_to_byte(player->multiplayer_special);
+			state.targets[absolute_index] = distributed_player_to_byte(player->multiplayer_special); HALO2({ extern long h3_gametypes_state_target(long player_index, long target); state.targets[absolute_index] = distributed_player_to_byte(h3_gametypes_state_target(iterator.datum_index, player->multiplayer_special)); /* port: Halo 3's VIP, each team's VIP told to its clients (h3_gametypes.c) */ })
 			state.speeds[absolute_index] = (word)PIN(player->speed_multiplier * SLAYER_SPEED_UNITS + 0.5f, 0.0f, 65535.0f);
 		}
 	}
@@ -780,31 +798,17 @@ long game_engine_slayer_write_network_state(
 }
 
 #ifdef HALO_PORT_CONSOLE_LIMITS
-/* port: the console's limits (halo_port_limits.h): a PC host's state has
-its arrays at the network's 128 slots, folded into this build's
-(port/linux/game/network_game_layout.c); the players past them were refused
-with the game settings, so what is dropped is empty */
-struct network_game_layout_field
+/* port: the console's limits: a PC host's state, by its fields
+(game_engine_network_state_fold) */
+static struct game_engine_network_state_field const slayer_network_state_fields[] =
 {
-	unsigned short element_size;
-	unsigned char per_slot;
-	unsigned char blank;
-};
-unsigned long network_game_layout_fields_size(struct network_game_layout_field const *fields, int field_count,
-	int slots);
-int network_game_layout_fold_fields(unsigned char const *from, unsigned long from_size, int from_slots,
-	unsigned char *to, unsigned long to_size, int to_slots, struct network_game_layout_field const *fields,
-	int field_count, int *dropped);
-
-static struct network_game_layout_field const slayer_network_state_fields[] =
-{
-	{ sizeof(long), TRUE, 0 }, /* globals.team_score */
-	{ sizeof(long), TRUE, 0 }, /* globals.individual_score */
-	{ sizeof(byte), TRUE, 0xFF }, /* targets (NO_PLAYER) */
-	{ sizeof(word), TRUE, 0 }, /* speeds */
+	{ sizeof(long), TRUE, 0, sizeof(long) }, /* globals.team_score */
+	{ sizeof(long), TRUE, 0, sizeof(long) }, /* globals.individual_score */
+	{ sizeof(byte), TRUE, 0xFF, 0 }, /* targets (NO_PLAYER) */
+	{ sizeof(word), TRUE, 0, sizeof(word) }, /* speeds */
 };
 
-#define SLAYER_NETWORK_STATE_FIELDS ((int)(sizeof(slayer_network_state_fields) / sizeof(slayer_network_state_fields[0])))
+#define SLAYER_NETWORK_STATE_FIELDS ((long)(sizeof(slayer_network_state_fields) / sizeof(slayer_network_state_fields[0])))
 #endif
 
 boolean game_engine_slayer_read_network_state(
@@ -817,28 +821,12 @@ boolean game_engine_slayer_read_network_state(
 	struct player_datum *player;
 
 #ifdef HALO_PORT_CONSOLE_LIMITS
-	if (size == (long)network_game_layout_fields_size(slayer_network_state_fields, SLAYER_NETWORK_STATE_FIELDS,
-		HALO_PORT_WIRE_NETWORK_PLAYERS))
-	{
-		static boolean told = FALSE;
-		int dropped;
+	long folded = game_engine_network_state_fold(buffer, size, &state, sizeof(state), slayer_network_state_fields,
+		SLAYER_NETWORK_STATE_FIELDS, "slayer");
 
-		if (sizeof(state) != network_game_layout_fields_size(slayer_network_state_fields, SLAYER_NETWORK_STATE_FIELDS,
-			HALO_PORT_MAXIMUM_NETWORK_PLAYERS) ||
-			network_game_layout_fold_fields(buffer, (unsigned long)size, HALO_PORT_WIRE_NETWORK_PLAYERS,
-				(unsigned char *)&state, sizeof(state), HALO_PORT_MAXIMUM_NETWORK_PLAYERS, slayer_network_state_fields,
-				SLAYER_NETWORK_STATE_FIELDS, &dropped))
-		{
-			return FALSE;
-		}
-		if (dropped && !told)
-		{
-			told = TRUE;
-			error(3, "cross-play: the host's slayer state had %d entries past this build's %d players (dropped)",
-				dropped, (int)HALO_PORT_MAXIMUM_NETWORK_PLAYERS);
-		}
-	}
-	else
+	if (folded == FALSE)
+		return FALSE;
+	if (folded == NONE)
 #endif
 	if (size != (long)sizeof(state))
 		return FALSE;
@@ -856,7 +844,7 @@ boolean game_engine_slayer_read_network_state(
 		/* (a player the host has not yet: its own start's) */
 		if (state.speeds[absolute_index])
 			player->speed_multiplier = state.speeds[absolute_index] / SLAYER_SPEED_UNITS;
-		if (!game_engine_get_variant()->game_engine_variant.slayer.kill_in_order)
+		HALO2({ extern void h3_gametypes_state_target_read(long player_index, long target); h3_gametypes_state_target_read(iterator.datum_index, distributed_player_from_byte(state.targets[absolute_index])); /* port: Halo 3's VIP, a team's VIP as the host tells it (h3_gametypes.c) */ }) if (!game_engine_get_variant()->game_engine_variant.slayer.kill_in_order)
 			continue;
 		target = distributed_player_from_byte(state.targets[absolute_index]);
 		if (target == player->multiplayer_special)
@@ -878,21 +866,10 @@ void game_engine_slayer_network_state_byte_swap(
 	struct slayer_network_state *state = (struct slayer_network_state *)buffer;
 
 #ifdef HALO_PORT_CONSOLE_LIMITS
-	/* (a PC host's, at the network's 128 slots, which the read folds: by
-	its fields, each element one number or a byte) */
-	if (size == (long)network_game_layout_fields_size(slayer_network_state_fields, SLAYER_NETWORK_STATE_FIELDS,
-		HALO_PORT_WIRE_NETWORK_PLAYERS) && size != (long)sizeof(*state))
+	/* (a PC host's, at the network's 128 slots, which the read folds) */
+	if (game_engine_network_state_fields_byte_swap(buffer, size, sizeof(*state), slayer_network_state_fields,
+		SLAYER_NETWORK_STATE_FIELDS))
 	{
-		int field_index;
-
-		for (field_index = 0; field_index < SLAYER_NETWORK_STATE_FIELDS; field_index++)
-		{
-			struct network_game_layout_field const *field = &slayer_network_state_fields[field_index];
-			long count = field->per_slot ? HALO_PORT_WIRE_NETWORK_PLAYERS : 1;
-
-			distributed_wire_swap(buffer, count, field->element_size);
-			buffer += count * field->element_size;
-		}
 		return;
 	}
 #endif
@@ -900,5 +877,66 @@ void game_engine_slayer_network_state_byte_swap(
 		return;
 	GAME_ENGINE_NETWORK_STATE_SWAP(state, globals.team_score, globals.individual_score, sizeof(long));
 	GAME_ENGINE_NETWORK_STATE_SWAP(state, speeds, speeds, sizeof(word));
+}
+#endif
+
+/* port: the game modes layer's (game_modes.c): a player's own Slayer score,
+and the host's change of it (Gun Game's level is the score) */
+long game_engine_slayer_player_score(
+	long player_index)
+{
+	return slayer_get_score(player_index, _get_score_individual);
+}
+
+void game_engine_slayer_adjust_player_score(
+	long player_index,
+	long score_delta)
+{
+	if (score_delta && !network_game_distributed_client())
+		slayer_engine_adjust_score(player_index, score_delta);
+}
+
+/* port: a team's score (the automated network test logs it) */
+long game_engine_slayer_team_score(
+	long team_index)
+{
+	return VALID_INDEX(team_index, NUMBEROF(slayer_globals.team_score)) ? slayer_globals.team_score[team_index] : 0;
+}
+
+#ifdef HALO_GAME_MODES
+/* port: a mode's own scores (Infection's, from its state: game_modes.c):
+each player's by absolute index, and the two teams' */
+void game_engine_slayer_mode_scores(
+	long const *individual_scores,
+	long count,
+	long first_team_score,
+	long second_team_score)
+{
+	long index;
+
+	for (index = 0; index < count && index < (long)NUMBEROF(slayer_globals.individual_score); index++)
+		slayer_globals.individual_score[index] = individual_scores[index];
+	slayer_globals.team_score[0] = first_team_score;
+	slayer_globals.team_score[1] = second_team_score;
+}
+#endif
+
+#if defined(HALO_GAME_BROWSER) && defined(HALO_CUSTOM_EDITION) && !defined(HALO_CONSOLE) && !defined(HALO_SWITCH_CONSOLE)
+/* port: a Custom Edition server's scores (port/linux/game/ce_game.c): by
+team and by absolute player index (a roster slot), count of each */
+void game_engine_slayer_set_scores(
+	long const *team_scores,
+	long const *individual_scores,
+	long count)
+{
+	long index;
+
+	for (index = 0; index < count && index < (long)NUMBEROF(slayer_globals.team_score); index++)
+	{
+		if (team_scores)
+			slayer_globals.team_score[index] = team_scores[index];
+		if (individual_scores)
+			slayer_globals.individual_score[index] = individual_scores[index];
+	}
 }
 #endif

@@ -19,10 +19,13 @@ platform.
 #ifdef HALO_GAME_BROWSER
 
 #include "browser_http.h"
+#include "http_url_rules.h"
+#include "network_gate.h"
 
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/psa_util.h"
+#include "mbedtls/platform.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
@@ -40,13 +43,17 @@ platform.
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <strings.h>
+#include "posix.h"
 #define close_socket close
 #endif
+#include <stdint.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,7 +70,18 @@ void platform_log(const char *format, ...);
 #endif
 
 #define BROWSER_USER_AGENT "chupathingyce-browser"
+/* a read's longest wait, and a connection's (as connect() would wait for a
+host that doesn't answer for minutes) */
 #define TIMEOUT_MILLISECONDS 10000
+#define CONNECT_TIMEOUT_MILLISECONDS 10000
+/* a request's whole answer, from its handshake on (a server that sends a
+byte every few seconds never holds a thread longer); a download's head,
+and its whole body */
+#define REQUEST_DEADLINE_MILLISECONDS 30000LL
+/* a host name's lookup (getaddrinfo has no timeout of its own: a resolver
+that never answers would hold the thread, and the Mbed TLS lock with it) */
+#define RESOLVE_TIMEOUT_MILLISECONDS 10000
+#define DOWNLOAD_DEADLINE_MILLISECONDS (2LL * 3600 * 1000)
 
 #ifndef _WIN32
 /* where systems keep their certificate authorities */
@@ -86,6 +104,15 @@ static void load_certificates(void)
 	const char *environment = getenv("SSL_CERT_FILE");
 	size_t index;
 
+#if defined(__GLIBC__) && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
+#if !__GLIBC_PREREQ(2, 25)
+	/* (glibc before 2.25 on a kernel without getrandom, the Steam Link's 2.19
+	on Linux 3.8: its /dev/random holds so little that this waited half a
+	minute for it before the first connection; /dev/urandom is what
+	getrandom would have drawn from) */
+	mbedtls_platform_dev_random = "/dev/urandom";
+#endif
+#endif
 	crypto_ready = psa_crypto_init() == PSA_SUCCESS;
 	mbedtls_x509_crt_init(&certificates);
 	if (environment && *environment && mbedtls_x509_crt_parse_file(&certificates, environment) >= 0)
@@ -240,10 +267,117 @@ static int parse_url(const char *url, int *secure, char *host, size_t host_size,
 struct connection
 {
 	int secure;
+	/* (when its reads give up: monotonic_milliseconds, 0 for never) */
+	long long deadline;
 	mbedtls_net_context net;
 	mbedtls_ssl_context ssl;
 	mbedtls_ssl_config config;
 };
+
+/* ---------- internet play's switch (network_gate.h) */
+
+/* (the calling thread's depth of network_player_asks_begin: the player's
+own requests, made with internet play off) */
+#ifdef _MSC_VER
+static __declspec(thread) int player_asks;
+#else
+static __thread int player_asks;
+#endif
+
+void network_player_asks_begin(void)
+{
+	player_asks++;
+}
+
+void network_player_asks_end(void)
+{
+	if (player_asks > 0)
+		player_asks--;
+}
+
+#ifdef HALO_NETWORK_GATE_HOST
+/* (port, this fork: the 32-bit Android app's host half has no settings: the
+game tells it network.online, port_config.c, and when a request is the
+player's own) */
+static int host_online = 1;
+
+int network_online_allowed(void)
+{
+	return __atomic_load_n(&host_online, __ATOMIC_SEQ_CST);
+}
+
+void posix_network_online(int online)
+{
+	__atomic_store_n(&host_online, online != 0, __ATOMIC_SEQ_CST);
+}
+
+void posix_network_player_asks(int begin)
+{
+	if (begin)
+		network_player_asks_begin();
+	else
+		network_player_asks_end();
+}
+#endif
+
+int network_request_allowed(const char *url)
+{
+	return player_asks > 0 || http_url_on_this_computer(url) || network_online_allowed();
+}
+
+/* a request refused by the switch: said in the log once a run (its why is
+the caller's error), so that a test can see nothing went out */
+static int refused(const char *url, char *error, int error_size)
+{
+	static int said;
+
+	if (network_request_allowed(url))
+		return 0;
+	if (!said)
+	{
+		said = 1;
+#ifndef __ANDROID__
+		platform_log("network: internet play is off (network.online): no request to another computer is made");
+#endif
+	}
+	set_error(error, error_size, NETWORK_GATE_REFUSED, 0);
+	return 1;
+}
+
+static long long monotonic_milliseconds(void)
+{
+#ifdef _WIN32
+	return (long long)GetTickCount64();
+#else
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+
+/* a connection's reads (TLS's and plain), each no longer than timeout nor
+past the connection's deadline */
+static int receive_until_deadline(void *context, unsigned char *buffer, size_t size, uint32_t timeout)
+{
+	struct connection *connection = (struct connection *)context;
+
+	if (connection->deadline)
+	{
+		long long left = connection->deadline - monotonic_milliseconds();
+
+		if (left <= 0)
+			return MBEDTLS_ERR_SSL_TIMEOUT;
+		if (!timeout || (long long)timeout > left)
+			timeout = (uint32_t)left;
+	}
+	return mbedtls_net_recv_timeout(&connection->net, buffer, size, timeout);
+}
+
+static int send_on(void *context, const unsigned char *buffer, size_t size)
+{
+	return mbedtls_net_send(&((struct connection *)context)->net, buffer, size);
+}
 
 static void connection_free(struct connection *connection)
 {
@@ -254,6 +388,236 @@ static void connection_free(struct connection *connection)
 	mbedtls_ssl_free(&connection->ssl);
 	mbedtls_ssl_config_free(&connection->config);
 	mbedtls_net_free(&connection->net);
+}
+
+#ifdef _WIN32
+typedef SOCKET socket_type;
+#else
+typedef int socket_type;
+#endif
+
+/* a connect() given up after CONNECT_TIMEOUT_MILLISECONDS, and the socket's
+sends after TIMEOUT_MILLISECONDS each: 1 when connected */
+static int connect_within(socket_type descriptor, const struct sockaddr *address, int length)
+{
+	int connected, error = 0;
+#ifdef _WIN32
+	u_long blocking = 1;
+	DWORD send_timeout = TIMEOUT_MILLISECONDS;
+	int size = (int)sizeof(error);
+
+	ioctlsocket(descriptor, FIONBIO, &blocking);
+	connected = connect(descriptor, address, length) == 0;
+	if (!connected && WSAGetLastError() == WSAEWOULDBLOCK)
+	{
+		fd_set writable, failed;
+		struct timeval wait;
+
+		FD_ZERO(&writable);
+		FD_ZERO(&failed);
+		FD_SET(descriptor, &writable);
+		FD_SET(descriptor, &failed);
+		wait.tv_sec = CONNECT_TIMEOUT_MILLISECONDS / 1000;
+		wait.tv_usec = (CONNECT_TIMEOUT_MILLISECONDS % 1000) * 1000;
+		connected = select(0, NULL, &writable, &failed, &wait) > 0 && FD_ISSET(descriptor, &writable) &&
+			getsockopt(descriptor, SOL_SOCKET, SO_ERROR, (char *)&error, &size) == 0 && !error;
+	}
+	blocking = 0;
+	ioctlsocket(descriptor, FIONBIO, &blocking);
+	setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_timeout, (int)sizeof(send_timeout));
+#else
+	int flags = fcntl(descriptor, F_GETFL, 0);
+	socklen_t size = (socklen_t)sizeof(error);
+	struct timeval send_timeout;
+
+	fcntl(descriptor, F_SETFL, flags | O_NONBLOCK);
+	connected = connect(descriptor, address, (socklen_t)length) == 0;
+	if (!connected && errno == EINPROGRESS)
+	{
+		struct pollfd wait;
+		int ready;
+
+		wait.fd = descriptor;
+		wait.events = POLLOUT;
+		wait.revents = 0;
+		do
+			ready = poll(&wait, 1, CONNECT_TIMEOUT_MILLISECONDS);
+		while (ready < 0 && errno == EINTR);
+		connected = ready == 1 && getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && !error;
+	}
+	fcntl(descriptor, F_SETFL, flags);
+	send_timeout.tv_sec = TIMEOUT_MILLISECONDS / 1000;
+	send_timeout.tv_usec = (TIMEOUT_MILLISECONDS % 1000) * 1000;
+#ifdef SO_SNDTIMEO /* (the 3DS's sockets have none) */
+	setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+#endif
+#endif
+	return connected;
+}
+
+/* ---------- host name lookups, given up after RESOLVE_TIMEOUT_MILLISECONDS
+
+getaddrinfo runs on a thread of its own, waited for until the timeout. A
+lookup given up on is left to finish there (it frees itself), so a resolver
+that hangs costs a sleeping thread, never the caller's. */
+
+/* resolve_within's answer when the time was up */
+#define RESOLVE_TIMED_OUT (-0x7fff0001)
+
+struct lookup
+{
+	char host[256], port[16];
+	struct addrinfo *addresses;
+	int result, done;
+	/* (the caller and the thread: freed by the last done with it) */
+	int references;
+};
+
+#ifdef _WIN32
+static SRWLOCK lookup_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE lookup_done = CONDITION_VARIABLE_INIT;
+#else
+static pthread_mutex_t lookup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lookup_done = PTHREAD_COND_INITIALIZER;
+#endif
+
+static void lookup_enter(void)
+{
+#ifdef _WIN32
+	AcquireSRWLockExclusive(&lookup_lock);
+#else
+	pthread_mutex_lock(&lookup_lock);
+#endif
+}
+
+static void lookup_leave(void)
+{
+#ifdef _WIN32
+	ReleaseSRWLockExclusive(&lookup_lock);
+#else
+	pthread_mutex_unlock(&lookup_lock);
+#endif
+}
+
+/* (lookup_lock held) one of its two holders done with it */
+static void lookup_release(struct lookup *lookup)
+{
+	if (--lookup->references)
+		return;
+	if (lookup->addresses)
+		freeaddrinfo(lookup->addresses);
+	free(lookup);
+}
+
+static void lookup_run(struct lookup *lookup)
+{
+	struct addrinfo hints, *addresses = NULL;
+	int result;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+	result = getaddrinfo(lookup->host, lookup->port, &hints, &addresses);
+	lookup_enter();
+	lookup->result = result;
+	lookup->addresses = result == 0 ? addresses : NULL;
+	lookup->done = 1;
+#ifdef _WIN32
+	WakeAllConditionVariable(&lookup_done);
+#else
+	pthread_cond_broadcast(&lookup_done);
+#endif
+	lookup_release(lookup);
+	lookup_leave();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI lookup_thread(LPVOID argument)
+{
+	lookup_run((struct lookup *)argument);
+	return 0;
+}
+#else
+static void *lookup_thread(void *argument)
+{
+	lookup_run((struct lookup *)argument);
+	return NULL;
+}
+#endif
+
+/* host's IPv4 addresses (getaddrinfo's, freed with freeaddrinfo) into
+*addresses: 0, else getaddrinfo's error or RESOLVE_TIMED_OUT */
+static int resolve_within(const char *host, const char *port, struct addrinfo **addresses)
+{
+	struct lookup *lookup = (struct lookup *)calloc(1, sizeof(*lookup));
+	long long deadline = monotonic_milliseconds() + RESOLVE_TIMEOUT_MILLISECONDS;
+	int started, result;
+
+	*addresses = NULL;
+	if (!lookup)
+		return EAI_MEMORY;
+	snprintf(lookup->host, sizeof(lookup->host), "%s", host);
+	snprintf(lookup->port, sizeof(lookup->port), "%s", port);
+	lookup->references = 2;
+#ifdef _WIN32
+	{
+		HANDLE thread = CreateThread(NULL, 0, lookup_thread, lookup, 0, NULL);
+
+		started = thread != NULL;
+		if (thread)
+			CloseHandle(thread);
+	}
+#else
+	{
+		pthread_attr_t attributes;
+		pthread_t thread;
+
+		pthread_attr_init(&attributes);
+		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+		started = pthread_create(&thread, &attributes, lookup_thread, lookup) == 0;
+		pthread_attr_destroy(&attributes);
+	}
+#endif
+	/* (no thread to be had: looked up here, as before) */
+	if (!started)
+		lookup_run(lookup);
+	lookup_enter();
+	while (!lookup->done)
+	{
+		long long left = deadline - monotonic_milliseconds();
+
+		if (left <= 0)
+			break;
+#ifdef _WIN32
+		SleepConditionVariableSRW(&lookup_done, &lookup_lock, (DWORD)left, 0);
+#else
+		{
+			struct timespec until;
+
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_sec += (time_t)(left / 1000);
+			until.tv_nsec += (long)(left % 1000) * 1000000L;
+			if (until.tv_nsec >= 1000000000L)
+			{
+				until.tv_sec++;
+				until.tv_nsec -= 1000000000L;
+			}
+			pthread_cond_timedwait(&lookup_done, &lookup_lock, &until);
+		}
+#endif
+	}
+	if (lookup->done)
+	{
+		result = lookup->result;
+		*addresses = lookup->addresses;
+		lookup->addresses = NULL;
+	}
+	else
+		result = RESOLVE_TIMED_OUT;
+	lookup_release(lookup);
+	lookup_leave();
+	return result;
 }
 
 /* a TCP connection over IPv4 alone: the game list matches a player's
@@ -354,7 +718,8 @@ static int connect_ipv4(mbedtls_net_context *net, const char *host, const char *
 #else
 static int connect_ipv4(mbedtls_net_context *net, const char *host, const char *port)
 {
-	struct addrinfo hints, *addresses, *address;
+	struct addrinfo *addresses, *address;
+	int resolved;
 #ifdef _WIN32
 	SOCKET descriptor = INVALID_SOCKET;
 #define NO_SOCKET INVALID_SOCKET
@@ -363,18 +728,17 @@ static int connect_ipv4(mbedtls_net_context *net, const char *host, const char *
 #define NO_SOCKET (-1)
 #endif
 
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_protocol = IPPROTO_TCP;
-	if (getaddrinfo(host, port, &hints, &addresses) != 0)
+	resolved = resolve_within(host, port, &addresses);
+	if (resolved == RESOLVE_TIMED_OUT)
+		return RESOLVE_TIMED_OUT;
+	if (resolved != 0)
 		return MBEDTLS_ERR_NET_UNKNOWN_HOST;
 	for (address = addresses; address && descriptor == NO_SOCKET; address = address->ai_next)
 	{
 		descriptor = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
 		if (descriptor == NO_SOCKET)
 			continue;
-		if (connect(descriptor, address->ai_addr, (int)address->ai_addrlen) != 0)
+		if (!connect_within(descriptor, address->ai_addr, (int)address->ai_addrlen))
 		{
 			close_socket(descriptor);
 			descriptor = NO_SOCKET;
@@ -398,7 +762,8 @@ static int connection_open(struct connection *connection, const char *host, cons
 
 	if ((result = connect_ipv4(&connection->net, host, port)) != 0)
 	{
-		set_error(error, error_size, "could not connect", result);
+		set_error(error, error_size, result == RESOLVE_TIMED_OUT ? "could not connect (looking up the host name took "
+			"too long)" : "could not connect", result == RESOLVE_TIMED_OUT ? 0 : result);
 		return 0;
 	}
 	if (!connection->secure)
@@ -422,7 +787,7 @@ static int connection_open(struct connection *connection, const char *host, cons
 		set_error(error, error_size, "could not set up TLS", result);
 		return 0;
 	}
-	mbedtls_ssl_set_bio(&connection->ssl, &connection->net, mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
+	mbedtls_ssl_set_bio(&connection->ssl, connection, send_on, NULL, receive_until_deadline);
 	while ((result = mbedtls_ssl_handshake(&connection->ssl)) != 0)
 	{
 		if (result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE)
@@ -472,7 +837,7 @@ static int connection_read(struct connection *connection, unsigned char *buffer,
 	{
 		int count = connection->secure
 			? mbedtls_ssl_read(&connection->ssl, buffer, size)
-			: mbedtls_net_recv_timeout(&connection->net, buffer, size, TIMEOUT_MILLISECONDS);
+			: receive_until_deadline(connection, buffer, size, TIMEOUT_MILLISECONDS);
 
 		if (count == MBEDTLS_ERR_SSL_WANT_READ || count == MBEDTLS_ERR_SSL_WANT_WRITE)
 			continue;
@@ -493,7 +858,8 @@ int posix_browser_request(const char *url, const char *form, const char *content
 static int request_as(const char *url, const char *body_data, size_t body_length, const char *content_type,
 	const char *user_agent, const char *headers, char *response, int response_size, char *error, int error_size);
 
-/* (one request at a time across the program's threads, and around the
+/* (one request at a time across the program's threads, but not the
+downloads, which have a lock of their own (download_lock), and around the
 uses of Mbed TLS of the self-updater's downloads (posix_update.c): the game
 list's thread, the crash reporter's, Delta Stats' uploads, a dedicated
 server's Delta Control link and the player key's first making. Mbed TLS
@@ -579,6 +945,13 @@ unsigned long posix_browser_utc_time(void)
 }
 #endif
 
+void *posix_browser_certificates(void)
+{
+	/* (loaded once; the caller holds posix_browser_lock while Mbed TLS uses them) */
+	set_up();
+	return certificates_loaded ? &certificates : NULL;
+}
+
 static int locked_request(const char *url, const char *body_data, size_t body_length, const char *content_type,
 	const char *user_agent, const char *headers, char *response, int response_size, char *error, int error_size)
 {
@@ -617,7 +990,7 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 	int secure;
 	int status = 0;
 	int length;
-	char *body;
+	char *body = NULL;
 
 	error[0] = 0;
 	if (response_size > 0)
@@ -627,6 +1000,8 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 		set_error(error, error_size, "not an http:// or https:// address", 0);
 		return 0;
 	}
+	if (refused(url, error, error_size))
+		return 0;
 	if (secure)
 	{
 		set_up();
@@ -674,8 +1049,13 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 		set_error(error, error_size, "the request is too long", 0);
 		return 0;
 	}
+	/* (room for the whole answer the caller has room for, and its head: a
+	page of Steam's Workshop is about 500 KB) */
+	if (response_size > 0 && (size_t)response_size + 16384 > capacity)
+		capacity = (size_t)response_size + 16384;
 	memset(&connection, 0, sizeof(connection));
 	connection.secure = secure;
+	connection.deadline = monotonic_milliseconds() + REQUEST_DEADLINE_MILLISECONDS;
 	mbedtls_net_init(&connection.net);
 	mbedtls_ssl_init(&connection.ssl);
 	mbedtls_ssl_config_init(&connection.config);
@@ -697,6 +1077,9 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 		{
 			int count;
 
+			/* (the answer's own time, from the request sent: a long body
+			uploaded first doesn't use it up) */
+			connection.deadline = monotonic_milliseconds() + REQUEST_DEADLINE_MILLISECONDS;
 			while (used < capacity && (count = connection_read(&connection, (unsigned char *)buffer + used,
 				capacity - used)) > 0)
 			{
@@ -717,6 +1100,24 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 			{
 				snprintf(response, (size_t)response_size, "%s", body + 4);
 			}
+			/* (busy: how long it asks to be left, in the error's words, for
+			retry_backoff_after) */
+			if ((status == 429 || status >= 500) && body)
+			{
+				const char *line;
+
+				for (line = strstr(buffer, "\r\n"); line && line < body; line = strstr(line + 2, "\r\n"))
+				{
+					if (!strncasecmp(line + 2, "Retry-After:", 12))
+					{
+						long seconds = strtol(line + 14, NULL, 10);
+
+						if (seconds > 0 && error && error_size > 0)
+							snprintf(error, (size_t)error_size, "HTTP %d, Retry-After: %ld", status, seconds);
+						break;
+					}
+				}
+			}
 		}
 	}
 	connection_free(&connection);
@@ -727,6 +1128,17 @@ static int request_as(const char *url, const char *body_data, size_t body_length
 
 
 /* ---------- downloads (map_download.c): a response's body read as it comes */
+
+/* the calling thread, as a number (pointer-sized: atomic without help
+on every target, 32-bit ones too) */
+static uintptr_t thread_token(void)
+{
+#ifdef _WIN32
+	return (uintptr_t)GetCurrentThreadId();
+#else
+	return (uintptr_t)pthread_self();
+#endif
+}
 
 enum
 {
@@ -742,7 +1154,23 @@ static struct
 	/* the body's first bytes, read with the head */
 	unsigned char head[MAXIMUM_HEAD];
 	size_t pending, pending_used;
+	/* the thread that holds it open (thread_token; 0: none), to refuse that
+	thread's second open (it would wait on itself forever). Read before the
+	lock is taken, so only through owner_get and owner_put: a thread can
+	only ever find its own token there while it holds the download itself,
+	as it alone stores that token and puts 0 back before it lets go */
+	uintptr_t owner;
 } download;
+
+static uintptr_t owner_get(void)
+{
+	return __atomic_load_n(&download.owner, __ATOMIC_RELAXED);
+}
+
+static void owner_put(uintptr_t token)
+{
+	__atomic_store_n(&download.owner, token, __ATOMIC_RELAXED);
+}
 
 /* a header's value (name ends in ':'), trimmed, into value; 0 if the head
 has none */
@@ -775,9 +1203,33 @@ static int header_value(const char *head, const char *name, char *value, size_t 
 	return 0;
 }
 
+/* (port, this fork: a lock of the download's own, held until it is closed.
+It held posix_browser_lock, so one slow download, a map or the approved map
+list over a bad line, stopped the game list, matchmaking and every other
+request until it ended. Mbed TLS has its own locks (MBEDTLS_THREADING_C),
+and the certificates are only read once they are loaded) */
+#ifdef _WIN32
+static SRWLOCK download_turn = SRWLOCK_INIT;
+#else
+static pthread_mutex_t download_turn = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static void download_lock(void)
+{
+#ifdef _WIN32
+	AcquireSRWLockExclusive(&download_turn);
+#else
+	pthread_mutex_lock(&download_turn);
+#endif
+}
+
 static void download_unlock(void)
 {
-	posix_browser_unlock();
+#ifdef _WIN32
+	ReleaseSRWLockExclusive(&download_turn);
+#else
+	pthread_mutex_unlock(&download_turn);
+#endif
 }
 
 /* one GET of url on download.connection, its head read: the status, else
@@ -803,6 +1255,9 @@ static int download_request(const char *url, const char *user_agent, char *locat
 		set_error(error, error_size, "not an http:// or https:// address", 0);
 		return 0;
 	}
+	/* (each redirect's address asked again) */
+	if (refused(url, error, error_size))
+		return 0;
 	if (secure)
 	{
 		set_up();
@@ -820,6 +1275,7 @@ static int download_request(const char *url, const char *user_agent, char *locat
 		return 0;
 	}
 	download.connection.secure = secure;
+	download.connection.deadline = monotonic_milliseconds() + REQUEST_DEADLINE_MILLISECONDS;
 	if (!connection_open(&download.connection, host, port, error, error_size))
 		return 0;
 	if (!connection_write(&download.connection, request, (size_t)count))
@@ -827,6 +1283,7 @@ static int download_request(const char *url, const char *user_agent, char *locat
 		set_error(error, error_size, "could not send the request", 0);
 		return 0;
 	}
+	download.connection.deadline = monotonic_milliseconds() + REQUEST_DEADLINE_MILLISECONDS;
 	/* the head, and whatever of the body came with it */
 	while (!end && used < sizeof(download.head) - 1)
 	{
@@ -867,16 +1324,21 @@ int posix_browser_download_open(const char *url, const char *user_agent, int *st
 	*status = 0;
 	*length = -1;
 	error[0] = 0;
+	if (owner_get() == thread_token())
+	{
+		set_error(error, error_size, "this thread has a download open already", 0);
+		return 0;
+	}
+	/* (held until it is closed: another thread's download is waited for;
+	requests go on beside it) */
+	download_lock();
 	if (download.open)
 	{
+		download_unlock();
 		set_error(error, error_size, "a download is open already", 0);
 		return 0;
 	}
-	/* (held while the download is opened: its redirects and handshake. Its
-	body is read without: Mbed TLS has its own locks (MBEDTLS_THREADING_C),
-	and the game list's and the anchors' requests would wait minutes for a
-	map's download on the 3DS otherwise) */
-	posix_browser_lock();
+
 	snprintf(current, sizeof(current), "%s", url);
 	for (redirect = 0; redirect <= MAXIMUM_REDIRECTS; redirect++)
 	{
@@ -886,13 +1348,21 @@ int posix_browser_download_open(const char *url, const char *user_agent, int *st
 		if (*status == 200)
 		{
 			*length = size >= 0 && size <= 0x7fffffff ? (int)size : -1;
+			/* (the body: a long one, a map, but never forever) */
+			download.connection.deadline = monotonic_milliseconds() + DOWNLOAD_DEADLINE_MILLISECONDS;
 			download.open = 1;
-			download_unlock();
+			owner_put(thread_token());
 			return 1;
 		}
 		connection_free(&download.connection);
 		if (*status >= 300 && *status < 400 && location[0])
 		{
+			/* (never from https:// to plain http://) */
+			if (!http_url_redirect_allowed(current, location))
+			{
+				set_error(error, error_size, "refused a redirect away from https://", 0);
+				break;
+			}
 			/* (an address on the same host, or another's) */
 			if (location[0] == '/')
 			{
@@ -940,6 +1410,15 @@ void posix_browser_download_close(int handle)
 		return;
 	connection_free(&download.connection);
 	download.open = 0;
+	owner_put(0);
+	download_unlock();
+}
+
+void posix_browser_download_deadline(int handle, int milliseconds)
+{
+	if (handle != 1 || !download.open || milliseconds <= 0)
+		return;
+	download.connection.deadline = monotonic_milliseconds() + milliseconds;
 }
 
 
@@ -994,6 +1473,18 @@ int posix_browser_private_key(const char *path, unsigned char *key, int size)
 	return 0;
 }
 
+/* the device key (browser.c's device identity): the same, its own file */
+int posix_browser_device_key(const char *path, unsigned char *key, int size)
+{
+	return posix_browser_private_key(path, key, size);
+}
+
+/* the key bans' addresses are kept with (network_distributed.c): the same */
+int posix_browser_ban_key(const char *path, unsigned char *key, int size)
+{
+	return posix_browser_private_key(path, key, size);
+}
+
 /* a player key put in place of the one at path (a restored key): written
 to a new file beside it, then moved over it */
 int posix_browser_replace_key(const char *path, const unsigned char *key, int size)
@@ -1038,7 +1529,9 @@ Profile and the game list's reports never had a key */
 #define PRIVATE_KEY_PRIVATE(status) ((status).st_uid == getuid() && !((status).st_mode & 077))
 #endif
 
-int posix_browser_private_key(const char *path, unsigned char *key, int size)
+/* (what: "the player key", "the device key"; identity: a key whose loss
+loses the player's identity, which is never to be deleted for a new one) */
+static int private_key(const char *path, unsigned char *key, int size, const char *what, int identity)
 {
 	int attempt;
 
@@ -1061,16 +1554,19 @@ int posix_browser_private_key(const char *path, unsigned char *key, int size)
 			{
 				if (fchmod(descriptor, status.st_mode & 0700) == 0)
 				{
-					platform_log("Game list: the player key (%s) was readable by others; made private again", path);
+					platform_log("Game list: %s (%s) was readable by others; made private again", what, path);
 					status.st_mode &= ~(mode_t)077;
 				}
 			}
 #endif
 			ok = ok && PRIVATE_KEY_PRIVATE(status) && read(descriptor, key, (size_t)size) == size;
 #ifndef __ANDROID__
-			if (!ok)
-				platform_log("Game list: the player key (%s) can't be used (not a plain file of yours, or too short); "
-					"it is left as it is: don't delete it, it is your identity", path);
+			if (!ok && identity)
+				platform_log("Game list: %s (%s) can't be used (not a plain file of yours, or too short); "
+					"it is left as it is: don't delete it, it is your identity", what, path);
+			else if (!ok)
+				platform_log("Game list: %s (%s) can't be used (not a plain file of yours, or too short); "
+					"delete it and the game makes a new one", what, path);
 #endif
 			close(descriptor);
 			return ok;
@@ -1081,18 +1577,12 @@ int posix_browser_private_key(const char *path, unsigned char *key, int size)
 		/* (another copy of the game made it first: read that one) */
 		if (descriptor < 0)
 			continue;
-		/* (the PSA crypto set up first: load_certificates does; and the
-		random generator taken in turn with the requests) */
-		posix_browser_lock();
-		set_up();
-		ok = crypto_ready && psa_generate_random(key, (size_t)size) == PSA_SUCCESS;
-		posix_browser_unlock();
-		if (!ok)
-		{
-			close(descriptor);
-			unlink(path);
-			return 0;
-		}
+		/* (the system's random bytes, as Windows' BCryptGenRandom above: not
+		Mbed TLS's generator, which is taken under posix_browser_lock, and a
+		download holds that lock until it closes. A host's first ban made
+		this key on the game thread, and the game stood still for everyone
+		until the download ended, #4392) */
+		posix_random_bytes(key, (posix_ulong)size);
 		ok = write(descriptor, key, (size_t)size) == size && fsync(descriptor) == 0;
 		close(descriptor);
 		if (!ok)
@@ -1100,6 +1590,21 @@ int posix_browser_private_key(const char *path, unsigned char *key, int size)
 		return ok;
 	}
 	return 0;
+}
+
+int posix_browser_private_key(const char *path, unsigned char *key, int size)
+{
+	return private_key(path, key, size, "the player key", 1);
+}
+
+int posix_browser_device_key(const char *path, unsigned char *key, int size)
+{
+	return private_key(path, key, size, "the device key", 0);
+}
+
+int posix_browser_ban_key(const char *path, unsigned char *key, int size)
+{
+	return private_key(path, key, size, "the bans' address key", 0);
 }
 
 /* a player key put in place of the one at path (a restored key): written

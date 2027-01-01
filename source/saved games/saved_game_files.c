@@ -323,6 +323,7 @@ symbols in this file:
 #include "interface/player_ui.h"
 #include "text/text_group.h"
 #include "game_modes.h" /* port: port/linux/game/game_modes.c */
+#include "mcc_progress.h" /* port: port/common/mcc/game/mcc_progress.c */
 #include "tag_files/tag_groups.h"
 /* the saved game file checksum is an XDK content signature, and enumerated
    saved game metadata is created/deleted through the XDK save game API. */
@@ -504,6 +505,14 @@ static wchar_t saved_game_file_display_name[MAX_GAMENAME];
 
 struct saved_game_files_globals saved_game_files_globals = {0};
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+/* port: counts the changes of the saved game files' list (the mapfile: an
+entry set, removed or added, the memory units listed again), whose places
+the profiles' indices are: what player_profile.c holds of them is good
+while it stands still (saved_game_files.h) */
+volatile long saved_game_files_generation;
+#endif
+
 /* ---------- public code */
 
 void saved_game_files_initialize(
@@ -629,10 +638,18 @@ word saved_game_file_get_type(
 	return SAVED_GAME_FILE_INDEX_TYPE(profile_index);
 }
 
+/* port: Halo 2 mode's count of the changes to the profiles (one made or
+deleted, a memory unit changed, player 1's last profile written), for what
+keeps the profile it last found until they change (player_models.c) */
+HALO2(static unsigned long saved_game_files_profiles_change_count;)
+HALO2(unsigned long saved_game_files_profiles_changes(void) { return saved_game_files_profiles_change_count; })
+HALO2(void saved_game_files_profiles_changed(void) { saved_game_files_profiles_change_count++; })
+
 void saved_game_files_notify_memory_units_changed(
 	void)
 {
 	saved_game_files_globals.memory_units_dirty = TRUE;
+	HALO2(saved_game_files_profiles_changed();)
 
 	return;
 }
@@ -727,6 +744,72 @@ boolean saved_game_file_name_unique(
 	return unique;
 }
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+/* port: z:\lastprof.txt, z:\lastmpvr.txt and z:\lastmpmp.txt as this game
+last read or wrote them (it alone writes them): the menus asked for them as
+their screens opened, an open, a read and a close each on the game thread,
+which on a console's memory card wait behind any other writes. A file that
+could not be read or written is read again next time */
+static struct
+{
+	char const *path;
+	boolean held;
+	char text[MAXIMUM_FILENAME_LENGTH+1];
+} saved_game_files_last_used[] =
+{
+	{ "z:\\lastprof.txt" },
+	{ "z:\\lastmpvr.txt" },
+	{ "z:\\lastmpmp.txt" },
+};
+
+static long saved_game_files_last_used_find(
+	char const *path)
+{
+	long i;
+
+	for (i = 0; i < NUMBEROF(saved_game_files_last_used); i++)
+	{
+		if (!strcmp(saved_game_files_last_used[i].path, path))
+			return i;
+	}
+
+	return NONE;
+}
+
+/* TRUE: held, and copied to text */
+static boolean saved_game_files_last_used_get(
+	char const *path,
+	char *text)
+{
+	long i = saved_game_files_last_used_find(path);
+
+	if (i == NONE || !saved_game_files_last_used[i].held)
+		return FALSE;
+	csmemcpy(text, saved_game_files_last_used[i].text, MAXIMUM_FILENAME_LENGTH+1);
+
+	return TRUE;
+}
+
+/* (text NULL: read from the file again next time) */
+static void saved_game_files_last_used_set(
+	char const *path,
+	char const *text)
+{
+	long i = saved_game_files_last_used_find(path);
+
+	if (i == NONE)
+		return;
+	saved_game_files_last_used[i].held = text != NULL;
+	if (text)
+	{
+		csmemcpy(saved_game_files_last_used[i].text, text, MAXIMUM_FILENAME_LENGTH+1);
+		saved_game_files_last_used[i].text[MAXIMUM_FILENAME_LENGTH] = 0;
+	}
+
+	return;
+}
+#endif
+
 void saved_game_file_remember_player1_last_used_profile_directory(
 	char const *directory_path)
 {
@@ -736,6 +819,7 @@ void saved_game_file_remember_player1_last_used_profile_directory(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
 		1050,
 		directory_path);
+	HALO2(saved_game_files_profiles_changed();)
 
 	if (file_reference_create_from_path(&file, "z:\\lastprof.txt", FALSE) &&
 		file_create(&file) &&
@@ -744,13 +828,25 @@ void saved_game_file_remember_player1_last_used_profile_directory(
 		if (!file_write(&file, MAXIMUM_FILENAME_LENGTH+1, directory_path))
 		{
 			error(_error_silent, "failed to write to '%s'", "z:\\lastprof.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+			saved_game_files_last_used_set("z:\\lastprof.txt", NULL);
+#endif
 		}
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		else
+		{
+			saved_game_files_last_used_set("z:\\lastprof.txt", directory_path);
+		}
+#endif
 
 		file_close(&file);
 	}
 	else
 	{
 		error(_error_silent, "failed to open '%s'", "z:\\lastprof.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		saved_game_files_last_used_set("z:\\lastprof.txt", NULL);
+#endif
 	}
 
 	return;
@@ -767,6 +863,11 @@ boolean saved_game_file_retrieve_player1_last_used_profile_directory(
 		1076,
 		directory_path);
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	/* port: held in memory (saved_game_files_last_used) */
+	if (saved_game_files_last_used_get("z:\\lastprof.txt", directory_path))
+		return TRUE;
+#endif
 	if (file_reference_create_from_path(&file, "z:\\lastprof.txt", FALSE) &&
 		file_open(&file, FLAG(_permission_read_bit)))
 	{
@@ -785,6 +886,10 @@ boolean saved_game_file_retrieve_player1_last_used_profile_directory(
 	}
 
 	directory_path[MAXIMUM_FILENAME_LENGTH] = 0;
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	if (success)
+		saved_game_files_last_used_set("z:\\lastprof.txt", directory_path);
+#endif
 
 	return success;
 }
@@ -806,13 +911,25 @@ void saved_game_file_remember_last_used_multiplayer_variant_directory(
 		if (!file_write(&file, MAXIMUM_FILENAME_LENGTH+1, directory_path))
 		{
 			error(_error_silent, "failed to write to '%s'", "z:\\lastmpvr.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+			saved_game_files_last_used_set("z:\\lastmpvr.txt", NULL);
+#endif
 		}
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		else
+		{
+			saved_game_files_last_used_set("z:\\lastmpvr.txt", directory_path);
+		}
+#endif
 
 		file_close(&file);
 	}
 	else
 	{
 		error(_error_silent, "failed to open '%s'", "z:\\lastmpvr.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		saved_game_files_last_used_set("z:\\lastmpvr.txt", NULL);
+#endif
 	}
 
 	return;
@@ -829,6 +946,11 @@ boolean saved_game_file_retrieve_last_used_multiplayer_variant_directory(
 		1128,
 		directory_path);
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	/* port: held in memory (saved_game_files_last_used) */
+	if (saved_game_files_last_used_get("z:\\lastmpvr.txt", directory_path))
+		return TRUE;
+#endif
 	if (file_reference_create_from_path(&file, "z:\\lastmpvr.txt", FALSE) &&
 		file_open(&file, FLAG(_permission_read_bit)))
 	{
@@ -847,6 +969,10 @@ boolean saved_game_file_retrieve_last_used_multiplayer_variant_directory(
 	}
 
 	directory_path[MAXIMUM_FILENAME_LENGTH] = 0;
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	if (success)
+		saved_game_files_last_used_set("z:\\lastmpvr.txt", directory_path);
+#endif
 
 	return success;
 }
@@ -873,13 +999,25 @@ void saved_game_file_remember_last_used_multiplayer_map(
 		if (!file_write(&file, MAXIMUM_FILENAME_LENGTH+1, name))
 		{
 			error(_error_silent, "failed to write to '%s'", "z:\\lastmpmp.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+			saved_game_files_last_used_set("z:\\lastmpmp.txt", NULL);
+#endif
 		}
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		else
+		{
+			saved_game_files_last_used_set("z:\\lastmpmp.txt", name);
+		}
+#endif
 
 		file_close(&file);
 	}
 	else
 	{
 		error(_error_silent, "failed to open '%s'", "z:\\lastmpmp.txt");
+#ifdef HALO_CONSOLE_SAFE_SAVES
+		saved_game_files_last_used_set("z:\\lastmpmp.txt", NULL);
+#endif
 	}
 
 	return;
@@ -896,6 +1034,11 @@ boolean saved_game_file_retrieve_last_used_multiplayer_map(
 		1233,
 		map_name);
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	/* port: held in memory (saved_game_files_last_used) */
+	if (saved_game_files_last_used_get("z:\\lastmpmp.txt", map_name))
+		return TRUE;
+#endif
 	if (file_reference_create_from_path(&file, "z:\\lastmpmp.txt", FALSE) &&
 		file_open(&file, FLAG(_permission_read_bit)))
 	{
@@ -914,6 +1057,10 @@ boolean saved_game_file_retrieve_last_used_multiplayer_map(
 	}
 
 	map_name[MAXIMUM_FILENAME_LENGTH] = 0;
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	if (success)
+		saved_game_files_last_used_set("z:\\lastmpmp.txt", map_name);
+#endif
 
 	return success;
 }
@@ -1037,6 +1184,133 @@ boolean saved_game_file_open(
 	return success;
 }
 
+#ifdef HALO_PORT_SAFE_SAVES
+/* port: a profile written whole or not at all (halo_port_features.h). The
+Xbox wrote blam.sav in place, so a crash, a power cut or a pulled drive in
+the write left it cut short or half old, half new: its checksum failed and
+the profile came back as the defaults. The block now goes through
+halo_file_write_whole (the file is the old one or the new one, never a part
+of either), and the one there before, when its checksum is good, is kept as
+blam.sav.bak (not the blank block a new profile's file starts as):
+enumerate_memory_units takes it back for a blam.sav whose checksum fails.
+Only the profiles' files: a game variant (blam.lst) is written as before */
+
+static char const saved_game_file_backup_suffix[] = ".bak";
+
+/* the file at path read whole into block, when its checksum is good */
+static boolean saved_game_file_read_valid_block(
+	char const *path,
+	long checksum_data_size,
+	byte *block)
+{
+	struct file_reference file;
+	XCALCSIG_SIGNATURE checksum;
+	boolean valid = FALSE;
+
+	if (file_reference_create_from_path(&file, path, FALSE) &&
+		file_exists(&file) &&
+		file_open(&file, FLAG(_permission_read_bit)))
+	{
+		if (file_get_eof(&file) == SAVED_GAME_FILE_BLOCK_SIZE &&
+			file_read(&file, SAVED_GAME_FILE_BLOCK_SIZE, block))
+		{
+			saved_game_file_generate_checksum(block, (word)checksum_data_size, &checksum);
+			valid = !csmemcmp(&checksum, block+checksum_data_size, sizeof(checksum));
+		}
+		file_close(&file);
+	}
+
+	return valid;
+}
+
+static boolean saved_game_file_backup_path(
+	char const *path,
+	char *backup_path)
+{
+	return _snprintf(backup_path, MAXIMUM_FILENAME_LENGTH, "%s%s", path, saved_game_file_backup_suffix) > 0 &&
+		strlen(path) + sizeof(saved_game_file_backup_suffix) - 1 <= MAXIMUM_FILENAME_LENGTH;
+}
+
+boolean saved_game_file_write_block(
+	long profile_index,
+	void const *block,
+	boolean keep_backup)
+{
+	struct enumerated_saved_game_file file;
+	long memory_unit = SAVED_GAME_FILE_INDEX_MEMORY_UNIT(profile_index);
+	long n = SAVED_GAME_FILE_INDEX_FILE_INDEX(profile_index);
+	byte previous_block[SAVED_GAME_FILE_BLOCK_SIZE];
+	char backup_path[MAXIMUM_FILENAME_LENGTH+1];
+	boolean written = FALSE;
+
+	if (memory_unit==_memory_unit_hard_drive &&
+		(n >= 0) && (n < MAXIMUM_ENUMERATED_SAVED_GAME_FILES_ANY_TYPE_PER_MEMORY_UNIT) &&
+		get_nth_entry_in_mapfile((word)memory_unit, (word)n, &file))
+	{
+		file.path[MAXIMUM_FILENAME_LENGTH] = 0;
+
+		/* the one there now, if it is whole and not this one, is the backup
+		(a damaged one is not: the backup there stays) */
+		if (keep_backup && file.type == _saved_game_file_type_player_profile &&
+			saved_game_file_backup_path(file.path, backup_path) &&
+			saved_game_file_read_valid_block(file.path, PLAYER_PROFILE_CHECKSUM_DATA_SIZE, previous_block) &&
+			csmemcmp(previous_block, block, SAVED_GAME_FILE_BLOCK_SIZE) &&
+			!halo_file_write_whole(backup_path, previous_block, SAVED_GAME_FILE_BLOCK_SIZE))
+		{
+			error(_error_silent, "couldn't keep a backup of '%s'", file.path);
+		}
+
+		written = (boolean)halo_file_write_whole(file.path, block, SAVED_GAME_FILE_BLOCK_SIZE);
+		if (!written)
+		{
+			error(_error_silent, "couldn't write '%s' (#%d); the file is as it was", file.path, GetLastError());
+		}
+	}
+	else
+	{
+		error(_error_silent, "get_nth_entry_in_mapfile() failed in saved_game_file_write_block()");
+	}
+
+	return written;
+}
+
+/* a profile whose checksum fails taken back from its backup, when that one's
+is good: TRUE once the file is whole again */
+static boolean saved_game_file_restore_backup(
+	char const *path,
+	long checksum_data_size)
+{
+	byte block[SAVED_GAME_FILE_BLOCK_SIZE];
+	char backup_path[MAXIMUM_FILENAME_LENGTH+1];
+	boolean restored = FALSE;
+
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	/* (first the write a stop cut off between the old file's removal and the
+	new one's rename, on a console whose rename never replaces a file: its
+	whole .tmp, halo_file_write_whole) */
+	if (_snprintf(backup_path, MAXIMUM_FILENAME_LENGTH, "%s.tmp", path) > 0 &&
+		strlen(path) + 4 <= MAXIMUM_FILENAME_LENGTH &&
+		saved_game_file_read_valid_block(backup_path, checksum_data_size, block))
+	{
+		restored = (boolean)halo_file_write_whole(path, block, SAVED_GAME_FILE_BLOCK_SIZE);
+		error(_error_silent, restored ? "'%s' was damaged: restored from its unfinished save" :
+			"'%s' was damaged: its unfinished save could not be put back", path);
+		if (restored)
+			return TRUE;
+	}
+#endif
+	if (saved_game_file_backup_path(path, backup_path) &&
+		saved_game_file_read_valid_block(backup_path, checksum_data_size, block))
+	{
+		restored = (boolean)halo_file_write_whole(path, block, SAVED_GAME_FILE_BLOCK_SIZE);
+		error(_error_silent, restored ? "'%s' was damaged: restored from its backup" :
+			"'%s' was damaged: its backup could not be put back", path);
+	}
+
+	return restored;
+}
+#endif
+
 boolean synchronize_metadata_display_name_with_profile_name(
 	long profile_index,
 	wchar_t *game_display_name)
@@ -1101,6 +1375,8 @@ boolean synchronize_metadata_display_name_with_profile_name(
 							_snprintf(new_path, MAXIMUM_FILENAME_LENGTH, "%s%s", save_game_directory, "blam.sav");
 							new_path[MAXIMUM_FILENAME_LENGTH] = 0;
 							success = (boolean)CopyFileA(file.path, new_path, TRUE);
+							/* port: preserve the MCC-only companion before the old directory is deleted. */
+							if (success) success = mcc_progress_copy(file.path, save_game_directory);
 
 							if (success == TRUE)
 							{
@@ -1271,6 +1547,9 @@ static boolean set_nth_entry_in_mapfile(
 {
 	boolean success = FALSE;
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	saved_game_files_generation++;
+#endif
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
 		2018,
@@ -1356,6 +1635,8 @@ long create_enumerated_saved_game_file(
 	struct file_reference saved_game_file;
 	long new_profile_index = NONE;
 	short file_system_check;
+
+	HALO2(saved_game_files_profiles_changed();)
 
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
@@ -1506,6 +1787,7 @@ boolean delete_enumerated_saved_game_file(
 	struct enumerated_saved_game_file file;
 	boolean success = FALSE;
 
+	HALO2(saved_game_files_profiles_changed();)
 	if (saved_game_files_globals.memory_units_dirty)
 	{
 		error(_error_silent, "failed to delete saved game file because memory units have been inserted/removed");
@@ -1798,6 +2080,8 @@ void saved_game_files_delete_all_custom_profiles(
 	long number_of_enumerated_files = 0;
 	unsigned long memory_unit_index;
 
+	HALO2(saved_game_files_profiles_changed();)
+
 	memory_unit_index = _memory_unit_hard_drive;
 
 	while (memory_unit_index <= _memory_unit_hard_drive)
@@ -1971,6 +2255,13 @@ static void enumerate_memory_units(
 									{
 										error(_error_silent, "failed to open saved game file to verify checksum");
 									}
+#ifdef HALO_PORT_SAFE_SAVES
+									/* port: a damaged profile taken back from its backup (above) */
+									if (!file.valid && file.type == _saved_game_file_type_player_profile)
+									{
+										file.valid = saved_game_file_restore_backup(file.path, checksum_data_size);
+									}
+#endif
 
 									if (!enumerate_saved_game_file(&file))
 									{
@@ -2112,6 +2403,9 @@ static boolean enumerate_mapfile_start(
 {
 	boolean success;
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	saved_game_files_generation++;
+#endif
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
 		1883,
@@ -2318,6 +2612,7 @@ static short enumerate_default_playlist_profiles(
 	}
 	else
 	{
+		HALO2(/* port: Halo 2 mode's menus load Halo 2's mainmenu.map, which has no Halo 1 ui tags: Halo 1's defaults are not there to list, and Halo 2's profiles are its own (title_profile.c) */ if (!HALO2_MODE()))
 		error(_error_silent, "failed to enumerate default playlist files because their name string list tag was not loaded");
 	}
 
@@ -2396,6 +2691,7 @@ static short enumerate_default_player_profiles(
 	}
 	else
 	{
+		HALO2(/* port: Halo 2 mode's menus load Halo 2's mainmenu.map, which has no Halo 1 ui tags: Halo 1's defaults are not there to list, and Halo 2's profiles are its own (title_profile.c) */ if (!HALO2_MODE()))
 		error(_error_silent, "failed to enumerate default player profile files because their name string list tag was not loaded");
 	}
 
@@ -2409,6 +2705,9 @@ static boolean append_entry_to_mapfile(
 {
 	boolean success = FALSE;
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	saved_game_files_generation++;
+#endif
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
 		2081,
@@ -2488,6 +2787,9 @@ static boolean remove_nth_entry_in_mapfile(
 	unsigned long next_entry_offset;
 	boolean success = FALSE;
 
+#ifdef HALO_CONSOLE_SAFE_SAVES
+	saved_game_files_generation++;
+#endif
 	match_assert(
 		"c:\\halo\\SOURCE\\saved games\\saved_game_files.c",
 		2170,

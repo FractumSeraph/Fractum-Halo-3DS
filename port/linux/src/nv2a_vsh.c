@@ -18,6 +18,7 @@ before that conversion where it can keep it, and otherwise inverts the
 transform.
 */
 
+#include "plasma_model_shader.h"
 #include "xgpu.h"
 
 #include <stdlib.h>
@@ -126,7 +127,11 @@ static void operand(struct xgpu_text *text, const DWORD *instruction, char which
 	operand_fields(instruction, which, &fields);
 	index = fields.index;
 	mux = fields.mux;
-	xgpu_text_append(text, "%s", fields.negate ? "-" : "");
+	/* (a negated operand is written times -1.0, not with a leading "-":
+	Nvidia Shield TV's GL ES driver drops the minus of a negated swizzled
+	operand, so skinning's "1 - weight" came out "1 + weight", #2118. The
+	same value on every driver, -0.0 included) */
+	xgpu_text_append(text, "%s", fields.negate ? "(" : "");
 	switch (mux)
 	{
 	case _mux_temporary:
@@ -141,7 +146,8 @@ static void operand(struct xgpu_text *text, const DWORD *instruction, char which
 		break;
 	case _mux_constant:
 		if (relative)
-			xgpu_text_append(text, "c[clamp(a0 + %lu, 0, %d)]", field(instruction, 1, 13, 8), XGPU_VERTEX_CONSTANT_COUNT - 1);
+			xgpu_text_append(text, "c[int(clamp(nv2a_a0 + %lu.0, 0.0, %d.0))]", field(instruction, 1, 13, 8),
+				XGPU_VERTEX_CONSTANT_COUNT - 1);
 		else
 			xgpu_text_append(text, "c[%lu]", field(instruction, 1, 13, 8));
 		break;
@@ -151,6 +157,7 @@ static void operand(struct xgpu_text *text, const DWORD *instruction, char which
 	}
 	xgpu_text_append(text, ".%c%c%c%c",
 		swizzle_names[swizzle[0]], swizzle_names[swizzle[1]], swizzle_names[swizzle[2]], swizzle_names[swizzle[3]]);
+	xgpu_text_append(text, "%s", fields.negate ? " * -1.0)" : "");
 }
 
 /* ---------- model lighting
@@ -232,6 +239,8 @@ BOOL nv2a_vertex_shader_lighting(const DWORD *instructions, unsigned long instru
 			break;
 	}
 	diffuse = distant[0] = distant[1] = point[0] = point[1] = count;
+	lighting->world_found = lighting->world_wanted = FALSE;
+	lighting->world_instruction = lighting->world_register = 0;
 	for (index = 0; index < count; index++)
 	{
 		const DWORD *instruction = instructions + index * 4;
@@ -291,6 +300,16 @@ BOOL nv2a_vertex_shader_lighting(const DWORD *instructions, unsigned long instru
 		{
 			translucency = TRUE;
 		}
+		/* the world position: the first row of the world-to-clip product
+		(a dph, or a dp4), from a temporary unswizzled */
+		if (!lighting->world_found && (mac == _mac_dph || mac == _mac_dp4) && b.mux == _mux_constant &&
+			!field(instruction, 3, 1, 1) && constant == (unsigned long)(XGPU_VERTEX_CONSTANT_BIAS - 96) &&
+			a.mux == _mux_temporary && a.index < 12 && !a.negate && xyz_unswizzled(&a))
+		{
+			lighting->world_found = TRUE;
+			lighting->world_instruction = index;
+			lighting->world_register = a.index;
+		}
 		if ((a.mux == _mux_constant || b.mux == _mux_constant || c.mux == _mux_constant) &&
 			!field(instruction, 3, 1, 1) && constant >= XGPU_VERTEX_CONSTANT_BIAS - 79 &&
 			constant <= XGPU_VERTEX_CONSTANT_BIAS - 74)
@@ -335,11 +354,8 @@ static const char shader_prologue[] =
 	/* the #version line comes first, from the context's capabilities */
 	"precision highp float;\n"
 	"precision highp int;\n"
-#elif defined(__APPLE__)
-	"#version 410 core\n"
-#else
-	"#version 450 core\n"
 #endif
+	/* (the desktop's #version line comes first too: XGPU_GL_VERSION_LINE) */
 	"uniform vec4 c[192];\n"
 	"uniform vec4 viewport_scale;\n"
 	"uniform vec4 viewport_offset;\n"
@@ -349,6 +365,9 @@ static const char shader_prologue[] =
 	/* a fade above a height on the model (d3d8_gl_set_height_fade): off
 	while w is zero */
 	"uniform vec4 height_fade;\n"
+	/* D3DRS_ZBIAS's depth units with display.reversed_depth, in the
+	depth the vertex program writes (d3d8_gl.c, draw_uniforms) */
+	"uniform float depth_bias;\n"
 	"out vec4 xD0;\n"
 	"out vec4 xD1;\n"
 	"out vec4 xB0;\n"
@@ -366,6 +385,8 @@ static const char shader_prologue[] =
 	"	int z = int(p) >> 22;\n"
 	"	return vec4(float(x) / 1023.0, float(y) / 1023.0, float(z) / 511.0, 1.0);\n"
 	"}\n"
+	/* NV2A_FINITE (nv2a_psh.c's too) */
+	NV2A_FINITE
 	"vec4 nv2a_rcc(float x)\n"
 	"{\n"
 	"	float r = 1.0 / x;\n"
@@ -465,30 +486,69 @@ static void reversed_depth_instruction(struct xgpu_text *text, const DWORD *inst
 			rows->other = TRUE;
 	}
 }
+/* Halo 3 mode's object program (h3_obj8.inc): set around one translation, the program hands on the lengths of its
+vertex attributes 3 and 2 (a model vertex's tangent and binormal, which no translated model program reads) as
+xVertexExtra: a Halo 3 model's per-vertex light transfer is stored there by its make. 0 everywhere else: the text is
+unchanged */
+#ifdef HALO_HALO2
+int nv2a_vertex_extra_output = 0;
+/* Halo 2 mode's sun shadows (h2_sun_shadows_bgfx.inl): set around one translation without the lighting, the program
+hands on as xWorldPosition the position its first world-to-clip row (c[-96]) is multiplied with, a temporary or an
+input. 0 everywhere else: the text is unchanged */
+int nv2a_world_output = 0;
+#endif
 
 char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instruction_count,
-	unsigned long packed_attribute_mask, const struct nv2a_vertex_lighting *lighting)
+	unsigned long packed_attribute_mask, const struct nv2a_vertex_lighting *lighting, BOOL plasma_model)
 {
 	struct xgpu_text text = { 0 };
 	unsigned long index;
 	struct reversed_depth_rows rows;
 	BOOL position_converted = FALSE, reversed_rows;
+	/* the Light effects' point lights (plasma_model_shader.c): a model
+	lighting program with two point lights */
+	struct nv2a_vertex_lighting plasma_lighting;
+#ifdef HALO_HALO2
+	BOOL world_written = FALSE;
+#endif
+	/* each register's packed bit, read from memory at each test: the Xbox
+	360's compiler unrolled both loops, kept each test's result in a saved
+	condition register field across the calls between them, and read the
+	second loop's from a field three along (bits 12 higher), so inputs were
+	declared unpacked and then unpacked, and every vertex shader with
+	NORMPACKED3 inputs failed to compile there */
+	volatile unsigned char packed[XGPU_VERTEX_ATTRIBUTE_COUNT];
+
+	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
+		packed[index] = (unsigned char)((packed_attribute_mask >> index) & 1);
+	plasma_model = plasma_model && nv2a_vertex_shader_lighting(instructions, instruction_count, &plasma_lighting) &&
+		plasma_lighting.lights == 2;
 
 	rows.z_row = rows.w_row = -1;
 	rows.other = FALSE;
 
 #ifdef HALO_GLES
 	xgpu_text_append(&text, "#version %s\n", xgpu_capabilities.shading_language);
+#else
+	xgpu_text_append(&text, "%s", XGPU_GL_VERSION_LINE);
 #endif
 	xgpu_text_append(&text, "%s", shader_prologue);
+	if (plasma_model)
+		plasma_model_emit_uniform(&text);
 	/* (the pixel shader's model_lighting; the normal's length in w) */
 	if (lighting)
 		xgpu_text_append(&text, "out vec4 xWorldNormal;\n");
-	if (lighting && lighting->lights == 2)
+	if (lighting && (lighting->lights == 2 || (lighting->world_wanted && lighting->world_found)))
 		xgpu_text_append(&text, "out vec3 xWorldPosition;\n");
+#ifdef HALO_HALO2
+	if (nv2a_vertex_extra_output)
+		xgpu_text_append(&text, "out vec2 xVertexExtra;\n");
+	if (nv2a_world_output && !lighting)
+		xgpu_text_append(&text, "out vec3 xWorldPosition;\n");
+#endif
 	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
 	{
-		if (packed_attribute_mask & (1UL << index))
+		if (packed[index])
 			xgpu_text_append(&text, "layout(location = %lu) in uint v%lu_packed;\n", index, index);
 		else
 			xgpu_text_append(&text, "layout(location = %lu) in vec4 v%lu_in;\n", index, index);
@@ -497,7 +557,7 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 	xgpu_text_append(&text, "void main()\n{\n");
 	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)
 	{
-		if (packed_attribute_mask & (1UL << index))
+		if (packed[index])
 			xgpu_text_append(&text, "\tvec4 v%lu = unpack_normpacked3(v%lu_packed);\n", index, index);
 		else
 			xgpu_text_append(&text, "\tvec4 v%lu = v%lu_in;\n", index, index);
@@ -512,11 +572,22 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		"\tvec4 oT0 = vec4(0.0, 0.0, 0.0, 1.0), oT1 = vec4(0.0, 0.0, 0.0, 1.0);\n"
 		"\tvec4 oT2 = vec4(0.0, 0.0, 0.0, 1.0), oT3 = vec4(0.0, 0.0, 0.0, 1.0);\n"
 		"\tvec4 oFog = vec4(1.0), oPts = vec4(point_size), oUnused = vec4(0.0);\n"
-		"\tint a0 = 0;\n"
+		/* the address register, a whole number kept as a float, and the
+		constants it picks clamped as floats: a stricter compiler (Wine's
+		"Gladio" OpenGL 3.3) had no integer clamp and took the name a0 for
+		a float it could not assign, and every skinned model's shader
+		failed there (#2827) */
+		"\tfloat nv2a_a0 = 0.0;\n"
 		"\tvec4 A, B, C, mac, ilu;\n");
 	xgpu_text_append(&text, "\tvec4 clip_position = vec4(0.0);\n\tbool clip_captured = false;\n");
 	if (xgpu_reversed_depth)
 		xgpu_text_append(&text, "\tfloat reversed_z = 0.0;\n");
+#ifdef HALO_HALO2
+	if (nv2a_world_output && !lighting)
+		xgpu_text_append(&text, "\txWorldPosition = vec3(0.0);\n");
+	if (nv2a_vertex_extra_output)
+		xgpu_text_append(&text, "\txVertexExtra = vec2(length(v3.xyz), length(v2.xyz));\n");
+#endif
 
 	for (index = 0; index < instruction_count; index++)
 	{
@@ -542,9 +613,30 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		}
 		if (lighting && lighting->lights == 2 && index == lighting->position_instruction)
 			xgpu_text_append(&text, "\txWorldPosition = r%lu.xyz;\n", lighting->position_register);
+		if (lighting && lighting->lights != 2 && lighting->world_wanted && lighting->world_found &&
+			index == lighting->world_instruction)
+		{
+			xgpu_text_append(&text, "\txWorldPosition = r%lu.xyz;\n", lighting->world_register);
+		}
 		xgpu_text_append(&text, "\tA = "); operand(&text, instruction, 'A', relative); xgpu_text_append(&text, ";\n");
 		xgpu_text_append(&text, "\tB = "); operand(&text, instruction, 'B', relative); xgpu_text_append(&text, ";\n");
 		xgpu_text_append(&text, "\tC = "); operand(&text, instruction, 'C', relative); xgpu_text_append(&text, ";\n");
+#ifdef HALO_HALO2
+		if (nv2a_world_output && !lighting && !world_written && (mac == _mac_dph || mac == _mac_dp4) && !relative &&
+			field(instruction, 1, 13, 8) == (unsigned long)(XGPU_VERTEX_CONSTANT_BIAS - 96))
+		{
+			struct operand_fields b;
+
+			operand_fields(instruction, 'B', &b);
+			if (b.mux == _mux_constant)
+			{
+				xgpu_text_append(&text, "\txWorldPosition = A.xyz;\n");
+				world_written = TRUE;
+			}
+		}
+#endif
+		if (plasma_model)
+			plasma_model_emit_vertex(&text, instruction, index, &plasma_lighting);
 
 		switch (mac)
 		{
@@ -592,7 +684,7 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		/* results are written only after both units have read their inputs */
 		if (mac == _mac_arl)
 		{
-			xgpu_text_append(&text, "\ta0 = int(floor(mac.x + 0.001));\n");
+			xgpu_text_append(&text, "\tnv2a_a0 = floor(mac.x + 0.001);\n");
 		}
 		else if (mac != _mac_nop && mac_mask)
 		{
@@ -678,6 +770,15 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 	{
 		xgpu_text_append(&text, "\tposition.z = position.w - position.z;\n");
 	}
+	/* A z bias moves a decal's depth toward the camera by a number of the
+	Xbox's 24-bit depth units. A polygon offset's units in a floating-point
+	depth buffer are a part of the depth itself, which reversed is small far
+	away: 8 of them moved a decal a hundredth of what the Xbox did at ten
+	world units, and an additive light on a curved hull (the Pelican's)
+	sank into it in slivers. So the units are added here, in the Xbox's
+	measure; the polygon offset keeps only the slope (d3d8_gl.c). */
+	if (xgpu_reversed_depth)
+		xgpu_text_append(&text, "\tposition.z += depth_bias * position.w;\n");
 	xgpu_text_append(&text,
 		/* A position whose w is zero, or is not a number, is the clip-space
 		origin: the screen conversion's reciprocal is clamped rather than
@@ -691,24 +792,30 @@ char *nv2a_vertex_shader_to_glsl(const DWORD *instructions, unsigned long instru
 		which the clipper also takes. */
 		"\tif (!(abs(position.w) > 0.0))\n"
 		"\t\tposition = vec4(0.0, 0.0, 0.0, -1.0);\n"
-		"\tgl_Position = position;\n"
-#ifdef HALO_GL_NO_CLIP_CONTROL
-		/* what glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) does on desktop
-		GL 4.5: rows from the top, depth 0..1 (OpenGL ES and macOS's 4.1 have
-		no glClipControl) */
-		"\tgl_Position.y = -gl_Position.y;\n"
-		"\tgl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n"
-#endif
+		"\tgl_Position = position;\n");
+	/* what glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) does on desktop GL
+	4.5: rows from the top, depth 0..1 (OpenGL ES, macOS's 4.1 and an older
+	driver's path have no glClipControl: xgpu.h) */
+	if (XGPU_GL_LEGACY)
+	{
+		xgpu_text_append(&text,
+			"\tgl_Position.y = -gl_Position.y;\n"
+			"\tgl_Position.z = 2.0 * gl_Position.z - gl_Position.w;\n");
+	}
+	xgpu_text_append(&text,
 		"\tgl_PointSize = oPts.x;\n"
-		"\txD0 = clamp(oD0, 0.0, 1.0);\n"
-		"\txD1 = clamp(oD1, 0.0, 1.0);\n"
-		"\txB0 = clamp(oB0, 0.0, 1.0);\n"
-		"\txB1 = clamp(oB1, 0.0, 1.0);\n"
-		"\txT0 = oT0;\n"
-		"\txT1 = oT1;\n"
-		"\txT2 = oT2;\n"
-		"\txT3 = oT3;\n"
-		"\txFog = oFog.x;\n"
+		/* (no color, coordinate or fog not a number: nv2a_finite). The
+		colors are clamped after it; the texture coordinates and fog are not,
+		so an infinite one goes on as it is, as it did before */
+		"\txD0 = clamp(nv2a_finite(oD0), 0.0, 1.0);\n"
+		"\txD1 = clamp(nv2a_finite(oD1), 0.0, 1.0);\n"
+		"\txB0 = clamp(nv2a_finite(oB0), 0.0, 1.0);\n"
+		"\txB1 = clamp(nv2a_finite(oB1), 0.0, 1.0);\n"
+		"\txT0 = nv2a_finite(oT0);\n"
+		"\txT1 = nv2a_finite(oT1);\n"
+		"\txT2 = nv2a_finite(oT2);\n"
+		"\txT3 = nv2a_finite(oT3);\n"
+		"\txFog = nv2a_finite(oFog).x;\n"
 		"}\n");
 	return text.buffer;
 }
@@ -726,6 +833,12 @@ char *nv2a_fixed_function_glsl(void)
 
 #ifdef HALO_GLES
 	xgpu_text_append(&text, "#version %s\n", xgpu_capabilities.shading_language);
+#else
+	/* (port, this fork: the desktop's too, as nv2a_vertex_shader_to_glsl's:
+	since ChupathingyCE's older drivers' path, 8815a3e49, the prologue has
+	none, and without it every fixed-function draw, the loading screen's
+	light bar, failed to compile and crashed in vertex_shader_get) */
+	xgpu_text_append(&text, "%s", XGPU_GL_VERSION_LINE);
 #endif
 	xgpu_text_append(&text, "%s", shader_prologue);
 	for (index = 0; index < XGPU_VERTEX_ATTRIBUTE_COUNT; index++)

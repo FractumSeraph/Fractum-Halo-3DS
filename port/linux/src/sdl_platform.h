@@ -14,6 +14,15 @@ controller emulation (see sdl_platform.c).
 
 #define PLATFORM_MOUSE_BUTTON_COUNT 8
 
+/* the window closed, or the game was told to quit: logs "window closed",
+lets go of the OpenGL context and the window, and exits (sdl_platform.c) */
+void platform_exit_window_closed(void);
+/* the OpenGL context let go of and the window destroyed before an exit that
+starts the game again (as platform_exit_window_closed does): an overlay
+hooked into OpenGL (MangoHud) crashed on a context still current as the
+process went down */
+void platform_release_window(void);
+
 struct platform_input_state
 {
 	unsigned char keys[SDL_SCANCODE_COUNT];
@@ -45,6 +54,15 @@ void halo_input_shown_name(const char *binding, char *shown, size_t size);
 
 /* whether a menu is up (halo_ui_pointer_update, every frame) */
 void platform_menus_set_active(BOOL active);
+#ifdef HALO_STEAM_DECK
+/* the menus' own update, each frame: whether they are up (the Steam Deck
+build's menu frame cap, tuning.menu_fps) */
+void platform_menus_drawn(BOOL active);
+/* how long the Deck last slept, in milliseconds, if it woke within the
+last within_milliseconds; 0 if not (CLOCK_BOOTTIME against CLOCK_MONOTONIC,
+each frame: the Steam Deck build's) */
+unsigned int platform_slept_recently(unsigned int within_milliseconds);
+#endif
 /* rebinding a control (Settings > Controls Setup): from now the next key,
 mouse button or wheel turn is taken, and none reaches the game or the
 menus; nor does the keyboard after, until every key and button is up */
@@ -76,8 +94,14 @@ sees */
 void platform_input_scheme_used(void *gamepad);
 
 /* whether the game runs without anyone to answer a question (a test run, a
-null renderer, the Steam Deck's Game Mode): no launcher, no message boxes */
+null renderer, the Steam Deck's Game Mode): no message boxes */
 BOOL platform_run_is_quiet(void);
+/* whether it runs without anyone to watch it (a test run, a null renderer;
+not Game Mode, which shows the setup screen, drawn in the game's own window):
+no setup screen either */
+BOOL platform_run_is_unwatched(void);
+/* whether this is the thread with the window and its events */
+int platform_on_event_thread(void);
 
 /* the maps out of a file the player picked (the first start, the
 launcher's Add maps), on a thread of their own: the kind of file it is
@@ -91,15 +115,44 @@ enum
 	PLATFORM_IMPORT_XBOX_DISC,
 	PLATFORM_IMPORT_HALO_PC_DISC,
 	PLATFORM_IMPORT_CE_INSTALLER,
+	PLATFORM_IMPORT_SPV3,
+	/* (Halo 2's Xbox disc, Halo 3's Xbox 360 disc: their maps folder whole
+	into maps_halo2_xbox, maps_halo3_xbox360; builds with Halo 2 mode) */
+	PLATFORM_IMPORT_HALO2_DISC,
+	PLATFORM_IMPORT_HALO3_DISC,
 };
 int platform_import_kind(const char *path);
 BOOL platform_import_start(int kind, const char *image, const char *destination, char *error, int error_size);
+/* the import under way stopped (SPV3's install; the others run to their end) */
+void platform_import_cancel(void);
 BOOL platform_import_poll(char *file, int file_size, unsigned long long *done, unsigned long long *total,
 	BOOL *succeeded, char *error, int error_size);
 
+/* RecompLauncher's setup step: with --prepare on the command line, the maps
+copied out of the files named after it (--game=, --pc=, --halo2=, --halo3=)
+with no window, and the game exits; without it, nothing (sdl_platform.c) */
+void platform_prepare_from_command_line(void);
 BOOL platform_sdl_initialize(void);
 /* creates the window and makes its OpenGL context current on this thread */
 BOOL platform_video_initialize(unsigned long width, unsigned long height);
+#if defined(HALO_BGFX) || defined(HALO_VULKAN)
+/* the window again for OpenGL, when bgfx does not start (d3d8_bgfx.inl) */
+BOOL platform_video_reopen_for_gl(void);
+#ifdef HALO_VULKAN
+/* the one-time questions after a fallback (d3d8_vk.inl): to stay on OpenGL
+ES, or on the phone's own Vulkan driver, for good */
+void platform_offer_opengl_es(void);
+void platform_offer_system_driver(const char *driver);
+/* display.vk_driver's start note, for both of Android's Vulkan renderers
+(sdl_platform.c): the driver to open, and the note taken back */
+const char *platform_vk_driver_begin(void);
+void platform_vk_driver_note_clear(void);
+#endif
+/* display.renderer chooses bgfx: "bgfx", or on Windows "d3d11" or "d3d12"
+(bgfx on Direct3D 11 or 12), or on Windows and Linux "bgfx-gl" (bgfx's
+own OpenGL) */
+BOOL platform_bgfx_chosen(void);
+#endif
 #if !defined(HALO_ANDROID) || defined(HALO_BROWSER)
 BOOL platform_screen_mode(long *width, long *height);
 #endif
@@ -108,6 +161,11 @@ display's modes the game can draw at, largest first, each once, but the
 display's own (Native), and display.resolution's where it is none of them;
 how many. None on Android. */
 int platform_display_resolutions(long *widths, long *heights, int maximum);
+/* the size Native is: the window's display's own, in pixels; 0 if not
+known (Android) */
+int platform_display_native_size(long *width, long *height);
+/* whether fullscreen can set the refresh rate: Windows, and an X server's own display */
+int platform_refresh_rates_settable(void);
 /* Video Setup's window sizes: those of each shape (4:3, 16:10, 16:9, 21:9)
 that fit the desktop, and display.window_size's; how many. None on
 Android. */
@@ -121,15 +179,24 @@ int platform_audio_devices(int recording, char (*names)[PLATFORM_AUDIO_DEVICE_NA
 the system's default for "default", or one not found */
 SDL_AudioDeviceID platform_audio_device(int recording, const char *name);
 void platform_video_drawable_size(int *width, int *height);
-#ifndef HALO_ANDROID
 /* whether the window's display shows HDR, with the desktop's white (in
-scRGB's units, 1.0 being 80 nits) and how many times brighter than it the
-display goes (1.0 without HDR) */
+scRGB's units, 1.0 being 80 nits; 1.0 for macOS's EDR) and how many times
+brighter than it the display goes (1.0 without HDR); and whether the
+window's pixels are floating point (display.hdr_output, scRGB) */
 BOOL platform_video_hdr(float *sdr_white, float *headroom);
+BOOL platform_video_float_window(void);
+#ifdef HALO_IOS
+/* the part of the drawable the picture is shown in, in pixels from its top
+left: all of it, but where the platform keeps part for itself (iPhone Duo
+held part open like a laptop, its touch controls below the fold) */
+void platform_video_present_area(int *x, int *y, int *width, int *height);
 #endif
 /* the window's mode and size and V-Sync, from config.toml as Settings has
 just written it (the main thread's) */
 void platform_display_apply(void);
+/* the frame's end, every renderer's: OpenGL's window swapped (bgfx and the
+Android Vulkan renderer present on their own first), then the clock that
+holds display.max_fps with V-Sync off, or display.vrr's ceiling */
 void platform_video_swap(void);
 #ifdef HALO_BROWSER
 /* Browser performance meter: the main-loop callback brackets one sample;
@@ -138,10 +205,30 @@ void platform_web_frame_begin(void);
 void platform_web_frame_end(void);
 void platform_web_frame_stopped(long connection);
 #endif
+/* How every renderer shows its frames, from display.vsync, display.vrr and
+tuning.present_mode, decided here once for all of them: OpenGL's swap
+interval (sdl_platform.c), bgfx's reset flags and Vulkan present mode
+(d3d8_bgfx.inl, tools/bgfx-patches) and the Android Vulkan renderer's
+swapchain (d3d8_vk.inl, port/android/host/host_vk_present.c). */
+enum
+{
+	/* V-Sync off: each frame shown at once, torn if need be */
+	PLATFORM_PRESENT_IMMEDIATE,
+	/* each frame waits for the display (V-Sync on, or VRR) */
+	PLATFORM_PRESENT_VBLANK,
+	/* tuning.present_mode = "adaptive": each frame waits, but one that
+	missed the display is shown at once, with a tear */
+	PLATFORM_PRESENT_ADAPTIVE,
+};
+int platform_present_mode(void);
+/* the window's display's refresh rate in Hz, 0 where it is not known */
+float platform_display_refresh_rate(void);
 /* frames between the 30 Hz ticks at the display's refresh rate, unless
 display.interpolation is false (port/linux/game/render_interpolation.c) */
 int halo_interpolation_enabled(void);
 void platform_mouse_capture(BOOL capture);
+/* the window lost the focus to another, and hasn't got it back */
+BOOL platform_window_unfocused(void);
 
 /* handles the window's and input devices' events; main thread only, a no-op
 elsewhere; on Android this is where finger events reach touch_input.c, which
@@ -152,8 +239,27 @@ void platform_show_message(const char *title, const char *message);
 (xinput_sdl.c); taken, the request is cleared (d3d8_gl.c, at presentation) */
 void platform_screenshot_request(void);
 BOOL platform_screenshot_take_request(void);
+/* the game could not start: a box when someone watches (shell_xbox.c) */
+void platform_start_failed(void);
+/* after a bgfx start that did not get going (failed_name, its backend's
+word), or while one is left out since an earlier start (earlier): asks
+whether to stay on the renderer drawing now, or try it again */
+void platform_offer_renderer(const char *failed_name, const char *failed_word, int earlier);
 /* a snapshot of the input state; consume_motion resets the mouse deltas */
 void platform_input_read(struct platform_input_state *state, BOOL consume_motion);
+/* a trigger past this (of SDL's 0 to 32767) is pulled */
+#define PLATFORM_GAMEPAD_TRIGGER_PRESSED 8000
+/* a gamepad's buttons pressed (bits by SDL_GamepadButton) and triggers pulled
+(bit 0 the left, 1 the right) since this was last asked of it, by its
+joystick ID: the controller's reading ORs them into what is held, so a tap
+between two readings still counts */
+void platform_gamepad_presses_take(Uint32 id, Uint32 *buttons, unsigned int *triggers);
+#ifdef HALO_PORT_GYRO_SDL
+/* a gamepad's sensor reading (SDL_EVENT_GAMEPAD_SENSOR_UPDATE), for gyro
+aiming (xinput_sdl.c): sensor is SDL's SDL_SENSOR_GYRO or SDL_SENSOR_ACCEL,
+data its three values, timestamp_ns when it was read */
+void platform_gamepad_sensor(Uint32 id, int sensor, const float *data, Uint64 timestamp_ns);
+#endif
 /* the pointer in the menus (d3d8_gl.c, halo_ui_pointer_update) */
 struct platform_ui_pointer
 {
@@ -170,6 +276,8 @@ struct platform_ui_pointer
 	float down_x, down_y;
 	/* the pointer is the touchscreen (touch_input.c), not a mouse */
 	BOOL touch;
+	/* the left button held now (a scroll bar's drag); the mouse only */
+	BOOL left_down;
 };
 /* says whether a menu is up; the mouse is released for the menus (desktop),
 or the touchscreen goes to them (Android); a change of mode drops the gesture
@@ -182,6 +290,7 @@ BOOL platform_ui_pointer_read(struct platform_ui_pointer *pointer);
 /* debug.test_input's mouse: a move (button 0), a click of an SDL button, or
 wheel notches, at a point of the window (desktop builds) */
 void platform_test_pointer_event(float x, float y, int button, int wheel);
+void platform_test_pointer_button(float x, float y, int button, int down);
 
 /* returns the window's size in the units that pointer positions come in,
 which differ from the drawable's pixels on displays that scale */
@@ -196,7 +305,22 @@ Android also the game's own keyboard: the system's on-screen keyboard up
 while it is, where there is one that text input shows (Steam's, Android's on
 a touchscreen); each field begun brings it up again */
 void platform_screen_keyboard(BOOL show, BOOL password);
+#ifdef HALO_ANDROID
+/* whether the keyboard last brought up is gone though the game still asks for
+it (closed by hand, with back), or never came */
+BOOL platform_screen_keyboard_lost(void);
+#endif
 BOOL platform_next_keystroke(struct platform_keystroke *keystroke);
+/* debug.test_input's typing (press: and type:): a key pressed and let go,
+as the keyboard's would be, into the keystrokes the game reads (a text
+box's, the console's); modifiers are SDL's (SDL_KMOD_*) */
+void platform_test_keystroke(int scancode, int modifiers);
+/* the same, a key's press or its letting go alone (hold:'s, held between
+them) */
+void platform_test_key(int scancode, int modifiers, int down);
+/* nonzero when a key, mouse button or touch was pressed since the last call
+(which forgets them): a movie's skip (bink_playback.c) */
+int platform_movie_skip_pressed(void);
 /* the multiplayer scoreboard (game_engine.c) open or not: while it is, the
 mouse wheel and Page Up/Down scroll it instead of switching weapons; how
 far they moved it since the last call (notches and pages, down positive) */

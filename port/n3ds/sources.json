@@ -1,5 +1,6 @@
 {
   "include_dirs": [
+    "port/n3ds/include/fork_first",
     "source",
     "source/main",
     "source/cseries",
@@ -1312,7 +1313,7 @@
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/follow_camera.c",
+      "source": "port/common/ui/game/follow_camera.c",
       "compiler": "clang"
     },
     {
@@ -1333,10 +1334,6 @@
     },
     {
       "source": "port/linux/game/network_rules.c",
-      "compiler": "clang"
-    },
-    {
-      "source": "port/linux/game/network_aim_assist.c",
       "compiler": "clang"
     },
     {
@@ -3221,11 +3218,11 @@
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/map_families.c",
+      "source": "port/common/content/game/map_families.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ui_map_list.c",
+      "source": "port/common/ui/game/ui_map_list.c",
       "compiler": "clang"
     },
     {
@@ -3236,7 +3233,7 @@
       ]
     },
     {
-      "source": "port/linux/src/map_art.c",
+      "source": "port/common/content/host/map_art.c",
       "compiler": "clang",
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1"
@@ -3345,7 +3342,7 @@
       "compiler": "clang"
     },
     {
-      "source": "port/linux/src/map_file_hash.c",
+      "source": "port/common/content/host/map_file_hash.c",
       "compiler": "clang",
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1"
@@ -3356,7 +3353,7 @@
       "compiler": "gcc"
     },
     {
-      "source": "port/linux/src/touch_menu.c",
+      "source": "port/common/input/host/touch_menu.c",
       "compiler": "gcc"
     },
     {
@@ -3372,35 +3369,35 @@
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_bsp.c",
+      "source": "port/common/content/game/ce_bsp.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_functions.c",
+      "source": "port/common/content/game/ce_functions.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_hud.c",
+      "source": "port/common/content/game/ce_hud.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_map_checks.c",
+      "source": "port/common/content/game/ce_map_checks.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_models.c",
+      "source": "port/common/content/game/ce_models.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_repairs.c",
+      "source": "port/common/content/game/ce_repairs.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_resources.c",
+      "source": "port/common/content/game/ce_resources.c",
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/ce_vorbis.c",
+      "source": "port/common/content/game/content_vorbis.c",
       "compiler": "clang"
     },
     {
@@ -3447,23 +3444,11 @@
       "compiler": "clang"
     },
     {
-      "source": "port/linux/game/gun_game.c",
-      "compiler": "clang"
-    },
-    {
-      "source": "port/linux/game/infection.c",
-      "compiler": "clang"
-    },
-    {
-      "source": "port/linux/game/map_packs.c",
+      "source": "port/common/content/game/map_packs.c",
       "compiler": "clang"
     },
     {
       "source": "port/linux/game/network_game_layout.c",
-      "compiler": "clang"
-    },
-    {
-      "source": "port/linux/game/network_shield_effects.c",
       "compiler": "clang"
     },
     {
@@ -3485,7 +3470,7 @@
       ]
     },
     {
-      "source": "port/linux/src/gametype_folder.c",
+      "source": "port/common/content/host/gametype_folder.c",
       "compiler": "clang",
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1"
@@ -3513,7 +3498,7 @@
       ]
     },
     {
-      "source": "port/linux/src/controller_layout.c",
+      "source": "port/common/input/host/controller_layout.c",
       "compiler": "clang",
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1"
@@ -3651,6 +3636,170 @@
       "source": "port/linux/game/touch_postgame.c",
       "compiler": "clang",
       "defines": []
+    },
+    {
+      "source": "port/common/content/game/map_kind.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "source/game/game_modes.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "source/networking/opence_wire_game.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "source/networking/opence_wire.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "source/physics/point_leaf_cache.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/vehicle_riding_bipeds.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/vehicle_riding.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/headhunter.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/host_rules.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/line_of_sight.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/coop_sound_sync.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/network_host_policy.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/coop_progress.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/server_team_switch.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/host_evidence.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/late_join.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/titles.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/network_lobby.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/party_teams.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/conduct_rules.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/game/direct_join.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/common/content/game/content_sha256.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/common/content/game/ce_gearbox_maps.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/common/content/host/map_quick_check.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/linux/src/server_badge.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
+    },
+    {
+      "source": "port/linux/src/map_list_index.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
+    },
+    {
+      "source": "port/linux/src/server_names.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
+    },
+    {
+      "source": "port/linux/src/retry_backoff.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
+    },
+    {
+      "source": "port/linux/src/game_report.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
+    },
+    {
+      "source": "port/third_party/zlib/deflate.c",
+      "compiler": "gcc",
+      "defines": [
+        "Z_PREFIX",
+        "z_errmsg=z_port_errmsg"
+      ],
+      "include_dirs": [
+        "port/third_party/zlib"
+      ]
+    },
+    {
+      "source": "port/third_party/zlib/trees.c",
+      "compiler": "gcc",
+      "defines": [
+        "Z_PREFIX",
+        "z_errmsg=z_port_errmsg"
+      ],
+      "include_dirs": [
+        "port/third_party/zlib"
+      ]
+    },
+    {
+      "source": "port/n3ds/src/engine_fork_none.c",
+      "compiler": "clang"
+    },
+    {
+      "source": "port/common/ui/host/menu_text_fit.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1"
+      ]
     }
   ],
   "runtime": [
@@ -3848,6 +3997,23 @@
     "port/linux/include",
     "port/linux/game",
     "port/linux/src",
+    "port/common/content/game",
+    "port/common/content/host",
+    "port/common/input/game",
+    "port/common/input/host",
+    "port/common/mcc/game",
+    "port/common/mcc/host",
+    "port/common/modes/forge/game",
+    "port/common/modes/mpbots/game",
+    "port/common/modes/opensauce/game",
+    "port/common/modes/ragdolls/game",
+    "port/common/modes/shadowrun/game",
+    "port/common/modes/spv3/game",
+    "port/common/modes/stubbs/game",
+    "port/common/native/game",
+    "port/common/server/host",
+    "port/common/ui/game",
+    "port/common/ui/host",
     "port/n3ds/include/engine_shims",
     "port/n3ds/include/engine_shims/ai",
     "port/n3ds/include/engine_shims/bitmaps",

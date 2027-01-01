@@ -24,8 +24,9 @@ void n3ds_invite_keyboard_request(void)
  * asks with platform_text_field: the desktops' typing) */
 static volatile int password_requested;
 
-void platform_text_field(int typing)
+void platform_text_field(int typing, int password)
 {
+    (void)password;
     password_requested = typing;
     if (typing)
         n3ds_log("Internet play: the keyboard is asked for a game's password");

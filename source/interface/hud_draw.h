@@ -24,6 +24,8 @@ enum hud_draw_flags
 	_hud_draw_flashing_bit = 0,
 	_hud_draw_disabled_bit,
 	_hud_draw_in_multiplayer_bit,
+	_hud_draw_half_digit_advance_bit, /* port: CE paired ammo counters */
+	_hud_draw_halo_pc_waypoint_bit, /* port: a CE waypoint's distance (hud_nav_points.c) */
 
 	NUMBER_OF_HUD_DRAW_FLAGS
 };
@@ -79,6 +81,12 @@ void hud_set_screen_effect_mask(
 	long bitmap_group_index);
 real hud_screen_effect_mask_scale(
 	struct bitmap_data const *mask);
+/* port (OpenCE's paired ammo counters): the HUD digits' widths and their
+bitmap's flags as the map has them (hud_weapon.c) */
+boolean hud_digits_metrics(
+	short *character_width,
+	short *screen_width,
+	unsigned short *map_flags);
 #endif
 void hud_retrieve_bitmap_and_bounding_rect(
 	long bitmap_group_index,
@@ -99,7 +107,16 @@ void hud_calculate_point(
 	boolean in_multiplayer,
 	real override_scale,
 	point2d *result);
-#ifndef HALO_XBOX_CONSOLE
+/* port: the current view's window with display.hud_safe_zone's margins in
+from the view's edges ("xbox": the window itself, as on the Xbox) */
+void hud_safe_zone_bounds(
+	rectangle2d *bounds);
+/* port: TRUE when display.hud_safe_zone has other than the Xbox's margins
+now: each split screen view's window goes in its view's middle
+(compute_window_bounds) */
+boolean hud_safe_zone_centers_windows(
+	void);
+#ifdef HALO_PORT_WIDE_INTERFACE
 boolean hud_multitexture_overlays_follow_zoom(
 	struct tag_block const *multitexture_overlays);
 boolean hud_number_shows_only_when_zoomed(

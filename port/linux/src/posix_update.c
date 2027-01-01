@@ -3,7 +3,10 @@ POSIX_UPDATE.C
 
 The Linux self-updater's system side (update.h): a download over HTTPS with
 Mbed TLS (port/third_party/mbedtls), and the files of the running game
-replaced and the game started again.
+replaced and the game started again: in this process's place as it exits
+(update_start_in_place: an execve at the end of exit's handlers), so the
+new game keeps the process Steam and gamescope follow, or else as a process
+of its own (update_launch).
 
 The download is a plain HTTP/1.1 GET over TLS 1.2 or 1.3, following
 redirects (GitHub sends release downloads to its file host). The server's
@@ -18,6 +21,10 @@ trusts only the certificate HALO_UPDATE_TEST_CA names: tools/test_update_install
 Built with the host's ABI, as the other posix_*.c.
 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "update.h"
 #include "build_identity.h"
 /* port (this fork): the Android app's host (OpenCE's host_https.c compiles
@@ -28,6 +35,7 @@ to ask for build_identity_user_agent: its own agent */
 #else
 #define update_user_agent() build_identity_user_agent()
 #endif
+#include "network_gate.h"
 #ifdef HALO_GAME_BROWSER
 #include "browser_http.h"
 #endif
@@ -35,6 +43,7 @@ to ask for build_identity_user_agent: its own agent */
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/psa_util.h"
+#include "mbedtls/platform.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
@@ -47,7 +56,12 @@ to ask for build_identity_user_agent: its own agent */
 #include <string.h>
 #include <strings.h>
 #include <sys/resource.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -107,6 +121,15 @@ static void load_certificates(void)
 	const char *environment = getenv("SSL_CERT_FILE");
 	size_t index;
 
+#if defined(__GLIBC__) && defined(MBEDTLS_PLATFORM_HAVE_DEV_RANDOM)
+#if !__GLIBC_PREREQ(2, 25)
+	/* (glibc before 2.25 on a kernel without getrandom, the Steam Link's 2.19
+	on Linux 3.8: its /dev/random holds so little that this waited half a
+	minute for it before the first connection; /dev/urandom is what
+	getrandom would have drawn from) */
+	mbedtls_platform_dev_random = "/dev/urandom";
+#endif
+#endif
 	crypto_ready = psa_crypto_init() == PSA_SUCCESS;
 	mbedtls_x509_crt_init(&certificates);
 #ifdef HALO_UPDATE_TEST
@@ -114,6 +137,18 @@ static void load_certificates(void)
 	certificates_loaded = environment && *environment && mbedtls_x509_crt_parse_file(&certificates, environment) >= 0 &&
 		certificates.version;
 	return;
+#endif
+#ifdef HALO_CONSOLE_APP_CERTIFICATES
+	/* a console whose own bundle is too old for today's servers: the app's,
+	which its launch script names in SSL_CERT_FILE, trusted ahead of the
+	system's (the app is what an update replaces, and the update is signed
+	besides) */
+	if (environment && *environment && mbedtls_x509_crt_parse_file(&certificates, environment) >= 0 &&
+		certificates.version)
+	{
+		certificates_loaded = 1;
+		return;
+	}
 #endif
 	for (index = 0; index < sizeof(certificate_bundles) / sizeof(*certificate_bundles); index++)
 	{
@@ -621,11 +656,29 @@ static int request_locked(const char *url, const char *form, const char *agent, 
 	const char *path, unsigned long long maximum, update_progress_proc progress, void *context, char *error,
 	int error_size);
 
+/* internet play off (network.online): only what the player asked for
+(network_gate.h): 0 with the error said. update_https_request's callers ask
+for themselves */
+static int request_allowed(const char *url, char *error, int error_size)
+{
+#ifdef HALO_GAME_BROWSER
+	if (network_request_allowed(url))
+#else
+	if (network_online_allowed())
+#endif
+		return 1;
+	if (error && error_size > 0)
+		snprintf(error, (size_t)error_size, "%s", NETWORK_GATE_REFUSED);
+	return 0;
+}
+
 int update_download(const char *url, const char *path, unsigned long long maximum, update_progress_proc progress,
 	void *context, char *error, int error_size)
 {
 	int result;
 
+	if (!request_allowed(url, error, error_size))
+		return 0;
 	pthread_mutex_lock(&request_lock);
 	result = request_locked(url, NULL, NULL, NULL, path, maximum, progress, context, error, error_size);
 	pthread_mutex_unlock(&request_lock);
@@ -637,6 +690,8 @@ int update_request(const char *url, const char *form, const char *agent, const v
 {
 	int result;
 
+	if (!request_allowed(url, error, error_size))
+		return 0;
 	pthread_mutex_lock(&request_lock);
 	result = request_locked(url, form, agent, stop, path, MAXIMUM_DOWNLOAD_SIZE, progress, context, error,
 		error_size);
@@ -1020,55 +1075,447 @@ int update_make_directory(const char *path)
 	return mkdir(path, 0755) == 0 || errno == EEXIST;
 }
 
-int update_launch(const char *path)
+#ifdef HALO_TVOS
+/* tvOS starts no other process: an Apple TV app is updated by installing it
+again */
+int update_launch_with(const char *path, const char *argument)
 {
-	/* (the environment for the new game, made before the fork: an AppImage's
-	AppRun put its own mount's libraries first in LD_LIBRARY_PATH, keeping
-	the caller's in CHUPATHINGYCE_HOST_LD_LIBRARY_PATH, and that mount goes
-	when this game quits; the new game's AppRun puts its own first again) */
-	static char *environment[MAXIMUM_ENVIRONMENT + 1];
-	static char library_path[8192];
-	const char *host_library_path = getenv("CHUPATHINGYCE_HOST_LD_LIBRARY_PATH");
-	char **variables = environ;
-	pid_t child;
-	int count = 0, index;
+	(void)path;
+	(void)argument;
+	return 0;
+}
 
-	if (host_library_path)
+int update_can_start(const char *path, char *reason, int reason_size)
+{
+	(void)path;
+	(void)reason;
+	(void)reason_size;
+	return 1;
+}
+
+int update_start_in_place(const char *path)
+{
+	(void)path;
+	return 0;
+}
+
+int update_start_in_place_with(const char *path, const char *argument)
+{
+	(void)path;
+	(void)argument;
+	return 0;
+}
+#else
+/* ---------- the environment a game started again gets
+
+An AppImage's AppRun put its own mount's libraries first in
+LD_LIBRARY_PATH, keeping the caller's in CHUPATHINGYCE_HOST_LD_LIBRARY_PATH,
+and that mount goes when this game quits; the new game's AppRun puts its own
+first again. The Workshop's Steam bridge sets SteamAppId and SteamGameId to
+MCC's for its own calls (posix_steam_bridge.c), keeping the ones this game
+started with in CHUPATHINGYCE_HOST_SteamAppId and CHUPATHINGYCE_HOST_SteamGameId
+("1:" and the value, or "0:" where there was none): the new game gets the
+ones it started with, as Steam's Game Mode (gamescope) knows the game's
+window by SteamGameId, and a game started again with MCC's lost its window.
+The rest is this process's, so Steam's overlay and gamescope's go on.
+(launch_environment_from is plain C: tools/test_launch_environment.py runs
+it) */
+#define LAUNCH_HOST_PREFIX "CHUPATHINGYCE_HOST_"
+#define LAUNCH_MADE_SIZE 8192
+
+static const char *const launch_kept[] = { "SteamAppId", "SteamGameId" };
+#define LAUNCH_KEPT_COUNT ((int)(sizeof(launch_kept) / sizeof(launch_kept[0])))
+
+/* whether entry is name's ("name=...") */
+static int launch_entry_named(const char *entry, const char *name)
+{
+	size_t length = strlen(name);
+
+	return !strncmp(entry, name, length) && entry[length] == '=';
+}
+
+/* the value of name in from, or NULL */
+static const char *launch_entry_find(char *const *from, const char *name)
+{
+	for (; from && *from; from++)
 	{
-		for (index = 0; environ[index] && count < MAXIMUM_ENVIRONMENT - 1; index++)
-		{
-			if (!strncmp(environ[index], "LD_LIBRARY_PATH=", 16) ||
-				!strncmp(environ[index], "CHUPATHINGYCE_HOST_LD_LIBRARY_PATH=", 35))
-			{
-				continue;
-			}
-			environment[count++] = environ[index];
-		}
-		if (*host_library_path)
-		{
-			snprintf(library_path, sizeof(library_path), "LD_LIBRARY_PATH=%s", host_library_path);
-			environment[count++] = library_path;
-		}
-		environment[count] = NULL;
-		variables = environment;
+		if (launch_entry_named(*from, name))
+			return *from + strlen(name) + 1;
 	}
+	return NULL;
+}
+
+/* from as the new game gets it, into to (maximum entries and its NULL), the
+entries this makes written into made: its count, or -1 when from needs no
+change (to untouched) */
+static int launch_environment_from(char *const *from, char **to, int maximum,
+	char (*made)[LAUNCH_MADE_SIZE])
+{
+	const char *host_library_path = launch_entry_find(from, LAUNCH_HOST_PREFIX "LD_LIBRARY_PATH");
+	const char *kept[LAUNCH_KEPT_COUNT];
+	char name[64];
+	int count = 0, index, which, any = host_library_path != NULL;
+
+	for (which = 0; which < LAUNCH_KEPT_COUNT; which++)
+	{
+		snprintf(name, sizeof(name), LAUNCH_HOST_PREFIX "%s", launch_kept[which]);
+		kept[which] = launch_entry_find(from, name);
+		if (kept[which])
+			any = 1;
+	}
+	if (!any)
+		return -1;
+	for (index = 0; from[index] && count < maximum - 1 - 1 - LAUNCH_KEPT_COUNT; index++)
+	{
+		int skip = launch_entry_named(from[index], LAUNCH_HOST_PREFIX "LD_LIBRARY_PATH") ||
+			(host_library_path && launch_entry_named(from[index], "LD_LIBRARY_PATH"));
+
+		for (which = 0; which < LAUNCH_KEPT_COUNT && !skip; which++)
+		{
+			snprintf(name, sizeof(name), LAUNCH_HOST_PREFIX "%s", launch_kept[which]);
+			skip = kept[which] && (launch_entry_named(from[index], launch_kept[which]) ||
+				launch_entry_named(from[index], name));
+		}
+		if (!skip)
+			to[count++] = from[index];
+	}
+	if (host_library_path && *host_library_path)
+	{
+		snprintf(made[0], LAUNCH_MADE_SIZE, "LD_LIBRARY_PATH=%s", host_library_path);
+		to[count++] = made[0];
+	}
+	for (which = 0; which < LAUNCH_KEPT_COUNT; which++)
+	{
+		if (kept[which] && !strncmp(kept[which], "1:", 2))
+		{
+			snprintf(made[1 + which], LAUNCH_MADE_SIZE, "%s=%s", launch_kept[which], kept[which] + 2);
+			to[count++] = made[1 + which];
+		}
+	}
+	to[count] = NULL;
+	return count;
+}
+
+static char **launch_environment(void)
+{
+	static char *environment[MAXIMUM_ENVIRONMENT + 1];
+	static char made[1 + LAUNCH_KEPT_COUNT][LAUNCH_MADE_SIZE];
+
+	if (launch_environment_from(environ, environment, MAXIMUM_ENVIRONMENT + 1, made) < 0)
+		return environ;
+	return environment;
+}
+
+/* one past the highest file descriptor to let go of */
+static int descriptor_limit(void)
+{
+	struct rlimit limit;
+
+	if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < 65536)
+		return (int)limit.rlim_cur;
+	return 4096;
+}
+
+int update_launch_with(const char *path, const char *argument)
+{
+	/* (made before the fork) */
+	char **variables = launch_environment();
+	pid_t child;
+
 	child = fork();
 	if (child == 0)
 	{
 		/* none of this process's files (its sockets hold the game's ports) */
-		struct rlimit limit;
-		int descriptor, maximum = 4096;
+		int descriptor, maximum = descriptor_limit();
 
-		if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < 65536)
-			maximum = (int)limit.rlim_cur;
 		for (descriptor = 3; descriptor < maximum; descriptor++)
 			close(descriptor);
 		{
-			char *const arguments[] = { (char *)path, NULL };
+			char *const arguments[] = { (char *)path, (char *)argument, NULL };
 
 			execve(path, arguments, variables);
 		}
 		_exit(127);
 	}
 	return child > 0;
+}
+
+int update_can_start(const char *path, char *reason, int reason_size)
+{
+	struct stat information;
+	struct statvfs file_system;
+
+	if (stat(path, &information) != 0 || !S_ISREG(information.st_mode))
+	{
+		snprintf(reason, (size_t)reason_size, "it is not there");
+		return 0;
+	}
+	/* (a folder on a file system mounted noexec runs nothing, whatever the
+	file's mode says: a USB stick or SD card mounted so, or a /tmp) */
+#ifdef ST_NOEXEC
+	if (statvfs(path, &file_system) == 0 && (file_system.f_flag & ST_NOEXEC))
+	{
+		snprintf(reason, (size_t)reason_size, "its folder doesn't run programs (it is mounted noexec)");
+		return 0;
+	}
+#else
+	(void)file_system;
+#endif
+	if (access(path, X_OK) != 0)
+	{
+		snprintf(reason, (size_t)reason_size, "it isn't executable");
+		return 0;
+	}
+	/* (a program, by its first bytes: an ELF file, or a script; an empty or
+	cut-short file is caught here, before the restart, and the old version
+	is put back: updater.c) */
+	{
+		unsigned char start[4] = { 0 };
+		FILE *file = fopen(path, "rb");
+		size_t got = file ? fread(start, 1, sizeof(start), file) : 0;
+
+		if (file)
+			fclose(file);
+		if (!(got == 4 && !memcmp(start, "\x7f" "ELF", 4)) && !(got >= 2 && start[0] == '#' && start[1] == '!'))
+		{
+			snprintf(reason, (size_t)reason_size, "it isn't a program");
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* the program this process becomes as it exits (update_start_in_place),
+and its arguments: this one's own (/proc/self/cmdline), the first the new
+program's path */
+static char start_in_place_path[PATH_MAX];
+static char start_in_place_command_line[8192];
+static char *start_in_place_arguments[65];
+/* whether a watcher waits to start the new version should this process end
+without becoming it (start_in_place_watch) */
+static int start_in_place_watched;
+/* the argument a process of its own is started with should the execve fail
+and no watcher waits (update_start_in_place_with's; none for an update) */
+static const char *start_in_place_fallback_argument;
+
+/* every file descriptor from first on closed (close-on-exec: on_exec), with
+close_range where the kernel has it (Linux 5.9 and later; 5.11 for
+close-on-exec), else one at a time */
+static void descriptors_close_from(int first, int on_exec)
+{
+	int descriptor, maximum;
+
+#ifdef __NR_close_range
+	if (syscall(__NR_close_range, (unsigned int)first, ~0U, on_exec ? 4U /* CLOSE_RANGE_CLOEXEC */ : 0U) == 0)
+		return;
+#endif
+	maximum = descriptor_limit();
+	for (descriptor = first; descriptor < maximum; descriptor++)
+	{
+		if (on_exec)
+		{
+			int flags = fcntl(descriptor, F_GETFD);
+
+			if (flags >= 0)
+				fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC);
+		}
+		else
+			close(descriptor);
+	}
+}
+
+/* the new program's arguments: this process's own, by /proc/self/cmdline
+(the first replaced by its path); just its path where there is none */
+static void start_in_place_arguments_read(void)
+{
+	FILE *file = fopen("/proc/self/cmdline", "rb");
+	size_t length = 0, offset;
+	int count = 0;
+
+	start_in_place_arguments[count++] = start_in_place_path;
+	if (file)
+	{
+		length = fread(start_in_place_command_line, 1, sizeof(start_in_place_command_line) - 1, file);
+		fclose(file);
+	}
+	start_in_place_command_line[length] = 0;
+	/* (past the first, this one's own path) */
+	offset = strlen(start_in_place_command_line) + 1;
+	while (offset < length && count < (int)(sizeof(start_in_place_arguments) / sizeof(*start_in_place_arguments)) - 1)
+	{
+		start_in_place_arguments[count++] = start_in_place_command_line + offset;
+		offset += strlen(start_in_place_command_line + offset) + 1;
+	}
+	start_in_place_arguments[count] = NULL;
+}
+
+#ifdef __linux__
+/* a watcher of its own (a grandchild, so no process of the game's waits on
+it, holding none of its files but one end of a pipe): it waits for the
+other end, which closes as this process becomes the new version (it is
+close-on-exec) or as it ends. If this process then still is, and is another
+program, the new version is running, and it goes. If this process is gone
+without becoming it (an exit handler crashed or killed it), the watcher
+becomes the new version itself. 1 when it is watching */
+static int start_in_place_watch(char **variables)
+{
+	struct stat old_program;
+	char exe[64];
+	pid_t game = getpid(), child;
+	int ends[2];
+
+	/* (the program by its file, device and inode, as /proc/<pid>/exe is
+	compared below: an unchanged path is never taken for the new version) */
+	if (stat("/proc/self/exe", &old_program) != 0 || pipe2(ends, O_CLOEXEC) != 0)
+		return 0;
+	snprintf(exe, sizeof(exe), "/proc/%ld/exe", (long)game);
+	child = fork();
+	if (child == 0)
+	{
+		static const char gone[] = "update: the game ended without starting the new version: starting it now\n";
+		char byte;
+		int tries;
+
+		if (fork() != 0)
+			_exit(0);
+		/* (the watcher: the read end alone, as descriptor 3) */
+		close(ends[1]);
+		if (ends[0] != 3)
+		{
+			dup2(ends[0], 3);
+			close(ends[0]);
+		}
+		fcntl(3, F_SETFD, 0);
+		descriptors_close_from(4, 0);
+		/* (until the write end closes: as the game becomes the new version,
+		or ends) */
+		for (;;)
+		{
+			ssize_t got = read(3, &byte, 1);
+
+			if (got == 0 || (got < 0 && errno != EINTR))
+				break;
+		}
+		for (tries = 0; tries < 50; tries++)
+		{
+			struct stat program;
+
+			/* (gone, or a zombie, whose exe is no file: it never became the new
+			version) */
+			if (stat(exe, &program) != 0)
+			{
+				sigset_t signals;
+				ssize_t written = write(2, gone, sizeof(gone) - 1);
+
+				(void)written;
+				/* (the new version starts as a new process would: no signal
+				held back or ignored that the game had so) */
+				signal(SIGTERM, SIG_DFL);
+				signal(SIGINT, SIG_DFL);
+				signal(SIGPIPE, SIG_DFL);
+				sigemptyset(&signals);
+				sigprocmask(SIG_SETMASK, &signals, NULL);
+				execve(start_in_place_path, start_in_place_arguments, variables);
+				_exit(127);
+			}
+			if (program.st_dev != old_program.st_dev || program.st_ino != old_program.st_ino)
+				_exit(0);
+			usleep(100000);
+		}
+		_exit(0);
+	}
+	close(ends[0]);
+	if (child < 0)
+	{
+		close(ends[1]);
+		return 0;
+	}
+	while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+	{
+	}
+	/* (ends[1] stays open, close-on-exec, until this process becomes the new
+	version or ends) */
+	return 1;
+}
+#endif
+
+/* the last of exit's handlers (registered before main, so after every
+handler of the game's, which run first: the game list's withdrawal, UPnP's
+release, the lobby's goodbye, the events' last upload): this process
+becomes the new game. Its files are closed by the execve itself
+(close-on-exec). If the execve fails, the watcher starts it once this
+process ends (or, with no watcher, it is started as a process of its own,
+as before); if a handler before this one crashes, the watcher starts it */
+static void start_in_place_at_exit(void)
+{
+	char **variables;
+	sigset_t signals;
+
+	if (!start_in_place_path[0])
+		return;
+	variables = launch_environment();
+	fflush(NULL);
+	descriptors_close_from(3, 1);
+	/* (the new game starts with no signal held back or ignored that this
+	one had so, as a new process would) */
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGPIPE, SIG_DFL);
+	sigemptyset(&signals);
+	sigprocmask(SIG_SETMASK, &signals, NULL);
+	execve(start_in_place_path, start_in_place_arguments, variables);
+	fprintf(stderr, "update: could not start %s in place (%s): %s\n", start_in_place_path, strerror(errno),
+		start_in_place_watched ? "the watcher starts it as this one ends" : "starting it as a process of its own");
+	if (!start_in_place_watched)
+		update_launch_with(start_in_place_path, start_in_place_fallback_argument);
+}
+
+__attribute__((constructor)) static void start_in_place_register(void)
+{
+	atexit(start_in_place_at_exit);
+}
+
+int update_start_in_place(const char *path)
+{
+	if (!path || !*path || strlen(path) >= sizeof(start_in_place_path))
+		return 0;
+	snprintf(start_in_place_path, sizeof(start_in_place_path), "%s", path);
+	start_in_place_fallback_argument = NULL;
+	start_in_place_arguments_read();
+#ifdef __linux__
+	start_in_place_watched = start_in_place_watch(launch_environment());
+#endif
+	return 1;
+}
+
+int update_start_in_place_with(const char *path, const char *argument)
+{
+	int count = 0;
+
+	if (!path || !*path || strlen(path) >= sizeof(start_in_place_path) ||
+		(argument && strlen(argument) >= sizeof(start_in_place_command_line)))
+	{
+		return 0;
+	}
+	snprintf(start_in_place_path, sizeof(start_in_place_path), "%s", path);
+	start_in_place_arguments[count++] = start_in_place_path;
+	if (argument)
+	{
+		snprintf(start_in_place_command_line, sizeof(start_in_place_command_line), "%s", argument);
+		start_in_place_arguments[count++] = start_in_place_command_line;
+	}
+	start_in_place_arguments[count] = NULL;
+	start_in_place_fallback_argument = argument ? start_in_place_command_line : NULL;
+	/* (no watcher: it tells the new program from the old by its file, and
+	this one is the same file, so it would start it again as the new one
+	ends. Should the execve fail, it is started as a process of its own,
+	start_in_place_at_exit) */
+	start_in_place_watched = 0;
+	return 1;
+}
+#endif
+
+int update_launch(const char *path)
+{
+	return update_launch_with(path, NULL);
 }

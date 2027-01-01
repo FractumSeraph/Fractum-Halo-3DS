@@ -20,141 +20,25 @@ tunnel's packets are sealed with keys only its two machines have.
 compile this file without the game's headers) */
 void platform_log(const char *format, ...);
 
+#include "../game/content_sha256.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ---------- SHA-256 */
-
-struct sha256
-{
-	unsigned int state[8];
-	unsigned char block[64];
-	unsigned long long length;
-	int used;
-};
-
-static const unsigned int sha256_constants[64] =
-{
-	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-};
-
-#define ROTATE_RIGHT(value, count) (((value) >> (count)) | ((value) << (32 - (count))))
-
-static void sha256_block(struct sha256 *context, const unsigned char *block)
-{
-	unsigned int words[64];
-	unsigned int a, b, c, d, e, f, g, h;
-	int index;
-
-	for (index = 0; index < 16; index++)
-	{
-		words[index] = (unsigned int)block[index * 4] << 24 | (unsigned int)block[index * 4 + 1] << 16 |
-			(unsigned int)block[index * 4 + 2] << 8 | (unsigned int)block[index * 4 + 3];
-	}
-	for (index = 16; index < 64; index++)
-	{
-		unsigned int s0 = ROTATE_RIGHT(words[index - 15], 7) ^ ROTATE_RIGHT(words[index - 15], 18) ^
-			(words[index - 15] >> 3);
-		unsigned int s1 = ROTATE_RIGHT(words[index - 2], 17) ^ ROTATE_RIGHT(words[index - 2], 19) ^
-			(words[index - 2] >> 10);
-
-		words[index] = words[index - 16] + s0 + words[index - 7] + s1;
-	}
-	a = context->state[0]; b = context->state[1]; c = context->state[2]; d = context->state[3];
-	e = context->state[4]; f = context->state[5]; g = context->state[6]; h = context->state[7];
-	for (index = 0; index < 64; index++)
-	{
-		unsigned int s1 = ROTATE_RIGHT(e, 6) ^ ROTATE_RIGHT(e, 11) ^ ROTATE_RIGHT(e, 25);
-		unsigned int choice = (e & f) ^ (~e & g);
-		unsigned int first = h + s1 + choice + sha256_constants[index] + words[index];
-		unsigned int s0 = ROTATE_RIGHT(a, 2) ^ ROTATE_RIGHT(a, 13) ^ ROTATE_RIGHT(a, 22);
-		unsigned int majority = (a & b) ^ (a & c) ^ (b & c);
-		unsigned int second = s0 + majority;
-
-		h = g; g = f; f = e; e = d + first;
-		d = c; c = b; b = a; a = first + second;
-	}
-	context->state[0] += a; context->state[1] += b; context->state[2] += c; context->state[3] += d;
-	context->state[4] += e; context->state[5] += f; context->state[6] += g; context->state[7] += h;
-}
-
-static void sha256_begin(struct sha256 *context)
-{
-	static const unsigned int initial[8] =
-	{
-		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-	};
-
-	memcpy(context->state, initial, sizeof(initial));
-	context->length = 0;
-	context->used = 0;
-}
-
-static void sha256_add(struct sha256 *context, const void *data, int size)
-{
-	const unsigned char *bytes = data;
-
-	context->length += (unsigned long long)size;
-	while (size > 0)
-	{
-		int count = 64 - context->used < size ? 64 - context->used : size;
-
-		memcpy(context->block + context->used, bytes, (size_t)count);
-		context->used += count;
-		bytes += count;
-		size -= count;
-		if (context->used == 64)
-		{
-			sha256_block(context, context->block);
-			context->used = 0;
-		}
-	}
-}
-
-static void sha256_end(struct sha256 *context, unsigned char *digest)
-{
-	unsigned long long bits = context->length * 8;
-	unsigned char length[8];
-	int index;
-
-	for (index = 0; index < 8; index++)
-		length[index] = (unsigned char)(bits >> (56 - index * 8));
-	sha256_add(context, "\x80", 1);
-	while (context->used != 56)
-		sha256_add(context, "", 1);
-	sha256_add(context, length, 8);
-	for (index = 0; index < 8; index++)
-	{
-		digest[index * 4] = (unsigned char)(context->state[index] >> 24);
-		digest[index * 4 + 1] = (unsigned char)(context->state[index] >> 16);
-		digest[index * 4 + 2] = (unsigned char)(context->state[index] >> 8);
-		digest[index * 4 + 3] = (unsigned char)context->state[index];
-	}
-}
+/* ---------- SHA-256 (the game's one: content_sha256.c) */
 
 void p2p_sha256(const void *data, int size, unsigned char *digest)
 {
-	struct sha256 context;
-
-	sha256_begin(&context);
-	sha256_add(&context, data, size);
-	sha256_end(&context, digest);
+	content_sha256(data, size > 0 ? (size_t)size : 0, digest);
 }
 
 void p2p_hmac_sha256(const unsigned char *key, int key_size, const void *data, int size, unsigned char *digest)
 {
 	unsigned char block[64], inner[P2P_SHA256_SIZE];
-	struct sha256 context;
+	struct content_sha256 context;
 	int index;
 
 	memset(block, 0, sizeof(block));
@@ -164,16 +48,16 @@ void p2p_hmac_sha256(const unsigned char *key, int key_size, const void *data, i
 		memcpy(block, key, (size_t)key_size);
 	for (index = 0; index < 64; index++)
 		block[index] ^= 0x36;
-	sha256_begin(&context);
-	sha256_add(&context, block, 64);
-	sha256_add(&context, data, size);
-	sha256_end(&context, inner);
+	content_sha256_begin(&context);
+	content_sha256_add(&context, block, 64);
+	content_sha256_add(&context, data, size > 0 ? (size_t)size : 0);
+	content_sha256_end(&context, inner);
 	for (index = 0; index < 64; index++)
 		block[index] ^= 0x36 ^ 0x5c;
-	sha256_begin(&context);
-	sha256_add(&context, block, 64);
-	sha256_add(&context, inner, sizeof(inner));
-	sha256_end(&context, digest);
+	content_sha256_begin(&context);
+	content_sha256_add(&context, block, 64);
+	content_sha256_add(&context, inner, sizeof(inner));
+	content_sha256_end(&context, digest);
 }
 
 /* ---------- ChaCha20 and Poly1305 (RFC 8439) */
@@ -603,7 +487,7 @@ void p2p_x25519(unsigned char *result, const unsigned char *scalar, const unsign
 (port/third_party/monocypher): a run's key, from which its X25519 key also
 comes, signs the listing of a public game (p2p_lobby.c) */
 
-void p2p_sha512(const void *data, int size, unsigned char *digest)
+static void p2p_sha512(const void *data, int size, unsigned char *digest)
 {
 	crypto_sha512(digest, data, (size_t)size);
 }
@@ -788,6 +672,100 @@ static int invite_space(char character)
 	return character == ' ' || character == '\t' || character == '\r' || character == '\n';
 }
 
+/* the length of text's start that is prefix, ignoring case (0 if it isn't) */
+static int invite_prefix(const char *text, const char *prefix)
+{
+	int length;
+
+	for (length = 0; prefix[length]; length++)
+	{
+		char c = text[length] >= 'A' && text[length] <= 'Z' ? (char)(text[length] - 'A' + 'a') : text[length];
+
+		if (c != prefix[length])
+			return 0;
+	}
+	return length;
+}
+
+/* the length of a join page's address at text's start (http or https, a
+host of the site's, P2P_INVITE_PAGE_HOSTS, of letters, digits, dots and
+dashes only, then /join/), 0 if it isn't one */
+static int invite_page_prefix(const char *text)
+{
+	static const char *const hosts[] = { P2P_INVITE_PAGE_HOSTS };
+	int length = invite_prefix(text, "https://");
+	int host = 0, index;
+
+	if (!length)
+		length = invite_prefix(text, "http://");
+	if (!length)
+		return 0;
+	/* (a host's own letters only: it ends at the path, and anything else
+	there, ?, #, @ or a backslash, is no join page of the site's) */
+	for (;; host++)
+	{
+		char c = text[length + host];
+
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+			break;
+	}
+	if (text[length + host] != '/')
+		return 0;
+	for (index = 0; index < (int)(sizeof(hosts) / sizeof(*hosts)); index++)
+	{
+		int size = (int)strlen(hosts[index]);
+
+		/* (the host, or one under it: www., stats.) */
+		if (host >= size && invite_prefix(text + length + host - size, hosts[index]) &&
+			(host == size || text[length + host - size - 1] == '.') &&
+			invite_prefix(text + length + host, "/join/"))
+		{
+			return length + host + (int)strlen("/join/");
+		}
+	}
+	return 0;
+}
+
+const char *p2p_invite_link_digits(const char *text)
+{
+	const char *search;
+
+	for (search = text; search && *search; search++)
+	{
+		int length = invite_prefix(search, "halo://join/");
+
+		if (!length)
+			length = invite_page_prefix(search);
+		if (length)
+			return search + length;
+	}
+	return NULL;
+}
+
+int p2p_invite_share_link(const char *invite, char *link, int size)
+{
+	const char *digits = invite ? p2p_invite_link_digits(invite) : NULL;
+	int written;
+
+	if (size <= 0)
+		return 0;
+	link[0] = 0;
+	if (!invite)
+		return 0;
+	/* (a game's invite as the site's join page, which opens it in the game;
+	anything else as it is) */
+	if (digits && invite_prefix(invite, "halo://join/") && digits[0])
+		written = snprintf(link, (size_t)size, P2P_INVITE_PAGE "%s", digits);
+	else
+		written = snprintf(link, (size_t)size, "%s", invite);
+	if (written < 0 || written >= size)
+	{
+		link[0] = 0;
+		return 0;
+	}
+	return 1;
+}
+
 int p2p_parse_invite(const char *text, unsigned char *host_hash, unsigned char *token, unsigned char *check)
 {
 	unsigned char bytes[P2P_KEY_HASH_SIZE + P2P_TOKEN_SIZE + P2P_INVITE_CHECK_SIZE];
@@ -797,6 +775,9 @@ int p2p_parse_invite(const char *text, unsigned char *host_hash, unsigned char *
 	int digits;
 	int index;
 
+	/* (halo://join/, or the site's join page: p2p_invite_link_digits; port, this fork: and the web
+	page's address with one, ?join=) */
+	start = p2p_invite_link_digits(text);
 	for (search = text; *search && !start; search++)
 	{
 		/* (a link, or port: the web page's address with one: ?join=) */

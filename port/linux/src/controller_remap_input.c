@@ -23,6 +23,7 @@ static struct
 {
     int custom, context, connected;
     unsigned int instance, blocked, held, pressed;
+    Uint64 cycle_since, cycle_count;
     unsigned char layout[CONTROLLER_REMAP_ACTIONS], targets[CONTROLLER_REMAP_ACTIONS];
 } remap_ports[4];
 
@@ -92,6 +93,9 @@ int controller_remap_capture_poll(int *button)
     return result;
 }
 
+/* (the ports whose gamepad was ignored for the window's focus, and said so) */
+static unsigned int unfocused_said;
+
 int controller_remap_input(short port, XINPUT_GAMEPAD *pad, int connected)
 {
     unsigned char values[16], layout[CONTROLLER_REMAP_ACTIONS], targets[CONTROLLER_REMAP_ACTIONS];
@@ -116,7 +120,18 @@ int controller_remap_input(short port, XINPUT_GAMEPAD *pad, int connected)
     for (i = 0; i < 16; i++) if (values[i] > 30) held |= 1u << i;
     platform_input_read(&input, FALSE);
     controller_device_get(port, &device);
-    if (!input.focused) connected = 0;
+    if (!input.focused && connected)
+    {
+        /* port (this fork): said in the log once each time, for a player
+         * whose gamepad does nothing in the menus */
+        if (!(unfocused_said & (1u << port)))
+            platform_log("input: gamepad %d (%s) ignored: the window has no focus", port + 1,
+                device.name[0] ? device.name : "unnamed");
+        unfocused_said |= 1u << port;
+        connected = 0;
+    }
+    else if (input.focused)
+        unfocused_said &= ~(1u << port);
     if (capture.phase && capture.port == port)
     {
         controller_device_get(port, &device);
@@ -165,6 +180,7 @@ int controller_remap_input(short port, XINPUT_GAMEPAD *pad, int connected)
     allowed = context == 3 ? ((1u << CONTROLLER_REMAP_ACTIONS) - (1u << PAD_CAMERA_FASTER)) :
         (1u << PAD_CAMERA_FASTER) - 1;
     if (context == 2) allowed |= 1u << PAD_CAMERA_SWITCH;
+    allowed |= 1u << PAD_CAMERA_CYCLE;
     if (!custom) allowed = 0; /* Stock input retains its original shortcuts. */
     for (i = 0; i < CONTROLLER_REMAP_ACTIONS; i++)
     {
@@ -174,6 +190,11 @@ int controller_remap_input(short port, XINPUT_GAMEPAD *pad, int connected)
          * owns its button. The rest of the debug layout is inactive. */
         if (context == 2 && i < PAD_CAMERA_FASTER && button == layout[PAD_CAMERA_SWITCH]) continue;
         if ((held & ~remap_ports[port].blocked) & (1u << button)) actions |= 1u << i;
+    }
+    if ((actions & (1u << PAD_CAMERA_CYCLE)) && !(remap_ports[port].held & (1u << PAD_CAMERA_CYCLE)))
+    {
+        remap_ports[port].cycle_since = SDL_GetTicks();
+        remap_ports[port].cycle_count = 0;
     }
     remap_ports[port].pressed |= actions & ~remap_ports[port].held;
     remap_ports[port].held = actions;
@@ -219,6 +240,20 @@ unsigned int controller_remap_pressed(short port, unsigned int mask)
         remap_ports[port].pressed & mask : 0;
     remap_ports[port].pressed &= ~mask;
     return result;
+}
+
+/* Keep the stock hold-to-cycle shortcut independent of gameplay translation.
+ * Context changes use the same release guard as other remapped actions. */
+int controller_remap_camera_cycle(short port, int fast)
+{
+    Uint64 count;
+    unsigned int pressed = controller_remap_pressed(port, 1u << PAD_CAMERA_CYCLE);
+    if (!(controller_remap_held(port) & (1u << PAD_CAMERA_CYCLE))) return 0;
+    if (fast) return pressed != 0;
+    count = (SDL_GetTicks() - remap_ports[port].cycle_since) / 1000;
+    if (count <= remap_ports[port].cycle_count) return 0;
+    remap_ports[port].cycle_count = count;
+    return 1;
 }
 
 int controller_remap_talk(void)

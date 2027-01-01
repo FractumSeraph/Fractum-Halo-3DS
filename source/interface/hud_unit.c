@@ -66,6 +66,7 @@ symbols in this file:
 
 /* ---------- headers */
 
+#include "mcc_hud_draw.h" /* port: port/linux/game/mcc_hud_draw.h */
 #include "cseries/cseries.h"
 #include "cseries/errors.h"
 #include "cutscene/cinematics.h"
@@ -91,6 +92,8 @@ symbols in this file:
 #include "units/units.h"
 #include "bitmaps/bitmap_group.h"
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
+#include "mcc_skulls.h" /* port: MCC's skulls on MCC maps */
+#include "opensauce.h" /* port: port/common/modes/opensauce/game/opensauce_map.c */
 
 /* ---------- constants */
 
@@ -103,6 +106,14 @@ enum
 	_hud_panel_motion_sensor_dont_show_bit,
 	_hud_panel_motion_sensor_blink_bit
 };
+
+/* port: the scripts' show flags (hud_show_health and the rest) as a local
+player's HUD reads them: an OpenSauce map's project_yellow_globals may hide
+the health, shield or motion sensor while that player zooms, as OpenSauce
+hides them (opensauce_map.c). Only what is drawn and heard changes: the
+scripts' own flags stay as they set them, and any other map's are these */
+static long hud_unit_script_flags(
+	short local_player_index);
 
 enum hud_damage_indicator_direction
 {
@@ -401,6 +412,24 @@ void hud_unit_port_set_script_flags(
 	unit_hud_globals->script_flags = flags;
 }
 
+static long hud_unit_script_flags(
+	short local_player_index)
+{
+	long flags = unit_hud_globals->script_flags;
+	long hidden = opensauce_map_hud_hidden_when_zoomed(local_player_index);
+
+	if (hidden)
+	{
+		if (TEST_FLAG(hidden, _opensauce_hud_hidden_health_bit))
+			SET_FLAG(flags, _hud_panel_health_dont_show_bit, TRUE);
+		if (TEST_FLAG(hidden, _opensauce_hud_hidden_shield_bit))
+			SET_FLAG(flags, _hud_panel_shield_dont_show_bit, TRUE);
+		if (TEST_FLAG(hidden, _opensauce_hud_hidden_motion_sensor_bit))
+			SET_FLAG(flags, _hud_panel_motion_sensor_dont_show_bit, TRUE);
+	}
+	return flags;
+}
+
 /* port: whether the shield's fall from the last value the HUD saw is a hit.
 The host drains an overshield by about 0.00074 a tick and moves the HUD's
 last value with it (hud_tick_shield), so on the host the two stay equal. A
@@ -462,7 +491,7 @@ void hud_play_unit_sounds(
 							player->local_player_index)))
 					{
 						if (!TEST_FLAG(
-							unit_hud_globals->script_flags,
+							hud_unit_script_flags(player->local_player_index),
 							_hud_panel_shield_dont_show_bit))
 						{
 							sound_flags = TEST_FLAG(
@@ -488,7 +517,7 @@ void hud_play_unit_sounds(
 					}
 
 					if (!TEST_FLAG(
-						unit_hud_globals->script_flags,
+						hud_unit_script_flags(player->local_player_index),
 						_hud_panel_health_dont_show_bit))
 					{
 						SET_FLAG(
@@ -514,6 +543,8 @@ void hud_play_unit_sounds(
 					}
 				}
 
+				HALO2({ boolean h3_level_direct_loaded(void); boolean h3_sound1_hud_sounds(long, unsigned long); /* port: on a Halo 3 level the shield states play the sounds of Halo 3's own HUD globals (h3_sound1.c), the stand-in HUD's own then none */ if (h3_level_direct_loaded() && h3_sound1_hud_sounds(unit_index, sound_flags)) sound_flags = 0; })
+				HALO2({ boolean h2_hud_sounds_active(void); /* port: on a Halo 2 level the HUD globals' own warning sounds play, by Halo 2's rules (h2_hud.c), the stand-in HUD's then none */ if (h2_hud_sounds_active()) sound_flags = 0; })
 				hud_play_sound(
 					player->local_player_index,
 					sound_flags,
@@ -651,6 +682,18 @@ void hud_render_damage_indicators(
 		real scale = hud_globals_get_scale(local_player_count() > 1);
 		byte damage_indicators[NUMBER_OF_HUD_DAMAGE_INDICATOR_DIRECTIONS];
 		short direction;
+		/* port: at display.hud_safe_zone's edges ("xbox": the window's) */
+		rectangle2d safe_bounds;
+
+		hud_safe_zone_bounds(&safe_bounds);
+#ifndef HALO_CUSTOM_EDITION
+		scale *= mcc_hud_bitmap_scale(definition->indicator_bitmap.index);
+#endif
+		/* port: (with Custom Edition's, the indicator's group scale is
+		hud_bitmap_group_scale's, below, an MCC map's too, as the waypoint
+		arrows have it (hud_nav_points.c): MCC's indicators are twice the
+		Xbox's with the 0.5 HUD scale. Its MCC scale on top of that drew
+		them at a quarter of their size, #2934) */
 
 		player_effect_get_damage_indicators(
 			local_player_index,
@@ -673,7 +716,7 @@ void hud_render_damage_indicators(
 				case _hud_damage_indicator_top:
 					theta = _pi;
 					screen_position.y = (real)(
-						render.camera.window_bounds.y0 +
+						safe_bounds.y0 +
 						definition->top_offset);
 					screen_position.x = (real)(
 						(render.camera.viewport_bounds.x0 +
@@ -683,7 +726,7 @@ void hud_render_damage_indicators(
 				case _hud_damage_indicator_left:
 					theta = _pi / 2.0f;
 					screen_position.x = (real)(
-						render.camera.window_bounds.x0 +
+						safe_bounds.x0 +
 						definition->left_offset);
 					screen_position.y = (real)(
 						(render.camera.viewport_bounds.y0 +
@@ -693,7 +736,7 @@ void hud_render_damage_indicators(
 				case _hud_damage_indicator_bottom:
 					theta = 0.0f;
 					screen_position.y = (real)(
-						render.camera.window_bounds.y1 -
+						safe_bounds.y1 -
 						definition->bottom_offset);
 					screen_position.x = (real)(
 						(render.camera.viewport_bounds.x0 +
@@ -703,7 +746,7 @@ void hud_render_damage_indicators(
 				case _hud_damage_indicator_right:
 					theta = 3.0f * _pi / 2.0f;
 					screen_position.x = (real)(
-						render.camera.window_bounds.x1 -
+						safe_bounds.x1 -
 						definition->right_offset);
 					screen_position.y = (real)(
 						(render.camera.viewport_bounds.y0 +
@@ -776,7 +819,12 @@ void hud_tick_shield(
 	long player_index,
 	real amount)
 {
-	short local_player_index = player_get(player_index)->local_player_index;
+	short local_player_index;
+
+	if (player_index == NONE)
+		return;
+
+	local_player_index = player_get(player_index)->local_player_index;
 
 	if (local_player_index != NONE)
 		get_hud_state(local_player_index)->last_shield_vitality -= amount;
@@ -935,7 +983,7 @@ void hud_render_unit_interface(
 
 				if (game_engine_has_shield(player_index) &&
 					!TEST_FLAG(
-						unit_hud_globals->script_flags,
+						hud_unit_script_flags(local_player_index),
 						_hud_panel_shield_dont_show_bit))
 				{
 					short draw_flags =
@@ -1054,7 +1102,7 @@ void hud_render_unit_interface(
 				}
 
 				if (!TEST_FLAG(
-					unit_hud_globals->script_flags,
+					hud_unit_script_flags(local_player_index),
 					_hud_panel_health_dont_show_bit))
 				{
 					short draw_flags =
@@ -1144,10 +1192,12 @@ void hud_render_unit_interface(
 					hud_state->last_body_vitality = hud_unit->object.body_vitality;
 				}
 
+				/* port: nor under MCC's Fog skull, "The motion tracker is disabled" (mcc_skulls.c) */
 				if (unit_count == 0 &&
 					!TEST_FLAG(
-						unit_hud_globals->script_flags,
+						hud_unit_script_flags(local_player_index),
 						_hud_panel_motion_sensor_dont_show_bit) &&
+					!mcc_skull_active(MCC_SKULL_FOG) &&
 					game_engine_hud_draw_motion_sensor(player_index))
 				{
 					struct hud_absolute_placement_definition absolute_placement;

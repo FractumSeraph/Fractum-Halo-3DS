@@ -26,6 +26,7 @@ enum
 
 /* every frame (main.c): the keys that start typing a line, and those typed */
 void network_chat_update(void);
+void network_chat_send_config(long machine_index);
 /* (a dedicated server) whether a player's name has words its word filter
 keeps out at the door (server.chat_filter "block") */
 boolean network_chat_name_blocked(wchar_t const *name, short length);
@@ -38,6 +39,15 @@ chat's lines, in its notice colour (in more than one when it is longer than
 one holds), or with the chat not shown, as a red line of the console's,
 whatever game.console_log says */
 void network_chat_host_notice(char const *text);
+/* (the host of a network game) a notice among every machine's chat lines,
+its own too, shown only where the chat is shown (display.text_chat), as the
+host's chat notices are: the game's announcements (Infection's, the
+multi-kills') */
+void network_chat_host_say(char const *text);
+/* an ASCII roster notice to everyone except the named machine (NONE for everyone) */
+void network_chat_player_notice(char const *text, long excluded_machine);
+struct player_datum;
+boolean network_chat_shows_player_leave(struct player_datum const *player);
 /* ... sent past this machine's own checks of the host's settings, as a
 changed build could send it, for the host to refuse (network_test.c) */
 void network_chat_say_unchecked(short channel, char const *text);
@@ -70,5 +80,9 @@ boolean network_chat_host_mute_named(char const *name, short minutes, boolean mu
 in the lobby too; at most 12 characters, ended or not) is muted for everyone:
 their machine's voice goes no further */
 boolean network_chat_host_name_muted(wchar_t const *name);
+/* (the host of a network game) such a notice to one player alone: among their
+machine's chat lines (a client's, as the host's replies to it are), or the
+host's own for its own player; a bot's to no one (OpenCE's Headhunter) */
+void network_chat_host_say_to_player(long player_index, char const *text);
 
 #endif // __NETWORK_CHAT_H
