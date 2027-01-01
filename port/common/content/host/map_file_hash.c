@@ -83,6 +83,9 @@ static unsigned int file_sample(HANDLE file, unsigned int size)
 		for (index = 0; index < bytes; index++)
 			hash = (hash ^ buffer[index]) * 16777619U;
 	}
+	/* (back to the start: the hash reads the file from where it is, file_read) */
+	if (SetFilePointer(file, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
+		return 0;
 	return hash ? hash : 1;
 }
 
