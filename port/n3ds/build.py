@@ -57,6 +57,8 @@ def main():
     # build: only a release's looks for a newer one, engine_update.c)
     parser.add_argument('--release', action='store_true', help='A release build: checks GitHub for newer releases')
     parser.add_argument('--version', default=None, help='Override port/n3ds/VERSION (an updater test: an older number)')
+    parser.add_argument('--makerom', default=os.environ.get('MAKEROM') or shutil.which('makerom'),
+                        help='Project_CTR makerom: also packs Halo3DS.cia, the build the HOME menu installs')
     args = parser.parse_args()
     if args.test_frames<0 or (args.diagnostics and not args.test_frames):
         parser.error('diagnostics require a positive frame limit')
@@ -205,6 +207,17 @@ def main():
     subprocess.run([smdhtool,'--create','Fractum Halo','Halo: Combat Evolved multiplayer for the New 3DS',
                     'FractumSeraph',str(PORT/'art'/'icon-48.png'),str(smdh)],check=True)
     subprocess.run([args.packer,str(elf),str(binary),'--smdh='+str(smdh)],check=True)
+    # The same program as a title of its own on the HOME menu (port/n3ds/cia.rsf):
+    # on a New 3DS it gets 124 MB. Its version is port/n3ds/VERSION's three numbers
+    # (makerom's: 6, 6 and 4 bits).
+    cia=out/'Halo3DS.cia'
+    if cia.exists(): cia.unlink()
+    if args.makerom:
+        major,minor,micro=(int(''.join(c for c in part if c.isdigit()) or 0) for part in version.split('.')[:3])
+        subprocess.run([args.makerom,'-f','cia','-o',str(cia),'-elf',str(elf),'-rsf',str(PORT/'cia.rsf'),'-icon',str(smdh),
+                        '-banner',str(PORT/'art'/'banner.bnr'),'-exefslogo','-target','t',
+                        '-ver',str(major<<10|minor<<4|min(micro,15))],check=True)
+        print(f'Built {cia}\nSHA256 {sha(cia)}')
     verify_linked(shaders,elf,[],out/'shader-verification.json')
     report={'binary':str(binary),'sha256':sha(binary),'test_frames':args.test_frames,'diagnostics':args.diagnostics,
             'checkpoint_identity':build_id,'commands':commands,'source_sha256':{e['source']:sha(ROOT/e['source']) for e in entries},

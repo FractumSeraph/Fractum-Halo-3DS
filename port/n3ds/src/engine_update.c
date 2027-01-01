@@ -17,7 +17,10 @@
  * fails). The running game is in memory (the Homebrew Launcher loaded it), so
  * its file can be replaced; the new version runs from the next start, which
  * the bottom screen says. A file that fails its check, or a download that
- * stops, leaves the installed game as it was. No signing key: the user chose
+ * stops, leaves the installed game as it was. Installed as a title of the
+ * HOME menu (the release's Halo3DS.cia), the game downloads that file instead,
+ * checks it the same way and gives it to the console's installer (AM), which
+ * puts it in place of the installed title. No signing key: the user chose
  * SHA-256 over HTTPS (2026-10-24).
  *
  * The bottom screen's menu lines show the update's state
@@ -57,6 +60,9 @@ extern char **__system_argv;
 #define UPDATE_USER_AGENT "FractumHalo-3DS/" HALO_N3DS_VERSION
 #define UPDATE_GAME_PATH "sdmc:/3ds/Halo3DS/Halo3DS.3dsx"
 #define UPDATE_MAPS_PATH "sdmc:/halo-source/map_torrents.txt"
+/* (the installed title's: the release's CIA, kept here while it is installed) */
+#define UPDATE_TITLE_NAME "Halo3DS.cia"
+#define UPDATE_TITLE_PATH "sdmc:/halo-source/Halo3DS.cia"
 
 enum
 {
@@ -85,6 +91,12 @@ static char update_version[32];
 static char update_message[96];
 static struct update_file update_files[2] = { { "Halo3DS.3dsx" }, { "map_torrents.txt" } };
 static int update_bad_hash;
+
+/* whether this is the HOME menu's installed title, not the Homebrew Launcher's file */
+static int update_is_title(void)
+{
+	return !envIsHomebrew();
+}
 
 /* ---------- versions */
 
@@ -275,8 +287,8 @@ static void update_check(void)
 	{
 		char message[160];
 
-		snprintf(message, sizeof(message), "update: %s is out, but its Halo3DS.3dsx (with its SHA-256) is not listed",
-			update_version);
+		snprintf(message, sizeof(message), "update: %s is out, but its %s (with its SHA-256) is not listed",
+			update_version, update_files[0].name);
 		n3ds_log(message);
 		update_state = _update_none;
 		return;
@@ -402,8 +414,60 @@ static int update_swap(const char *path)
 	return 1;
 }
 
+/* the downloaded and checked CIA (<path>.new) given to the console's
+   installer, which writes it beside the installed title and only then puts it
+   in place; 1 when it is installed */
+static int update_install_title(const char *path)
+{
+	static unsigned char buffer[65536];
+	char partial[256], message[160];
+	Handle cia = 0;
+	Result result;
+	u64 offset = 0;
+	size_t read;
+	FILE *in;
+
+	snprintf(partial, sizeof(partial), "%s.new", path);
+	in = fopen(partial, "rb");
+	if (!in)
+		return 0;
+	result = amInit();
+	if (R_SUCCEEDED(result))
+	{
+		result = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
+		while (R_SUCCEEDED(result) && (read = fread(buffer, 1, sizeof(buffer), in)) > 0)
+		{
+			u32 written = 0;
+
+			result = FSFILE_Write(cia, &written, offset, buffer, (u32)read, 0);
+			if (R_SUCCEEDED(result) && written != read)
+				result = -1;
+			offset += read;
+		}
+		if (R_SUCCEEDED(result) && (ferror(in) || offset != update_files[0].size))
+			result = -1;
+		if (R_SUCCEEDED(result))
+			result = AM_FinishCiaInstall(cia);
+		else if (cia)
+			AM_CancelCIAInstall(cia);
+		amExit();
+	}
+	fclose(in);
+	remove(partial);
+	if (R_FAILED(result))
+	{
+		snprintf(message, sizeof(message), "update: the console's installer refused %s (%08lx)", UPDATE_TITLE_NAME,
+			(unsigned long)result);
+		n3ds_log(message);
+		return 0;
+	}
+	return 1;
+}
+
 static const char *update_game_path(void)
 {
+	if (update_is_title())
+		return UPDATE_TITLE_PATH;
 	/* (the file the Homebrew Launcher started: its argv[0], an sdmc: path) */
 	if (__system_argc > 0 && __system_argv && __system_argv[0] && !strncmp(__system_argv[0], "sdmc:/", 6) &&
 		strlen(__system_argv[0]) > 5 && !strcmp(__system_argv[0] + strlen(__system_argv[0]) - 5, ".3dsx"))
@@ -435,9 +499,9 @@ static void update_download(void)
 		}
 	}
 	/* (all downloaded and checked: then each put in place) */
-	for (int f = 0; f < 2; f++)
+	for (int f = 1; f >= 0; f--)
 	{
-		if (got[f] && !update_swap(paths[f]))
+		if (got[f] && !(f == 0 && update_is_title() ? update_install_title(paths[f]) : update_swap(paths[f])))
 		{
 			char message[160];
 
@@ -464,6 +528,8 @@ static volatile int update_download_wanted;
 static void update_worker(void *unused)
 {
 	(void)unused;
+	if (update_is_title())
+		update_files[0].name = UPDATE_TITLE_NAME;
 	update_check();
 	while (update_state == _update_available || update_state == _update_asked)
 	{
