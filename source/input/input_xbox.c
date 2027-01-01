@@ -270,7 +270,7 @@ static DWORD WINAPI input_keyboard_thread(
 /* ---------- globals */
 
 static struct input_globals input_globals = {0};
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 static long gamepad_button_down_times[MAXIMUM_GAMEPADS][NUMBER_OF_GAMEPAD_BUTTONS];
 static long key_down_times[NUMBER_OF_KEYS];
 #endif
@@ -394,13 +394,15 @@ void update_ticks(
 	return;
 }
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 /* The native builds read input once a frame and draw several frames per
 30 Hz tick (port/linux/game/render_interpolation.c), so counting frames would
 make a held button count up as many times too fast: reload would turn into a
 weapon swap after a few milliseconds. The count is 1 on the frame the button
 goes down, as before, and from then on the ticks it has been held, at least
-2 so a press is seen only once. */
+2 so a press is seen only once. (A console counts so only while it draws
+between ticks, display.frame_rate 60: at one frame a tick it counts frames,
+as the Xbox did.) */
 static void update_hold_ticks(
 	byte *ticks,
 	long *down_time,
@@ -947,16 +949,21 @@ static void input_get_device_states(
 				{
 					gamepad_state->analog_buttons[button_index] =
 						input_state.Gamepad.bAnalogButtons[gamepad_analog_button_indices[button_index]];
-#ifndef HALO_XBOX_CONSOLE
-					update_hold_ticks(
-						&gamepad_state->buttons[FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
-						&gamepad_button_down_times[gamepad_index][FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
-						gamepad_state->analog_buttons[button_index] > gamepad_state->analog_button_thresholds[button_index]);
-#else
-					update_ticks(
-						&gamepad_state->buttons[FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
-						gamepad_state->analog_buttons[button_index] > gamepad_state->analog_button_thresholds[button_index]);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+					if (halo_port_frames_between_ticks())
+					{
+						update_hold_ticks(
+							&gamepad_state->buttons[FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
+							&gamepad_button_down_times[gamepad_index][FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
+							gamepad_state->analog_buttons[button_index] > gamepad_state->analog_button_thresholds[button_index]);
+					}
+					else
 #endif
+					{
+						update_ticks(
+							&gamepad_state->buttons[FIRST_GAMEPAD_ANALOG_BUTTON + button_index],
+							gamepad_state->analog_buttons[button_index] > gamepad_state->analog_button_thresholds[button_index]);
+					}
 					input_update_analog_button_state(
 						&gamepad_state->analog_button_thresholds[button_index],
 						gamepad_state->analog_buttons[button_index],
@@ -965,16 +972,21 @@ static void input_get_device_states(
 
 				for (button_index = 0; button_index < NUMBER_OF_GAMEPAD_BINARY_BUTTONS; button_index++)
 				{
-#ifndef HALO_XBOX_CONSOLE
-					update_hold_ticks(
-						&gamepad_state->buttons[FIRST_GAMEPAD_BINARY_BUTTON + button_index],
-						&gamepad_button_down_times[gamepad_index][FIRST_GAMEPAD_BINARY_BUTTON + button_index],
-						(input_state.Gamepad.wButtons & gamepad_binary_button_masks[button_index]) != 0);
-#else
-					update_ticks(
-						&gamepad_state->buttons[FIRST_GAMEPAD_BINARY_BUTTON + button_index],
-						(input_state.Gamepad.wButtons & gamepad_binary_button_masks[button_index]) != 0);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+					if (halo_port_frames_between_ticks())
+					{
+						update_hold_ticks(
+							&gamepad_state->buttons[FIRST_GAMEPAD_BINARY_BUTTON + button_index],
+							&gamepad_button_down_times[gamepad_index][FIRST_GAMEPAD_BINARY_BUTTON + button_index],
+							(input_state.Gamepad.wButtons & gamepad_binary_button_masks[button_index]) != 0);
+					}
+					else
 #endif
+					{
+						update_ticks(
+							&gamepad_state->buttons[FIRST_GAMEPAD_BINARY_BUTTON + button_index],
+							(input_state.Gamepad.wButtons & gamepad_binary_button_masks[button_index]) != 0);
+					}
 				}
 
 				input_globals.raw_gamepad_states[gamepad_index].sticks[_gamepad_stick_left].x = input_state.Gamepad.sThumbLX;
@@ -982,18 +994,20 @@ static void input_get_device_states(
 				input_globals.raw_gamepad_states[gamepad_index].sticks[_gamepad_stick_right].x = input_state.Gamepad.sThumbRX;
 				input_globals.raw_gamepad_states[gamepad_index].sticks[_gamepad_stick_right].y = input_state.Gamepad.sThumbRY;
 
+				/* port: each stick's dead range is a setting (halo_stick_dead_range), the
+				game's GAMEPAD_STICK_DEAD_RANGE by default */
 				gamepad_state->sticks[_gamepad_stick_left].x = fix_dead_zone(
 					input_state.Gamepad.sThumbLX,
-					GAMEPAD_STICK_DEAD_RANGE);
+					HALO2_ELSE(__extension__ ({ short h2_spec_left_stick_dead_range(short); short h3_phys_left_stick_dead_range(short); /* port: the dead range as measured: Halo 2's (h2_spec_play.c); Halo 3's (h3_spec_physics.c) */ h3_phys_left_stick_dead_range(h2_spec_left_stick_dead_range(halo_stick_dead_range(_gamepad_stick_left))); }), halo_stick_dead_range(_gamepad_stick_left)));
 				gamepad_state->sticks[_gamepad_stick_left].y = fix_dead_zone(
 					input_state.Gamepad.sThumbLY,
-					GAMEPAD_STICK_DEAD_RANGE);
+					HALO2_ELSE(__extension__ ({ short h2_spec_left_stick_dead_range(short); short h3_phys_left_stick_dead_range(short); h3_phys_left_stick_dead_range(h2_spec_left_stick_dead_range(halo_stick_dead_range(_gamepad_stick_left))); }), halo_stick_dead_range(_gamepad_stick_left)));
 				gamepad_state->sticks[_gamepad_stick_right].x = fix_dead_zone(
 					input_state.Gamepad.sThumbRX,
-					GAMEPAD_STICK_DEAD_RANGE);
+					halo_stick_dead_range(_gamepad_stick_right));
 				gamepad_state->sticks[_gamepad_stick_right].y = fix_dead_zone(
 					input_state.Gamepad.sThumbRY,
-					GAMEPAD_STICK_DEAD_RANGE);
+					halo_stick_dead_range(_gamepad_stick_right));
 			}
 			else
 			{
@@ -1068,16 +1082,21 @@ static void input_update_keyboard_devices(
 
 		for (key_code = 0; key_code < NUMBER_OF_KEYS; key_code++)
 		{
-#ifndef HALO_XBOX_CONSOLE
-			update_hold_ticks(
-				&input_globals.key_ticks[key_code],
-				&key_down_times[key_code],
-				input_globals.key_latches[key_code]);
-#else
-			update_ticks(
-				&input_globals.key_ticks[key_code],
-				input_globals.key_latches[key_code]);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+			if (halo_port_frames_between_ticks())
+			{
+				update_hold_ticks(
+					&input_globals.key_ticks[key_code],
+					&key_down_times[key_code],
+					input_globals.key_latches[key_code]);
+			}
+			else
 #endif
+			{
+				update_ticks(
+					&input_globals.key_ticks[key_code],
+					input_globals.key_latches[key_code]);
+			}
 		}
 	}
 
@@ -1142,7 +1161,7 @@ static void input_update_keyboard_devices(
 					if (input_globals.key_ticks[key.key_code] == 0)
 					{
 						input_globals.key_ticks[key.key_code] = 1;
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 						key_down_times[key.key_code] = (long)system_milliseconds();
 #endif
 					}
@@ -1258,3 +1277,5 @@ boolean input_initialize(
 
 	return TRUE;
 }
+
+HALO2(void input_left_stick_raw(short gamepad_index, short *x, short *y) { /* port: the left stick as the pad gave it, before the dead range (the measured stick length: h3_spec_physics.c) */ *x = *y = 0; if (gamepad_index >= 0 && gamepad_index < MAXIMUM_GAMEPADS) { *x = input_globals.raw_gamepad_states[gamepad_index].sticks[_gamepad_stick_left].x; *y = input_globals.raw_gamepad_states[gamepad_index].sticks[_gamepad_stick_left].y; } })

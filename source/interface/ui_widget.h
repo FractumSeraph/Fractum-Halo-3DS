@@ -66,6 +66,16 @@ enum
 
 /* ---------- prototypes/UI_WIDGET.C */
 
+/* port: space to the left of the lobby's buttons, or zero on another screen */
+short ui_widget_lobby_chat_right(void);
+/* port: MCC's menu actions name levels of its own catalog (mcc_maps.c) */
+boolean ui_widget_port_mcc_multiplayer_map_choose(char const *level_name);
+boolean ui_widget_port_mcc_cooperative_level_choose(char const *level_name, short difficulty);
+/* port: a text box shown in the port's words in place of its string list's
+(NULL: its own again); clear: its own again, if it was this box's */
+void ui_widget_port_text_override_set(struct widget_instance *box, wchar_t const *text);
+void ui_widget_port_text_override_clear(struct widget_instance *box);
+
 boolean event_controller_index_compatible_with_widget(
 	struct event_record const *event,
 	struct widget_instance const *widget);
@@ -104,6 +114,10 @@ boolean ui_widgets_take_input(
 	void);
 void ui_widgets_inhibit_processing(
 	boolean inhibit);
+/* port: the column of the bitmap draw_bitmap_in_rect starts from: 0 but
+while a part of one is drawn */
+extern short draw_bitmap_texel_x;
+extern short draw_bitmap_texel_y;
 void draw_bitmap_in_rect(
 	struct bitmap_data *bitmap,
 	rectangle2d *rect,
@@ -112,6 +126,11 @@ void draw_bitmap_in_rect(
 	pixel32 argb,
 	struct rasterizer_dynamic_screen_geometry_parameters *multitexture_params,
 	boolean no_plasma);
+/* port: a section of the lobby's plasma panel */
+void ui_widget_port_draw_panel_section(
+	struct bitmap_data *bitmap,
+	rectangle2d *bounds,
+	rectangle2d *source);
 struct widget_instance *widget_instance_get_topmost_parent(
 	struct widget_instance *widget);
 int widget_instance_get_child_index_from_parent(
@@ -174,6 +193,12 @@ short ui_widget_spinner_extra_description(
 boolean ui_widget_spinner_item_pictured(
 	struct widget_instance *spinner,
 	short item_index);
+/* port: and whether its list's picture shows the plain gamepad for it (as
+this frame: ui_widget.c draws it) */
+#define UI_WIDGET_PLAIN_GAMEPAD_FRAME 0x7E00
+boolean ui_widget_spinner_item_plain_gamepad(
+	struct widget_instance *spinner,
+	short item_index);
 void ui_widget_delete(
 	struct widget_instance *widget);
 void ui_widgets_close_all(
@@ -198,6 +223,8 @@ void draw_string_and_hack_in_icons(
 /* port: where the last draw_string_and_hack_in_icons ended, across (its
 cursor's left edge after the last text or icon) */
 extern short draw_string_and_hack_in_icons_end_x;
+void draw_string_and_hack_in_icons_for_menus(
+	boolean menus);
 void ui_widgets_dispose(
 	void);
 boolean widget_event_function_list_widget_goto_next_item(
@@ -222,6 +249,15 @@ struct widget_instance *ui_widget_load_by_name_or_tag(
 	long invoking_widget_tag,
 	long focused_child_parent_widget_tag,
 	short focused_child_index);
+#ifdef HALO_GAME_BROWSER
+/* port: System Link's list when it ends with a DIRECT IP row (the
+Chupathingy menus'), NONE otherwise, and the DIRECT IP screen the row
+opens (port/linux/game/menu_tags.c) */
+long pc_menus_direct_ip_list(
+	void);
+long pc_menus_direct_ip_screen(
+	void);
+#endif
 void main_screen_shell_load(
 	void);
 void network_game_reset_to_pregame_ui(

@@ -119,12 +119,17 @@ symbols in this file:
 
 #include "controller_remap.h" /* port: port/linux/game/controller_remap_game.c */
 #include "director.h"
+#include "mcc_camera.h" /* port: port/common/mcc/game/mcc_camera.c */
+#include "stubbs_mode.h" /* port: port/common/modes/stubbs/game/stubbs_mode.c */
+#include "stubbs_player.h" /* port: port/common/modes/stubbs/game/stubbs_player.c */
 
 #include "camera_scripting.h"
 #include "dead_camera.h"
 #include "coop_spectate.h" /* port: port/linux/game/coop_spectate.c */
 #include "sightjack.h" /* port (this fork): port/linux/game/sightjack.c */
-#include "follow_camera.h" /* port: port/linux/game/follow_camera.c */
+#include "follow_camera.h" /* port: port/common/ui/game/follow_camera.c */
+#include "late_join.h" /* port: port/linux/game/late_join.c */
+#include "host_rules.h" /* port: port/linux/game/host_rules.c */
 #include "editor_flying_camera.h"
 #include "first_person_camera.h"
 #include "flying_camera.h"
@@ -134,6 +139,9 @@ symbols in this file:
 #include "orbiting_camera.h"
 
 #include "editor/editor_stubs.h"
+#include "game/game.h" /* port: game_connection */
+#include "cache/cache_files.h" /* port: CACHE_FILE_TAGS_ARE_CE */
+#include "game/game_engine.h"
 #include "game/players.h"
 #include "input/input.h"
 #include "main/console.h"
@@ -141,6 +149,9 @@ symbols in this file:
 
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#ifndef HALO_CONSOLE_NO_FORGE
+#include "forge.h" /* port: port/common/modes/forge/game/forge.c */
+#endif
 
 /* port: the player's movement and turn before the director's inhibit zeroes
 them (player_control.c), which move the debug camera */
@@ -268,6 +279,7 @@ void director_dispose_from_old_map(
 	short local_player_index;
 
 	controller_remap_reset(); /* port: release held actions and camera context between maps */
+	sound_listener_motion_reset(NONE); /* port: discard motion across map unload */
 
 	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
 	{
@@ -279,6 +291,9 @@ void director_dispose_from_old_map(
 	}
 
 	*director_camera_scripted = FALSE;
+	/* port: (Stubbs mode: camera_scripting.c) */
+	if (stubbs_mode_active())
+		scripted_camera_forget_animation();
 	return;
 }
 
@@ -308,11 +323,42 @@ boolean director_inhibited_input(
 	return director_get(local_player_index)->inhibited_input;
 }
 
+/* port: the unit whose motion the camera follows: the player's own in first
+person or behind it, the one a dead player watches; NONE for a scripted,
+editor or flying camera. For the sounds' Doppler effect (sound_manager.c). */
+long director_get_followed_unit(
+	short local_player_index)
+{
+	struct director *director = director_get(local_player_index);
+
+	if (*director_camera_scripted)
+		return NONE;
+	if (director->camera_proc == (director_camera_update_proc)first_person_camera_update ||
+		director->camera_proc == (director_camera_update_proc)following_camera_update)
+		return player_control_get_unit_index(local_player_index);
+	if (director->camera_proc == (director_camera_update_proc)dead_camera_update)
+		return ((struct dead_camera *)director->camera_data)->unit_index;
+	return NONE;
+}
+
+/* port: (director.h) */
+boolean director_port_first_person(
+	short local_player_index)
+{
+	if (local_player_index < 0 || local_player_index >= MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+		return FALSE;
+	return director_globals.local_players[local_player_index].camera_proc == first_person_camera_update;
+}
+
 director_perspective director_get_perspective(
 	short local_player_index)
 {
 	struct director *camera;
 
+	/* port: a Custom Edition mirror draws the world weapon and its
+	   lights. render_player_frame gives that view no local director. */
+	if (local_player_index == NONE && CACHE_FILE_TAGS_ARE_CE())
+		return _director_perspective_third_person;
 	camera = director_get(local_player_index);
 
 	if (camera->camera_proc == first_person_camera_update)
@@ -360,6 +406,9 @@ short director_desired_perspective(
 				third_person_on_enter = TEST_FLAG(seat->flags, _unit_seat_third_person_on_enter_bit);
 				if (TEST_FLAG(seat->flags, _unit_seat_third_person_camera_bit))
 					following = TRUE;
+				HALO2({ /* port: every seat of a Halo 3 vehicle is third person (the Mongoose's
+					passenger seat, its stand-in's, was first person) */ boolean h3_vehicle_seat_third_person(long vehicle_index);
+					if (h3_vehicle_seat_third_person(unit->object.parent_object_index)) following = TRUE; })
 				if (third_person_on_enter)
 				{
 					if (unit->unit.animation.state == _unit_state_entering_seat)
@@ -384,6 +433,23 @@ short director_desired_perspective(
 			following = TRUE;
 	}
 
+	/* port: MCC weapon cameras must select the same perspective for display
+	 * and deterministic aiming. The adapter leaves legacy maps and seats alone. */
+	if (mcc_camera_weapon_following(unit_index))
+	{
+		*perspective = _director_perspective_third_person;
+		following = TRUE;
+	}
+	/* port: a Halo 3 turret carried off its mount (missile pod,
+	flamethrower) seen from behind, as Halo 3 shows it: no first-person model
+	for it in the maps (h3_weapon_camera.c) */
+	HALO2({ boolean h3_weapon_camera_following(long unit_index); if (h3_weapon_camera_following(unit_index)) {
+		*perspective = _director_perspective_third_person; following = TRUE; } })
+	/* port: Stubbs mode's camera behind Stubbs, the same for drawing and
+	aiming (port/common/modes/stubbs/game/stubbs_player.c) */
+	if (stubbs_mode_active() && stubbs_player_camera_following(unit_index, perspective))
+		following = TRUE;
+
 	return following;
 }
 
@@ -400,6 +466,10 @@ void director_set_mode(
 	return;
 }
 
+/* port: the debug camera's file, camera.txt (this fork: in the working
+directory, as OpenCE has it; the Xbox's d:\camera.txt). A downloaded map's
+scripts can't save it (hs_functions_denied_to_downloaded_maps): such a map
+must not write files. */
 void director_save_camera(
 	void)
 {
@@ -435,6 +505,7 @@ static void director_set_camera(
 	struct director *director = director_get(local_player_index);
 
 	director->camera_proc = camera_proc;
+	sound_listener_motion_reset(local_player_index); /* port: camera selection is not listener motion */
 	director->debug_input_scale = 1.f;
 	director->debug_controls = FALSE;
 	if (interpolate)
@@ -656,6 +727,7 @@ static void director_rotate_cameras(
 	return;
 }
 
+HALO2(boolean h3_chase_camera_cut(long unit_index);)
 static void director_choose_game_perspective(
 	short local_player_index,
 	boolean force)
@@ -686,7 +758,7 @@ static void director_choose_game_perspective(
 				director_set_camera(
 					local_player_index,
 					(director_camera_update_proc)following_camera_update,
-					!force);
+					!force HALO2(&& !h3_chase_camera_cut(unit_index)));
 			}
 		}
 		else if (force || director->camera_proc == (director_camera_update_proc)following_camera_update)
@@ -759,7 +831,10 @@ static void director_choose_camera_game(
 		/* port: and a network co-op player who hasn't spawned yet, waiting for
 		the level's first checkpoint, watches too */
 		boolean use_dead_camera = player->unit_index == NONE &&
-			(player->statistics.deaths > 0 || players_coop_waiting_to_start(player_index));
+			(player->statistics.deaths > 0 || players_coop_waiting_to_start(player_index) ||
+				late_join_waiting(player_index) || host_rules_host_spectates(player_index) ||
+				/* (OpenCE: a team switch's dead unit, with no death counted) */
+				(game_engine_running() && player->dead_unit_index != NONE));
 
 		/* port (this fork): a moderator watching a player sees through their
 		eyes (port/linux/game/sightjack.c), their own player held still and
@@ -795,18 +870,30 @@ static void director_choose_camera_game(
 				(port/linux/game/coop_spectate.c), or its own body if nobody is
 				alive; in multiplayer, one with a long wait to respawn follows a
 				living player once the death camera is done
-				(port/linux/game/follow_camera.c) */
-				long watched_unit_index = coop_spectating() ? coop_spectate_unit(local_player_index) :
+				(port/common/ui/game/follow_camera.c) */
+				boolean coop = coop_spectating();
+				long watched_unit_index = coop ? coop_spectate_unit(local_player_index) :
 					follow_camera_unit(local_player_index);
+				/* port: NONE asks dead_camera_new for the body. A respawn and
+				another death can fall between frames, leaving the camera on
+				the last teammate. In co-op, compare the actual target in
+				either case. */
+				long target_unit_index = watched_unit_index != NONE ? watched_unit_index : player->dead_unit_index;
 
 				if (director->camera_proc != (director_camera_update_proc)dead_camera_update ||
-					(watched_unit_index != NONE &&
+					(coop && ((struct dead_camera *)director->camera_data)->unit_index != target_unit_index) ||
+					(!coop && watched_unit_index != NONE &&
 						((struct dead_camera *)director->camera_data)->unit_index != watched_unit_index))
 				{
 					dead_camera_new(
 						(struct dead_camera *)director->camera_data,
 						local_player_index,
 						watched_unit_index);
+					/* port: and in network co-op the camera stays on the body until
+					coop_spectate_unit moves it to a teammate, rather than going round
+					the living itself */
+					if (coop)
+						((struct dead_camera *)director->camera_data)->switch_timer = FLT_MAX;
 					director_set_camera(
 						local_player_index,
 						(director_camera_update_proc)dead_camera_update,
@@ -897,6 +984,24 @@ static boolean director_update_controls(
 	halo_linux_debug_camera_input(&middle, &key_up, &key_down, &wheel);
 	controls->local_player_index = local_player_index;
 	controls->seconds_elapsed = director_globals.dtime;
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: Forge's monitor (port/common/modes/forge/game/forge.c) flies the flying
+	camera by its own controls; the player's are not read */
+	{
+		struct forge_camera_input forge_input;
+
+		if (forge_camera_input(local_player_index, director_globals.dtime, &forge_input))
+		{
+			controls->facing_delta.yaw = forge_input.facing_delta.yaw;
+			controls->facing_delta.pitch = forge_input.facing_delta.pitch;
+			controls->position_delta = forge_input.translation;
+			controls->active = TRUE;
+			director_inhibit_input(local_player_index);
+			director_inhibit_facing(local_player_index);
+			return FALSE;
+		}
+	}
+#endif
 	player_index = player_get(
 		local_player_get_player_index(local_player_index))->local_player_index;
 	if (player_index != NONE && input_has_gamepad((short)player_index))
@@ -912,7 +1017,7 @@ static boolean director_update_controls(
 		}
 		else
 		{
-			byte ticks = gamepad->buttons[_gamepad_analog_button_black];
+			byte ticks = gamepad->buttons[_gamepad_analog_button_black]; HALO2({ /* port: not in Halo 3, where the button is RB (enter/leave a seat); h3_spec_vehicles.c */ boolean h3_camera_switch_by_pad(void); if (!h3_camera_switch_by_pad()) ticks = 0; })
 			/* The hold count is in 30 Hz ticks (input_xbox.c) and this runs
 			once a frame, several frames a tick: switch once per second held,
 			on the frame the count reaches it. */
@@ -923,8 +1028,9 @@ static boolean director_update_controls(
 			last_ticks[local_player_index] = ticks;
 		}
 
-		/* port: a debug binding must not also cycle the camera. */
-		if (remapped) switch_camera = FALSE;
+		/* port: cycle the camera from its physical binding in every context;
+		 * the director's existing camera selection still enforces permissions. */
+		if (remapped) switch_camera = controller_remap_camera_cycle((short)player_index, director_camera_switch_fast);
 		if (director->camera_proc !=
 				(director_camera_update_proc)first_person_camera_update &&
 			director->camera_proc !=
@@ -1092,6 +1198,7 @@ void director_initialize_for_new_map(
 {
 	short local_player_index;
 
+	sound_listener_motion_reset(NONE); /* port: also called when restoring a saved game */
 	controller_remap_reset(); /* port: release held actions and camera context between maps */
 
 	director_globals.game_mode = game_in_editor() ? _director_mode_editor : _director_mode_game;
@@ -1191,6 +1298,32 @@ void director_update(
 					FALSE);
 			}
 
+			HALO2(if (__extension__ ({ boolean halo3_mode_active(void); boolean halo3odst_mode_active(void); halo3_mode_active() || halo3odst_mode_active(); }) && __extension__ ({ boolean h3_theater_camera(short, struct observer_command const *); h3_theater_camera(local_player_index, &director->command); })) continue; /* port: a Halo 3 film's Theater camera; the director as recorded (port/linux/game/halo3/h3_theater.c) */) observer_set_camera(local_player_index, &director->command);
+		}
+		/* port: a host with no player of its own runs the scripts' camera all
+		the same, without a player's controls or choice of camera
+		(director_unattended_scripted_camera) */
+		else if (director_unattended_scripted_camera(local_player_index))
+		{
+			struct camera_control controls;
+			struct observer_command command;
+			struct director *director = director_get(local_player_index);
+
+			csmemset(&controls, 0, sizeof(controls));
+			controls.local_player_index = local_player_index;
+			controls.seconds_elapsed = time_delta_sec;
+			csmemset(&command, 0, sizeof(command));
+			if (director->camera_proc == (director_camera_update_proc)scripted_camera_update)
+			{
+				director->camera_proc(
+					director->camera_data,
+					&controls,
+					&command);
+			}
+			if (TEST_FLAG(command.flags, _observer_command_valid_bit))
+				director->command = command;
+			else
+				SET_FLAG(director->command.flags, _observer_command_valid_bit, FALSE);
 			observer_set_camera(local_player_index, &director->command);
 		}
 	}
@@ -1198,6 +1331,52 @@ void director_update(
 	return;
 }
 
+/* port: a dedicated server has no local player, so no director or observer
+ran for it, and a cutscene's camera never left the world's origin: its co-op
+clients, shown the host's camera (network_coop.c), watched that. The first
+observer films the scripts' camera for it, as a host's first local player's
+does, while they have the camera (camera_control) */
+boolean director_unattended_scripted_camera(
+	short local_player_index)
+{
+	return local_player_index == 0 && *director_camera_scripted &&
+		local_player_get_next(NONE) == NONE &&
+		game_connection() == _game_connection_network_server;
+}
+
+#ifndef HALO_CONSOLE_NO_FORGE
+/* port: Forge's monitor (port/common/modes/forge/game/forge.c): the flying camera at
+position looking along forward, as debug_camera_load puts it (fly), or the
+player's own camera again */
+void director_forge_camera(
+	short local_player_index,
+	boolean fly,
+	real_point3d const *position,
+	real_vector3d const *forward)
+{
+	struct director *director = director_get(local_player_index);
+
+	if (fly)
+	{
+		flying_camera_new_from_point_and_vector(
+			(struct flying_camera *)director->camera_data,
+			position,
+			forward);
+		director_set_camera(
+			local_player_index,
+			(director_camera_update_proc)flying_camera_update,
+			FALSE);
+		director->camera_mode_index = _camera_flying;
+	}
+	else
+	{
+		director_choose_game_perspective(local_player_index, TRUE);
+	}
+
+	return;
+}
+
+#endif
 void director_initialize_for_saved_game(
 	void)
 {

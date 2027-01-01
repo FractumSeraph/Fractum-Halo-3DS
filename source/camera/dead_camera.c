@@ -25,6 +25,9 @@ symbols in this file:
 #include "game/players.h"
 #include "memory/data.h"
 #include "objects/objects.h"
+#include "game/game_globals.h"
+#include "scenario/scenario.h"
+#include "spv3_mode.h" /* port: port/common/modes/spv3/game/spv3_mode.c */
 
 /* ---------- constants */
 
@@ -90,6 +93,136 @@ static struct dead_camera_constants const dead_camera_constants =
 	3.f
 };
 
+/* port_config.c's (port) */
+const char *config_string(const char *name);
+unsigned long config_changes(void);
+
+/* ---------- private code */
+
+/* port: how long a multiplayer death camera watches before it moves on to
+another player: the original 15 seconds, or for ever with
+display.death_camera "body" (only this machine's view) */
+static real dead_camera_multiplayer_switch_timer(
+	void)
+{
+	static unsigned long read_at = (unsigned long)-1;
+	static boolean stays = FALSE;
+
+	if (read_at != config_changes())
+	{
+		read_at = config_changes();
+		stays = !csstrcmp(config_string("display.death_camera"), "body");
+	}
+	return stays ? FLT_MAX : dead_camera_constants.multiplayer_switch_timer;
+}
+
+#ifdef HALO_HALO2
+/* port: a Halo 2 level's death camera on a body falling to its death, as
+Halo 2's spectator watches one (Kirk's decompilation, cameras/
+camera_director_and_spectator.cpp camera_spectator_on_update @retail
+0x23de50, k_spectator_fall_seconds 0.33): after a third of a second of the
+fall the camera stays where it is and turns to follow the body down. This
+camera followed it, into the fog under Lockout, and the screen was flat
+fog until the respawn. A body falling faster than the globals' deadly fall
+speed is falling to its death here */
+struct game_globals_falling_damage_h2
+{
+	long falling_unused[2];
+	real falling_distance_lower_bound;
+	real falling_distance_upper_bound;
+	struct tag_reference falling_damage;
+	long terminal_velocity_unused[2];
+	real maximum_distance;
+	struct tag_reference maximum_distance_damage;
+	struct tag_reference vehicle_hit_environment_damage_effect;
+	struct tag_reference vehicle_killed_unit_damage_effect;
+	struct tag_reference vehicle_collision_damage;
+	struct tag_reference flaming_death_damage;
+	long unused7c[4];
+	real runtime_maximum_falling_velocity;
+	real runtime_minimum_damage_velocity;
+	real runtime_maximum_damage_velocity;
+};
+
+#define DEAD_CAMERA_H2_FALL_SECONDS 0.33f
+
+static struct
+{
+	struct dead_camera const *camera;
+	long unit_index;
+	real falling_seconds;
+	boolean fixed;
+	real_point3d eye, last_eye, target;
+} dead_camera_h2_falls[MAXIMUM_LOCAL_PLAYERS];
+
+static void dead_camera_h2_fall(
+	struct dead_camera const *camera,
+	struct object_datum const *unit,
+	real seconds_elapsed,
+	struct dead_camera_command *result)
+{
+	struct game_globals *globals = scenario_get_game_globals();
+	short k, slot = NONE, free_slot = NONE;
+	real_vector3d direction;
+	real distance;
+
+	for (k = 0; k < MAXIMUM_LOCAL_PLAYERS && slot == NONE; k++)
+	{
+		if (dead_camera_h2_falls[k].camera == camera)
+			slot = k;
+		else if (free_slot == NONE && !dead_camera_h2_falls[k].camera)
+			free_slot = k;
+	}
+	if (slot == NONE)
+	{
+		slot = free_slot != NONE ? free_slot : 0;
+		dead_camera_h2_falls[slot].camera = camera;
+		dead_camera_h2_falls[slot].unit_index = NONE;
+	}
+	/* (a new body watched: its fall begins again) */
+	if (dead_camera_h2_falls[slot].unit_index != camera->unit_index)
+	{
+		dead_camera_h2_falls[slot].unit_index = camera->unit_index;
+		dead_camera_h2_falls[slot].falling_seconds = 0.f;
+		dead_camera_h2_falls[slot].fixed = FALSE;
+		dead_camera_h2_falls[slot].last_eye = result->position;
+	}
+	if (unit)
+		dead_camera_h2_falls[slot].target = result->position;
+	if (!dead_camera_h2_falls[slot].fixed)
+	{
+		if (unit && unit->object.type == _object_type_biped && globals && globals->falling_damage.count > 0 &&
+			(dead_camera_h2_falls[slot].falling_seconds > 0.f ||
+				unit->object.translational_velocity.k < -TAG_BLOCK_GET_ELEMENT(&globals->falling_damage, 0,
+					struct game_globals_falling_damage_h2)->runtime_maximum_falling_velocity))
+		{
+			dead_camera_h2_falls[slot].falling_seconds += seconds_elapsed;
+		}
+		if (dead_camera_h2_falls[slot].falling_seconds < DEAD_CAMERA_H2_FALL_SECONDS)
+		{
+			/* (where this camera looks from: its body less its distance along its forward) */
+			dead_camera_h2_falls[slot].last_eye.x = result->position.x - result->forward.i * result->depth;
+			dead_camera_h2_falls[slot].last_eye.y = result->position.y - result->forward.j * result->depth;
+			dead_camera_h2_falls[slot].last_eye.z = result->position.z - result->forward.k * result->depth;
+			return;
+		}
+		dead_camera_h2_falls[slot].fixed = TRUE;
+		dead_camera_h2_falls[slot].eye = dead_camera_h2_falls[slot].last_eye;
+	}
+	vector_from_points3d(&dead_camera_h2_falls[slot].eye, &dead_camera_h2_falls[slot].target, &direction);
+	distance = magnitude3d(&direction);
+	if (distance < 0.01f || distance > 4000.f)
+		return;
+	scale_vector3d(&direction, 1.f / distance, &direction);
+	result->position = dead_camera_h2_falls[slot].target;
+	result->forward = direction;
+	observer_up_from_forward(&result->forward, &result->up);
+	result->depth = distance;
+	result->distance_timer = 0.f;
+	result->distance_flags = 3;
+}
+#endif
+
 /* ---------- public code */
 
 void dead_camera_new(
@@ -116,7 +249,7 @@ void dead_camera_new(
 	else
 	{
 		switch_timer = game_engine_running()
-			? dead_camera_constants.multiplayer_switch_timer
+			? dead_camera_multiplayer_switch_timer()
 			: dead_camera_constants.singleplayer_switch_timer;
 	}
 	camera->switch_timer = switch_timer;
@@ -146,6 +279,33 @@ void dead_camera_update(
 	else
 	{
 		result->position = camera->position;
+	}
+	/* port: SPV3's trap for cheat_all_weapons (cheats.c) throws the dead
+	body about 1e12 units out of the world. Halo PC's release build has no
+	check here and goes on; in SPV3 mode the camera stays at the last place
+	the body was in the world (where the player died) instead of halting.
+	Stock maps keep the check. */
+	if (spv3_mode_active())
+	{
+		real_point3d const *p = &result->position;
+
+		if (valid_real(p->x) && p->x >= -5000.f && p->x <= 5000.f &&
+			valid_real(p->y) && p->y >= -5000.f && p->y <= 5000.f &&
+			valid_real(p->z) && p->z >= -5000.f && p->z <= 5000.f)
+		{
+			camera->position = *p;
+		}
+		else
+		{
+			static long logged_unit_index = NONE;
+
+			if (logged_unit_index != camera->unit_index)
+			{
+				spv3_mode_log("dead camera: the body left the world; the view stays where the player died");
+				logged_unit_index = camera->unit_index;
+			}
+			result->position = camera->position;
+		}
 	}
 
 	result->depth = camera->distance;
@@ -201,10 +361,18 @@ void dead_camera_update(
 		}
 
 		camera->switch_timer = game_engine_running()
-			? dead_camera_constants.multiplayer_switch_timer
+			? dead_camera_multiplayer_switch_timer()
 			: dead_camera_constants.singleplayer_switch_timer;
 	}
 
+#ifdef HALO_HALO2
+	{
+		boolean h2_rules_level(void);
+
+		if (h2_rules_level())
+			dead_camera_h2_fall(camera, unit, controls->seconds_elapsed, result);
+	}
+#endif
 	match_vassert(
 		"c:\\halo\\SOURCE\\camera\\dead_camera.c",
 		158,

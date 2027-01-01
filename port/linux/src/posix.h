@@ -58,10 +58,18 @@ int posix_set_file_times(const char *path,
 /* names the code at an address (a symbol, or module+offset) without
 allocating, for crash backtraces */
 void posix_describe_address(void *address, char *buffer, posix_ulong size);
+/* a code address's module and its offset in it; 0 if no module has it */
+int posix_code_address_offset(void const *address, char *module, unsigned long module_size,
+	unsigned long long *offset);
 
 int posix_seek(int descriptor, posix_long offset_low, posix_long offset_high, int whence,
 	posix_ulong *position_low, posix_ulong *position_high);
 int posix_truncate(int descriptor, posix_ulong size_low, posix_ulong size_high);
+
+/* the calling thread's processor time in microseconds (wrapping), apart
+from the time the machine gave anything else: 1, or 0 where the system has
+no clock for it fine enough to time a few milliseconds */
+int posix_thread_processor_microseconds(posix_ulong *microseconds);
 
 /* free and total bytes on the file system holding path */
 int posix_disk_space(const char *path,
@@ -74,9 +82,43 @@ int posix_make_directory(const char *path);
 /* whether path itself is a symbolic link (or, on Windows, a junction or
 another reparse point), not following it; 0 if it is not or isn't there */
 int posix_is_link(const char *path);
+/* (POSIX only: a folder's entry by name, from the folder's descriptor, as
+openat's; spv3_installer.c) */
+int posix_make_directory_at(int directory, const char *name);
+int posix_is_link_at(int directory, const char *name);
 /* renames the directory (or link) from to to, which must not exist: one
 move, never a copy; 0 on success */
 int posix_rename_directory(const char *from, const char *to);
+/* a link (from) moved one folder down (to, which must not exist; levels
+1), or back up one (levels -1): a link to a relative target made again at
+to with its target one folder further up ("../<target>") or down, one to an
+absolute target renamed; either way kept only when to reaches what from
+reached, else nothing changed. 1 when it moved. 0 for a link that reaches
+nothing (never moved: moved, it would lead nowhere for good), and on
+Windows, where links and junctions stay where they are */
+int posix_move_link(const char *from, const char *to, int levels);
+/* a link to a folder made at path, to target (relative to path's folder,
+with / between its parts); 0 on success. On Windows a directory symbolic
+link, which needs Developer Mode or the right to make links */
+int posix_make_directory_link(const char *target, const char *path);
+/* a link taken away, not what it reaches; 0 on success */
+int posix_remove_link(const char *path);
+/* the file's data written through to the disk (fsync; F_FULLFSYNC on
+macOS, FlushFileBuffers on Windows); 0 on success */
+int posix_sync(int descriptor);
+/* an open stdio file (a FILE *) made its owner's alone to read and write
+(mode 0600); 0 on success. Nothing on Windows, where a file's access is its
+folder's */
+int posix_stream_owner_only(void *stream);
+/* renames the file from to to in one step, replacing a file there (rename;
+MoveFileExA with MOVEFILE_REPLACE_EXISTING on Windows, whose rename never
+replaces one); 0 on success */
+int posix_replace_file(const char *from, const char *to);
+/* the temporary file beside path that a write replacing it goes to before
+posix_replace_file puts it in place: path.<this process's id>.new, so two
+copies of the game writing one file never write the same temporary; 0
+when it doesn't fit in size */
+int posix_temporary_path(const char *path, char *temporary, posix_ulong size);
 
 /* directory enumeration; the handle is opaque */
 void *posix_directory_open(const char *path);
@@ -89,6 +131,22 @@ copies the on-disk spelling into result and returns nonzero if found */
 int posix_find_entry_case_insensitive(const char *directory, const char *name,
 	char *result, posix_ulong result_size);
 
+/* MCC-owned bounded package reads (posix_mcc_preview.c). Returns bytes read,
+ * or zero; metadata paths cannot escape root or traverse links. */
+int posix_mcc_preview_read(const char *root, const char *relative, void *buffer, posix_ulong capacity);
+/* Managed MCC downloads: native paths only, no links/special files from the
+ * first mcc_maps, mcc_staging or steamapps folder down (the folders above it
+ * are the user's own), and an atomic directory publication that never
+ * replaces an existing destination. */
+int posix_mcc_share_path_safe(const char *path);
+int posix_mcc_share_publish(const char *from, const char *to);
+/* Native path reads return an OS descriptor, never a host FILE across Android's
+ * ABI boundary. The game/guest wraps it with its own fdopen and owns the stream. */
+int posix_mcc_share_open(const char *path);
+void posix_mcc_share_close(int descriptor);
+/* Remove one safe native file (directory=0) or empty directory (directory=1). */
+int posix_mcc_share_remove(const char *path, int directory);
+
 /* ---------- sockets
 
 Winsock and BSD share the sockaddr_in layout, so addresses pass through as
@@ -98,6 +156,9 @@ Winsock error code available from posix_socket_last_error(). */
 int posix_socket_last_error(void);
 int posix_socket(int family, int type, int protocol);
 int posix_socket_close(int socket);
+/* (tests: HALO_TEST_PORT_BASE) the game's ports 5150 to 5189 moved to base
+on; 0, as asked (posix_net.c) */
+void posix_socket_set_port_base(int base);
 int posix_socket_bind(int socket, const void *address, int address_length);
 int posix_socket_connect(int socket, const void *address, int address_length);
 int posix_socket_listen(int socket, int backlog);
@@ -139,6 +200,27 @@ void posix_random_bytes(void *buffer, posix_ulong size);
 or 0 if it cannot be resolved; may block while a name is looked up */
 posix_ulong posix_resolve_ipv4(const char *host);
 
+/* ---------- IPv6 (internet play's tunnel, p2p.c)
+
+The game's headers (the Xbox's Winsock) have no IPv6, so these take an
+address as its 16 bytes, first byte first, and a port in network byte
+order. */
+
+/* a UDP socket of IPv6 alone (no IPv4-mapped addresses), bound to port
+(0: any) on address (NULL: every address), not blocking; its port through
+bound_port. -1 if the system has no IPv6, or not that address */
+int posix_socket_udp6(const unsigned char *address, unsigned short port, unsigned short *bound_port);
+int posix_socket_sendto6(int socket, const void *buffer, int length, const unsigned char *address,
+	unsigned short port);
+/* the sender's address and port through address (16 bytes) and port */
+int posix_socket_recvfrom6(int socket, void *buffer, int length, unsigned char *address, unsigned short *port);
+/* the IPv6 address this machine's default route leaves from, into address
+(16 bytes), a temporary (privacy) one where the system has one: nonzero if it
+has one */
+int posix_local_ipv6_address(unsigned char *address);
+/* whether address is still one of this machine's (deprecated or not) */
+int posix_ipv6_address_present(const unsigned char *address);
+
 /* ---------- UPnP (internet play, p2p.c; posix_upnp.c, with
 port/third_party/miniupnpc) */
 
@@ -153,6 +235,9 @@ int posix_upnp_forward_udp(unsigned short port, unsigned short preferred_port, p
 /* stops the router forwarding that port (network byte order) of its, which
 posix_upnp_forward_udp set up; blocks */
 void posix_upnp_stop_forwarding_udp(unsigned short external_port);
+/* Process shutdown only: stop starting further router requests. Safe to
+call while forwarding runs; it cannot interrupt a library call in progress. */
+void posix_upnp_cancel(void);
 
 /* ---------- DTLS for WebRTC (internet play with browsers, p2p_webrtc.c;
 posix_dtls.c, with port/third_party/mbedtls) */
@@ -194,9 +279,17 @@ posix_ulong posix_process_id(void);
 its window has the keyboard) */
 int posix_shift_key_held(void);
 /* registers this executable as the desktop's handler of links with this
-scheme (scheme://...); returns 0 where there is no such thing (Android,
-whose app declares its links in its manifest). May wait for a program */
+scheme (scheme://...: halo, link_register.h, on Windows, Linux and
+FreeBSD), never in place of another program's: 1 when it is (or already
+was) this game's, -1 when another program's handler was left as it is, 0
+where there is no such thing (Android, whose app declares its links in its
+manifest) or it failed. May wait for a program */
 int posix_register_url_scheme(const char *scheme, const char *description);
+/* registers how Discord starts this executable for a Join of the Discord
+application (digits): discord-<application>, as discord_register.h says
+for each system. Returns a DISCORD_REGISTER_* (DISCORD_REGISTER_NONE where
+there is no such thing: Android, iOS). May wait for a program */
+int posix_register_discord_launch(const char *application);
 /* a random secret of this user's, the same for all their processes, from a
 file that only they can read (made the first time); 1 on success, 0 where
 there is none (always, on Android) */

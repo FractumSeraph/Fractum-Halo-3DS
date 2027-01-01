@@ -152,6 +152,7 @@ context has the extension, never required (gl_functions.c). On ES 3.0 and
 	X(glGetString) \
 	X(glGetIntegerv) \
 	X(glGetTexImage) \
+	X(glTexStorage2D) \
 	X(glCopyImageSubData) \
 	X(glGenerateMipmap) \
 	X(glGetError) \
@@ -199,6 +200,7 @@ context has the extension, never required (gl_functions.c). On ES 3.0 and
 	X(glTexParameterf) \
 	X(glTexParameterfv) \
 	X(glGenSamplers) \
+	X(glDeleteSamplers) \
 	X(glBindSampler) \
 	X(glSamplerParameteri) \
 	X(glSamplerParameterf) \
@@ -211,6 +213,7 @@ context has the extension, never required (gl_functions.c). On ES 3.0 and
 	X(glGetFramebufferAttachmentParameteriv) \
 	X(glBlitFramebuffer) \
 	X(glDrawBuffers) \
+	X(glReadBuffer) \
 	X(glGenRenderbuffers) \
 	X(glDeleteRenderbuffers) \
 	X(glBindRenderbuffer) \
@@ -407,6 +410,7 @@ pointers, sees the declarations without these aliases */
 #define glGetString halo_glGetString
 #define glGetIntegerv halo_glGetIntegerv
 #define glGetTexImage halo_glGetTexImage
+#define glTexStorage2D halo_glTexStorage2D
 #define glCopyImageSubData halo_glCopyImageSubData
 #define glGenerateMipmap halo_glGenerateMipmap
 #define glGetError halo_glGetError
@@ -454,6 +458,7 @@ pointers, sees the declarations without these aliases */
 #define glTexParameterf halo_glTexParameterf
 #define glTexParameterfv halo_glTexParameterfv
 #define glGenSamplers halo_glGenSamplers
+#define glDeleteSamplers halo_glDeleteSamplers
 #define glBindSampler halo_glBindSampler
 #define glSamplerParameteri halo_glSamplerParameteri
 #define glSamplerParameterf halo_glSamplerParameterf
@@ -466,6 +471,7 @@ pointers, sees the declarations without these aliases */
 #define glGetFramebufferAttachmentParameteriv halo_glGetFramebufferAttachmentParameteriv
 #define glBlitFramebuffer halo_glBlitFramebuffer
 #define glDrawBuffers halo_glDrawBuffers
+#define glReadBuffer halo_glReadBuffer
 #define glGenRenderbuffers halo_glGenRenderbuffers
 #define glDeleteRenderbuffers halo_glDeleteRenderbuffers
 #define glBindRenderbuffer halo_glBindRenderbuffer
@@ -542,5 +548,11 @@ int gl_functions_load(void);
 /* an entry point of a console's GL layer that is not OpenGL's, by name
 (d3d8_gl.c's console_gl_draw_again); NULL where there is none */
 void *gl_function_extra(const char *name);
+
+#ifdef HALO_CONSOLE_GLES2
+/* the port's: with the driver's ES 2 entry points loaded, fills in (or
+replaces) the ES 3 ones the renderer uses; FALSE if it cannot */
+int console_gles2_layer(void);
+#endif
 
 #endif

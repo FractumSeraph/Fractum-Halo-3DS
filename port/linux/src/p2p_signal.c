@@ -7,6 +7,14 @@ tell each other where they can be reached, through public MQTT brokers
 a broker that refuses 5). Every broker is used at once, so any one of them
 working is enough (an answer goes back through each broker a request came
 through).
+Our own brokers (*.chupathingy.org) also carry Delta's doorbell
+(p2p_signal_doorbell; docs/delta/link.md, "The doorbell"): a linked copy's
+connection to them names the doorbell as its MQTT user name and subscribes
+to doorbell/<doorbell>, which only the site writes and only a connection of
+that user name may read (the brokers' ACL). A ring is one byte; the Guide
+then asks the site for its friends at once (browser.c). With only the
+doorbell wanted (not hosting, joining or browsing), only our brokers are
+connected.
 They also carry the server browser's listings of public games (p2p_lobby.c):
 retained in each host's slot, published at least once (QoS 1, sent again
 until the broker acknowledges them), expiring at the broker after
@@ -80,7 +88,8 @@ answered it in a while.
 
 enum
 {
-	MAXIMUM_BROKERS = 6,
+	/* (port, this fork: its six, and ChupathingyCE's doorbell broker) */
+	MAXIMUM_BROKERS = 7,
 	/* the joiners a host made sessions for, so a repeated request gets the
 	same session: as many as it takes */
 	MAXIMUM_JOINERS = P2P_MAXIMUM_PEERS + 1,
@@ -123,6 +132,8 @@ enum
 	MAXIMUM_LISTING_SIZE = 320,
 	/* the publishes awaiting acknowledgement on a broker */
 	MAXIMUM_IN_FLIGHT = 4,
+	/* Delta's doorbell: 32 of 0-9 and a-f */
+	DOORBELL_SIZE = 33,
 	/* a broker's publishes: at most PUBLISH_BURST at once, one more each
 	PUBLISH_INTERVAL milliseconds (EMQX drops a connection's publishes past
 	about 10 a second, without a word) */
@@ -142,6 +153,11 @@ enum
 	failure after, to MAXIMUM_RETRY_INTERVAL */
 	RETRY_INTERVAL = 15000,
 	MAXIMUM_RETRY_INTERVAL = 120000,
+	/* a connection the broker took (CONNACK) clears the failures only once
+	it has lasted this long: one it drops at once (a limit on connections,
+	a will or subscription it refuses) is tried less and less often, not
+	again every RETRY_INTERVAL for ever (#1009) */
+	STABLE_CONNECTION_TIME = 60000,
 	/* a publish at least once not acknowledged is sent again */
 	RESEND_INTERVAL = 5000,
 	KEEP_ALIVE_SECONDS = 60,
@@ -190,6 +206,8 @@ enum
 	_topic_slots,
 	/* the answers to Online Games' pings (p2p_probe.c; p2p_signal_send_probe) */
 	_topic_ping_answers,
+	/* Delta's doorbell (our brokers only) */
+	_topic_doorbell,
 	_topic_probe,
 	/* the topics a broker is subscribed to */
 	NUMBER_OF_TOPICS = _topic_probe + P2P_MAXIMUM_PROBES,
@@ -217,11 +235,24 @@ enum
 	version it came in; a joiner asks in both until the host answers, then in
 	the host's alone */
 	MESSAGE_VERSION_OLD = 3,
+	/* the IPv4 addresses a message holds: an older build takes no more */
+	MAXIMUM_MESSAGE_ADDRESSES = 4,
 };
+
+/* an IPv6 address a native build offers, in place of one of the mDNS names
+a browser offers ("ip6-", its 16 bytes in hexadecimal, ".local"): a native
+build's names were never used, so an older build reads it and leaves it,
+and the messages and network version stay as they were */
+#define IPV6_NAME_PREFIX "ip6-"
+#define IPV6_NAME_SUFFIX ".local"
 
 struct broker
 {
 	char host[128];
+	/* one of ours (*.chupathingy.org): it carries the doorbell */
+	int ours;
+	/* the doorbell this connection named as its user name (empty: none) */
+	char doorbell[DOORBELL_SIZE];
 	unsigned short port;
 	unsigned long address;
 	int looked_up;
@@ -231,6 +262,8 @@ struct broker
 	unsigned long sent_time;
 	unsigned long heard_time;
 	int failures;
+	/* when its CONNACK came (STABLE_CONNECTION_TIME) */
+	unsigned long ready_time;
 	unsigned short packet_identifier;
 	/* 5 (MQTT 5), or 4 (3.1.1: the broker refused 5) */
 	int protocol;
@@ -322,6 +355,10 @@ struct join
 	answered (0 before) */
 	int version;
 	unsigned char host_nonce[NONCE_SIZE];
+	/* the addresses in the machine's first answer (its JOINs' home network
+	address goes to a machine behind the same public address alone) */
+	struct p2p_candidate host_candidates[P2P_MAXIMUM_CANDIDATES];
+	int host_candidate_count;
 };
 
 /* work allowed: some at once, and one more each interval */
@@ -370,6 +407,16 @@ static struct
 
 	/* the prober's reply topic (p2p_signal_probe_topic; empty: none) */
 	char probe_topic[TOPIC_SIZE];
+
+	/* Delta's doorbell (p2p_signal_doorbell; empty: none), its topic, the
+	rings heard since p2p_signal_doorbell_rings, and whether the brokers
+	were started for it alone (only ours connected) */
+	char doorbell[DOORBELL_SIZE];
+	char doorbell_topic[TOPIC_SIZE];
+	int doorbell_rings;
+	int doorbell_only;
+	/* internet play turned off (p2p_signal_offline): no broker used */
+	int offline;
 
 	/* hosting */
 	int hosting;
@@ -734,6 +781,9 @@ static void broker_sync_topics(struct broker *broker)
 	wanted[_topic_ping_answers] = signalling.probe_topic;
 	for (index = 0; index < P2P_MAXIMUM_PROBES; index++)
 		wanted[_topic_probe + index] = signalling.probes[index].join.active ? signalling.probes[index].topic : "";
+	/* (only on a connection made with this doorbell as its user name) */
+	wanted[_topic_doorbell] = broker->ours && signalling.doorbell[0] && !strcmp(broker->doorbell, signalling.doorbell) ?
+		signalling.doorbell_topic : "";
 	for (index = 0; index < NUMBER_OF_TOPICS; index++)
 	{
 		char *had = broker->topics[index];
@@ -811,21 +861,27 @@ static void broker_update_lobby(struct broker *broker)
 		posix_random_bytes(nonce, sizeof(nonce));
 		broker_publish(broker, P2P_LOBBY_QUERY_TOPIC, nonce, sizeof(nonce));
 		broker->query_pending = 0;
+		/* (a send that overflows the buffer closes the broker) */
+		if (broker->state == _broker_ready)
+			p2p_lobby_query_sent();
 	}
 }
 
 static void broker_connected(struct broker *broker)
 {
-	unsigned char body[32 + sizeof(signalling.client_identifier) + TOPIC_SIZE];
+	unsigned char body[32 + sizeof(signalling.client_identifier) + TOPIC_SIZE + 2 + DOORBELL_SIZE];
 	int size = 0;
 
 	if (!broker->protocol)
 		broker->protocol = 5;
+	/* (one of ours, with a doorbell: it is the user name, which our
+	brokers' ACL lets read doorbell/<user name> alone) */
+	snprintf(broker->doorbell, sizeof(broker->doorbell), "%s", broker->ours ? signalling.doorbell : "");
 	size += put_string(body, "MQTT");
 	body[size++] = (unsigned char)broker->protocol;
 	/* a clean session, and a will: an empty retained message to this
 	machine's slot, which clears its listing if the connection dies */
-	body[size++] = 0x02 | 0x04 | 0x20;
+	body[size++] = 0x02 | 0x04 | 0x20 | (broker->doorbell[0] ? 0x80 : 0);
 	body[size++] = 0;
 	body[size++] = KEEP_ALIVE_SECONDS;
 	if (broker->protocol == 5)
@@ -836,6 +892,8 @@ static void broker_connected(struct broker *broker)
 	size += put_string(body + size, signalling.own_slot);
 	body[size++] = 0;
 	body[size++] = 0;
+	if (broker->doorbell[0])
+		size += put_string(body + size, broker->doorbell);
 	broker->state = _broker_awaiting_acknowledgement;
 	broker->state_time = p2p_now();
 	broker_send(broker, 0x10, body, size);
@@ -859,6 +917,9 @@ static void broker_connect(struct broker *broker)
 			return;
 		}
 	}
+	/* (never a second connection over one still open) */
+	if (broker->socket >= 0)
+		posix_socket_close(broker->socket);
 	broker->socket = posix_socket(AF_INET, SOCK_STREAM, 0);
 	if (broker->socket < 0)
 	{
@@ -888,27 +949,54 @@ static void broker_connect(struct broker *broker)
 /* ---------- addresses */
 
 /* this machine's addresses and its WebRTC (p2p_webrtc_describe), for a
-message to the machine with that identifier: the count of addresses, each
-address and port, then the WebRTC's kind and, unless none, the certificate's
-hash, the ICE username fragment and password, each after its length, and
-the count of mDNS names, each after its length and before its port; returns
-the bytes written */
-static int put_addresses(unsigned char *message, const unsigned char *identifier, int proven, int version)
+message to the machine with that identifier, which gave the addresses peer
+(peer_count of them): the count of IPv4 addresses
+(MAXIMUM_MESSAGE_ADDRESSES at most), each address and port, then the
+WebRTC's kind and, unless none, the certificate's hash, the ICE username
+fragment and password, each after its length, and the count of mDNS names,
+each after its length and before its port. A native build's IPv6 addresses
+go as names (IPV6_NAME_PREFIX), which needs a WebRTC kind: one without its
+certificate offers none. Returns the bytes written */
+static int put_addresses(unsigned char *message, const unsigned char *identifier, int proven, int version,
+	const struct p2p_candidate *peer, int peer_count)
 {
 	struct p2p_candidate candidates[P2P_MAXIMUM_CANDIDATES];
 	struct p2p_webrtc webrtc;
 	int count = p2p_webrtc_describe(identifier, proven, &webrtc, candidates, P2P_MAXIMUM_CANDIDATES);
+	int ipv4_count = 0;
 	int size;
 	int index;
 
-	message[0] = (unsigned char)count;
+	/* (a native build's addresses are p2p_local_candidates', here given the
+	machine's, so that the address on the home network goes to a machine on
+	the same network alone: ChupathingyCE's. A browser's are its WebRTC's) */
+	if (webrtc.kind != _p2p_webrtc_browser)
+		count = p2p_local_candidates(candidates, P2P_MAXIMUM_CANDIDATES, peer, peer_count);
+	size = 1;
 	for (index = 0; index < count; index++)
 	{
-		memcpy(message + 1 + index * 6, &candidates[index].address, 4);
-		memcpy(message + 1 + index * 6 + 4, &candidates[index].port, 2);
+		if (candidates[index].ipv6)
+		{
+			if (webrtc.kind == _p2p_webrtc_native && webrtc.name_count < P2P_MAXIMUM_WEBRTC_NAMES)
+			{
+				char hex[2 * 16 + 1];
+
+				p2p_hex(candidates[index].address6, 16, hex);
+				snprintf(webrtc.names[webrtc.name_count], P2P_WEBRTC_NAME_SIZE, "%s%s%s", IPV6_NAME_PREFIX, hex,
+					IPV6_NAME_SUFFIX);
+				webrtc.name_ports[webrtc.name_count++] = candidates[index].port;
+			}
+			continue;
+		}
+		if (ipv4_count == MAXIMUM_MESSAGE_ADDRESSES)
+			continue;
+		memcpy(message + size, &candidates[index].address, 4);
+		memcpy(message + size + 4, &candidates[index].port, 2);
+		size += 6;
+		ipv4_count++;
 	}
-	size = 1 + count * 6;
-	/* (the old version's: the addresses alone) */
+	message[0] = (unsigned char)ipv4_count;
+	/* (the old version's: the IPv4 addresses alone) */
 	if (version == MESSAGE_VERSION_OLD)
 		return size;
 	message[size++] = (unsigned char)webrtc.kind;
@@ -974,7 +1062,36 @@ static int get_ice_text(const unsigned char *message, int size, int *offset, int
 	return 1;
 }
 
-/* the reverse: the bytes read, or -1 if they are not made so */
+/* the IPv6 address a name of IPV6_NAME_PREFIX holds (put_addresses), into
+address (16 bytes); 0 if it holds none */
+static int ipv6_from_name(const char *name, unsigned char *address)
+{
+	int prefix = (int)strlen(IPV6_NAME_PREFIX);
+	int index;
+
+	if ((int)strlen(name) != prefix + 2 * 16 + (int)strlen(IPV6_NAME_SUFFIX) ||
+		strncmp(name, IPV6_NAME_PREFIX, (size_t)prefix) || strcmp(name + prefix + 2 * 16, IPV6_NAME_SUFFIX))
+	{
+		return 0;
+	}
+	for (index = 0; index < 2 * 16; index++)
+	{
+		char digit = name[prefix + index];
+		int value = digit >= '0' && digit <= '9' ? digit - '0' : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 : -1;
+
+		if (value < 0)
+			return 0;
+		if (index & 1)
+			address[index / 2] = (unsigned char)(address[index / 2] | value);
+		else
+			address[index / 2] = (unsigned char)(value << 4);
+	}
+	return 1;
+}
+
+/* the reverse: the bytes read, or -1 if they are not made so. A native
+build's IPv6 addresses (its names) come after its IPv4 ones in candidates,
+and are not left among its names */
 static int get_addresses(const unsigned char *message, int size, struct p2p_candidate *candidates, int *count,
 	struct p2p_webrtc *webrtc, int version)
 {
@@ -982,20 +1099,22 @@ static int get_addresses(const unsigned char *message, int size, struct p2p_cand
 	int index;
 	/* (the old version's: the addresses alone, no WebRTC) */
 	int trailer = version == MESSAGE_VERSION_OLD ? 0 : 1;
+	int kept;
 
 	memset(webrtc, 0, sizeof(*webrtc));
 	if (size < 1 + trailer)
 		return -1;
 	*count = message[0];
-	if (*count > P2P_MAXIMUM_CANDIDATES || size < 1 + trailer + *count * 6)
+	if (*count > MAXIMUM_MESSAGE_ADDRESSES || size < 1 + trailer + *count * 6)
 		return -1;
 	for (index = 0; index < *count; index++)
 	{
 		unsigned int address;
+		unsigned short port;
 
 		memcpy(&address, message + 1 + index * 6, 4);
-		candidates[index].address = address;
-		memcpy(&candidates[index].port, message + 1 + index * 6 + 4, 2);
+		memcpy(&port, message + 1 + index * 6 + 4, 2);
+		p2p_candidate_ipv4(&candidates[index], address, port);
 	}
 	offset = 1 + *count * 6;
 	if (!trailer)
@@ -1035,6 +1154,25 @@ static int get_addresses(const unsigned char *message, int size, struct p2p_cand
 		if (!webrtc_name_valid(webrtc->names[index]) || !webrtc->name_ports[index])
 			return -1;
 	}
+	/* (a browser's names stay names: they are its own) */
+	for (index = 0, kept = 0; index < webrtc->name_count; index++)
+	{
+		unsigned char address[16];
+
+		if (webrtc->kind == _p2p_webrtc_native && ipv6_from_name(webrtc->names[index], address))
+		{
+			if (*count < P2P_MAXIMUM_CANDIDATES)
+				p2p_candidate_ipv6(&candidates[(*count)++], address, webrtc->name_ports[index]);
+			continue;
+		}
+		if (kept != index)
+		{
+			memcpy(webrtc->names[kept], webrtc->names[index], P2P_WEBRTC_NAME_SIZE);
+			webrtc->name_ports[kept] = webrtc->name_ports[index];
+		}
+		kept++;
+	}
+	webrtc->name_count = kept;
 	return offset;
 }
 
@@ -1155,7 +1293,9 @@ static void send_join_version(struct join *join, int version)
 	size += P2P_KEY_SIZE;
 	memcpy(message + size, join->nonce, NONCE_SIZE);
 	size += NONCE_SIZE;
-	size += put_addresses(message + size, join->host, 1, version);
+	/* (the host's addresses, once it answered) */
+	size += put_addresses(message + size, join->host, 1, version, join->host_candidates,
+		join->answered ? join->host_candidate_count : 0);
 	/* answered: the proof that this machine holds its key, of which the host
 	makes the session */
 	if (join->answered)
@@ -1260,9 +1400,11 @@ static int request_used(const unsigned char *request)
 	return 0;
 }
 
-/* the host's answer to a request, through the broker it came through */
+/* the host's answer to a request, through the broker it came through, to a
+joiner that gave the addresses candidates (count of them) */
 static void send_accept(struct broker *broker, const unsigned char *identifier, const unsigned char *nonce,
-	const unsigned char *host_nonce, const unsigned char *base, int proven, int version)
+	const unsigned char *host_nonce, const unsigned char *base, int proven, int version,
+	const struct p2p_candidate *candidates, int count)
 {
 	unsigned char answer[MAXIMUM_MESSAGE_SIZE];
 	unsigned char sealed[MAXIMUM_MESSAGE_SIZE + P2P_SEAL_OVERHEAD];
@@ -1277,7 +1419,7 @@ static void send_accept(struct broker *broker, const unsigned char *identifier, 
 	size += NONCE_SIZE;
 	memcpy(answer + size, host_nonce, NONCE_SIZE);
 	size += NONCE_SIZE;
-	size += put_addresses(answer + size, identifier, proven, version);
+	size += put_addresses(answer + size, identifier, proven, version, candidates, count);
 	message_tag(base, "accept", answer, size, answer + size);
 	size += TAG_SIZE;
 	size = p2p_seal(signalling.host_key, answer, size, sealed);
@@ -1342,7 +1484,8 @@ static void join_received(struct broker *broker, const unsigned char *message, i
 		}
 		joiner->answered_time = p2p_now();
 		joiner->answered_broker_times[broker_index] = joiner->answered_time;
-		send_accept(broker, identifier, joiner->nonce, joiner->host_nonce, joiner->base, proven, joiner->version);
+		send_accept(broker, identifier, joiner->nonce, joiner->host_nonce, joiner->base, proven, joiner->version,
+			candidates, count);
 		return;
 	}
 	memcpy(request, identifier, P2P_IDENTIFIER_SIZE);
@@ -1403,7 +1546,7 @@ static void join_received(struct broker *broker, const unsigned char *message, i
 		asker->answered_nonce_brokers[slot] = (signed char)broker_index;
 		asker->answered_nonce_times[slot] = asker->answered_time;
 		host_nonce_for(public_key, nonce, p2p_now() / HOST_NONCE_PERIOD, host_nonce);
-		send_accept(broker, identifier, nonce, host_nonce, asker->base, 0, version);
+		send_accept(broker, identifier, nonce, host_nonce, asker->base, 0, version, candidates, count);
 		return;
 	}
 	/* proven: with a nonce the host answered the request with lately, and a
@@ -1441,7 +1584,7 @@ static void join_received(struct broker *broker, const unsigned char *message, i
 	joiner->answered_broker_times[broker_index] = joiner->answered_time;
 	joiner->version = version;
 	joiner->used = 1;
-	send_accept(broker, identifier, nonce, host_nonce, base, 1, version);
+	send_accept(broker, identifier, nonce, host_nonce, base, 1, version, candidates, count);
 }
 
 /* the joiner: the host (or the player) asked answered */
@@ -1511,6 +1654,8 @@ static void accept_received(const unsigned char *message, int size, int version)
 		return;
 	}
 	memcpy(join->host_nonce, host_nonce, NONCE_SIZE);
+	memcpy(join->host_candidates, candidates, (size_t)count * sizeof(*candidates));
+	join->host_candidate_count = count;
 	join->answered = 1;
 	join->version = version;
 	/* the proof, at once */
@@ -1546,6 +1691,13 @@ static void publish_received(struct broker *broker, const char *topic, const uns
 
 	if (size > MAXIMUM_MESSAGE_SIZE + P2P_SEAL_OVERHEAD)
 		return;
+	if (broker->ours && signalling.doorbell_topic[0] && !strcmp(topic, signalling.doorbell_topic))
+	{
+		/* (a ring: what kind does not matter here) */
+		if (signalling.doorbell_rings < 1000)
+			signalling.doorbell_rings++;
+		return;
+	}
 	if (!strncmp(topic, P2P_LOBBY_SLOT_PREFIX, sizeof(P2P_LOBBY_SLOT_PREFIX) - 1))
 	{
 		p2p_lobby_slot_heard(topic + sizeof(P2P_LOBBY_SLOT_PREFIX) - 1, payload, size, retained);
@@ -1716,7 +1868,7 @@ static int broker_acknowledged(struct broker *broker, const unsigned char *body,
 		}
 	}
 	broker->state = _broker_ready;
-	broker->failures = 0;
+	broker->ready_time = p2p_now();
 	broker->publish_tokens = PUBLISH_BURST;
 	broker->publish_time = p2p_now();
 	broker_sync_topics(broker);
@@ -1873,7 +2025,7 @@ beside its config.toml: the dedicated server's container, a macOS
 application (its config.toml in Application Support), a build run from its
 build folder or from somewhere the builds did not put it. Keep it the same as
 that file (test_linux_port.py checks) */
-#define DEFAULT_BROKERS "halovps.fractumseraph.net:1883,opence.milenko.org:1883,mqtt.chupathingy.org:1883,broker.emqx.io:1883,broker.hivemq.com:1883,test.mosquitto.org:1883"
+#define DEFAULT_BROKERS "halovps.fractumseraph.net:1883,opence.milenko.org:1883,mqtt.chupathingy.org:1883,doorbell.chupathingy.org:1883,broker.emqx.io:1883,broker.hivemq.com:1883,test.mosquitto.org:1883"
 
 /* the brokers in network.brokers_file (beside config.toml, unless a full
 path: port/assets/network/brokers.txt, which the builds put there), one on
@@ -1931,15 +2083,32 @@ static void brokers_list(char *text, size_t size)
 	free(file);
 }
 
-void p2p_signal_start(void)
+/* whether host is one of our brokers (*.chupathingy.org) */
+static int our_broker(const char *host)
+{
+	static const char suffix[] = ".chupathingy.org";
+	size_t length = strlen(host), suffix_length = sizeof(suffix) - 1;
+	size_t index;
+
+	if (length <= suffix_length)
+		return 0;
+	for (index = 0; index < suffix_length; index++)
+	{
+		char letter = host[length - suffix_length + index];
+
+		if ((letter >= 'A' && letter <= 'Z' ? letter + 32 : letter) != suffix[index])
+			return 0;
+	}
+	return 1;
+}
+
+static void start_brokers(void)
 {
 	char list[1024];
 	const char *text;
 	unsigned char random[8];
 	char hex[17];
 
-	if (signalling.started)
-		return;
 	signalling.started = 1;
 	posix_random_bytes(random, sizeof(random));
 	p2p_hex(random, sizeof(random), hex);
@@ -1977,6 +2146,7 @@ void p2p_signal_start(void)
 				broker->port = network_short((unsigned short)atoi(colon + 1));
 				*colon = 0;
 			}
+			broker->ours = our_broker(broker->host);
 			/* connect at once */
 			broker->state_time = p2p_now() - RETRY_INTERVAL;
 			signalling.broker_count++;
@@ -1989,6 +2159,84 @@ void p2p_signal_start(void)
 		platform_log("Internet play: only the first %d signalling brokers are used", MAXIMUM_BROKERS);
 }
 
+void p2p_signal_start(void)
+{
+	if (!signalling.started)
+		start_brokers();
+	/* (every broker from now on) */
+	signalling.doorbell_only = 0;
+}
+
+/* whether a broker is in use now (with the doorbell alone, only ours) */
+static int broker_used(const struct broker *broker)
+{
+	return !signalling.offline && (!signalling.doorbell_only || broker->ours);
+}
+
+void p2p_signal_offline(int offline)
+{
+	int index;
+
+	if (!offline == !signalling.offline)
+		return;
+	signalling.offline = offline != 0;
+	for (index = 0; index < signalling.broker_count; index++)
+	{
+		struct broker *broker = &signalling.brokers[index];
+
+		/* (off: every connection closed; on again: each made at once) */
+		broker_close(broker, 0);
+		broker->failures = 0;
+		broker->state_time = p2p_now() - MAXIMUM_RETRY_INTERVAL;
+	}
+}
+
+void p2p_signal_doorbell(const char *doorbell)
+{
+	char wanted[DOORBELL_SIZE];
+	int index;
+
+	snprintf(wanted, sizeof(wanted), "%s", doorbell && strlen(doorbell) == DOORBELL_SIZE - 1 &&
+		strspn(doorbell, "0123456789abcdef") == DOORBELL_SIZE - 1 ? doorbell : "");
+	if (!strcmp(wanted, signalling.doorbell))
+		return;
+	memcpy(signalling.doorbell, wanted, sizeof(wanted));
+	signalling.doorbell_topic[0] = 0;
+	if (wanted[0])
+	{
+		snprintf(signalling.doorbell_topic, sizeof(signalling.doorbell_topic), "doorbell/%s", wanted);
+		if (!signalling.started)
+		{
+			start_brokers();
+			signalling.doorbell_only = 1;
+		}
+	}
+	/* (our brokers' connections made anew with it as the user name; without
+	one, the old subscription is just dropped) */
+	for (index = 0; index < signalling.broker_count; index++)
+	{
+		struct broker *broker = &signalling.brokers[index];
+
+		if (!broker->ours)
+			continue;
+		if (wanted[0] && strcmp(broker->doorbell, wanted) && broker->socket >= 0)
+		{
+			broker_close(broker, 0);
+			broker->state_time = p2p_now() - MAXIMUM_RETRY_INTERVAL;
+		}
+		else
+			broker_sync_topics(broker);
+	}
+}
+
+int p2p_signal_doorbell_rings(void)
+{
+	int rings = signalling.doorbell_rings;
+
+	signalling.doorbell_rings = 0;
+	return rings;
+}
+
 void p2p_signal_select_sets(int *read, int *read_count, int *write, int *write_count, int maximum_count)
 {
 	int index;
@@ -1998,7 +2246,7 @@ void p2p_signal_select_sets(int *read, int *read_count, int *write, int *write_c
 	{
 		struct broker *broker = &signalling.brokers[index];
 
-		if (broker->socket < 0)
+		if (broker->socket < 0 || !broker_used(broker))
 			continue;
 		read[(*read_count)++] = broker->socket;
 		if (broker->state == _broker_connecting || broker->output_size)
@@ -2029,6 +2277,8 @@ void p2p_signal_update(const int *read, int read_count, const int *write, int wr
 		int retry = broker->failures < 1 ? RETRY_INTERVAL :
 			broker->failures >= 4 ? MAXIMUM_RETRY_INTERVAL : RETRY_INTERVAL << (broker->failures - 1);
 
+		if (!broker_used(broker))
+			continue;
 		switch (broker->state)
 		{
 		case _broker_idle:
@@ -2054,6 +2304,8 @@ void p2p_signal_update(const int *read, int read_count, const int *write, int wr
 			broker_readable(broker);
 		if (broker->state != _broker_ready)
 			continue;
+		if (broker->failures && elapsed(broker->ready_time, STABLE_CONNECTION_TIME))
+			broker->failures = 0;
 		if (elapsed(broker->heard_time, (unsigned long)broker->keep_alive * 1500 > SILENCE_TIMEOUT ?
 			(unsigned long)broker->keep_alive * 1500 : SILENCE_TIMEOUT))
 		{
@@ -2313,16 +2565,21 @@ void p2p_signal_lobby_publish(const unsigned char *listing, int size, int closin
 	}
 }
 
-void p2p_signal_lobby_query(void)
+int p2p_signal_lobby_query(void)
 {
+	int asked = 0;
 	int index;
 
 	for (index = 0; index < signalling.broker_count; index++)
 	{
 		if (signalling.brokers[index].topics[_topic_slots][0])
+		{
 			signalling.brokers[index].query_pending = 1;
+			asked = 1;
+		}
 		broker_update_lobby(&signalling.brokers[index]);
 	}
+	return asked;
 }
 
 void p2p_signal_lobby_quit(void)

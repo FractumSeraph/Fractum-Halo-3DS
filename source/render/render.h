@@ -24,7 +24,14 @@ enum
 	and the Xbox builds) */
 	MAXIMUM_RENDERED_ENVIRONMENT_SURFACES = HALO_PORT_MAXIMUM_RENDERED_ENVIRONMENT_SURFACES,
 	MAXIMUM_RENDERED_CLUSTERS = 128,
+	/* port: (Halo 2 and Halo 3 modes) a Halo 3 level's own surfaces pass 0x20000 - Longshore's clusters hold
+	135892 before any instance, about 361000 with them -: three times the room in a build with the modes
+	(HALO_PORT_MAXIMUM_SURFACES_PER_STRUCTURE_HELD) */
+#ifdef HALO_HALO2
+	MAXIMUM_SURFACES_PER_STRUCTURE = HALO_PORT_H3_SURFACES_PER_STRUCTURE,
+#else
 	MAXIMUM_SURFACES_PER_STRUCTURE = 0x20000,
+#endif
 	/* the native builds' (halo_port_capacity.h: the Xbox's 128 on Android
 	and the Xbox builds) */
 	MAXIMUM_RENDERED_LIGHTS = HALO_PORT_MAXIMUM_RENDERED_LIGHTS,
@@ -37,6 +44,18 @@ enum
 	MAXIMUM_LENS_FLARES_PER_LIGHT = 8,
 	MAXIMUM_QUEUED_LENS_FLARES = 8,
 };
+
+/* port: a frame's count of level surfaces: a short, as the original's, but a long in a build that holds more than a
+short counts (halo_port_capacity.h: the builds with the Halo 2 and Halo 3 modes). There only a Halo 3 level draws
+past 32767; a Halo 1 or Halo 2 game stops at 32767 as in a build without the modes */
+#if HALO_PORT_MAXIMUM_RENDERED_ENVIRONMENT_SURFACES > 32767
+typedef long rendered_surface_count;
+#define RENDERED_ENVIRONMENT_SURFACES_LIMIT() \
+	(HALO2_MODE() && h3_level_direct_loaded() ? MAXIMUM_RENDERED_ENVIRONMENT_SURFACES : 32767)
+#else
+typedef short rendered_surface_count;
+#define RENDERED_ENVIRONMENT_SURFACES_LIMIT() MAXIMUM_RENDERED_ENVIRONMENT_SURFACES
+#endif
 
 /* ---------- macros */
 
@@ -108,9 +127,10 @@ struct render_globals
 	long: 16 KB of the console's image, not 512 */
 	unsigned long environment_surface_flags[BIT_VECTOR_SIZE_IN_LONGS(MAXIMUM_SURFACES_PER_STRUCTURE)];
 #endif
-	/* port: a long, as a short would wrap at the raised count */
-	long environment_surface_count;
+	rendered_surface_count environment_surface_count;
 	long environment_surface_indices[MAXIMUM_RENDERED_ENVIRONMENT_SURFACES];
+	/* port: the unit whose solid first-person legs were submitted for this window */
+	long first_person_legs_unit_index;
 };
 
 /* ---------- prototypes/RENDER.C */
@@ -139,6 +159,50 @@ boolean render_location_visible(
 struct rendered_cluster *rendered_cluster_get(
 	short rendered_cluster_index);
 
+/* port: config.toml's [tuning] knobs for the drawing (render.c): the
+passes tuning.effects leaves out, held in a network game. Never the lens
+flares or the contrails: a charging plasma pistol's glow is a lens flare,
+an overcharged bolt's trail a contrail */
+enum
+{
+	/* the lights' shine and the specular lightmaps */
+	_render_tuning_specular_bit,
+	/* the reflections, their masks and the mirrors */
+	_render_tuning_reflections_bit,
+	_render_tuning_detail_objects_bit,
+	_render_tuning_decals_bit,
+	_render_tuning_weather_bit,
+	NUMBER_OF_RENDER_TUNING_PASSES
+};
+
+/* port: what the [tuning] knobs (and the limits they set) left out, which
+render.c says every 300 frames in a "tuning: did" line, a frame's average:
+the dynamic lights let go and those lit without their shine (object_lights.c),
+the particles let go or not made (particles.c), the loose particles' sprites
+thinned (render_particles.c, particle_systems.c), the shadows and the
+objects left out (render_objects.c) */
+enum
+{
+	_render_tuning_lights_count,
+	_render_tuning_shine_count,
+	_render_tuning_particles_count,
+	_render_tuning_sprites_count,
+	_render_tuning_shadows_count,
+	_render_tuning_objects_count,
+	NUMBER_OF_RENDER_TUNING_COUNTS
+};
+
+void render_tuning_update(void);
+void render_tuning_count(short what, long count);
+boolean render_tuning_draws(short pass);
+short render_tuning_particle_thinning(long loose_particle_count);
+short render_tuning_particle_system_thinning(void);
+boolean render_tuning_particle_kept(long particle_index, short thinning);
+real render_tuning_shadow_pixels(void);
+real render_tuning_object_cull_pixels(void);
+boolean render_tuning_network_game(void);
+boolean render_tuning_object_type_culled(short object_type);
+
 /* ---------- prototypes/RENDER_CONTRAILS.C */
 
 void render_contrails_ground_mapped(
@@ -165,6 +229,12 @@ void render_objects(
 	void);
 void render_object_shadows(
 	void);
+/* port: the interface's layer over the 3D view (render.c): the HUD, or the
+menus' 640 columns, centered on a wider screen */
+void render_interface_begin(
+	boolean centered);
+void render_interface_end(
+	boolean centered);
 
 /* ---------- globals */
 

@@ -411,8 +411,13 @@ void device_preprocess_node_orientations(
 					real position = TEST_FLAG(device->device.flags, _device_position_reversed_bit)
 						? 1.0f - device->device.position
 						: device->device.position;
+					/* port: a Halo 2 looping position whose last frame is not its first (Ivory Tower's
+					elevator, the teleporters' rings) is Halo 2's ratio of its frames less one, no frame
+					between the last and the first: c_animation_channel::set_frame_ratio,
+					kirklandsig/halo2-decompiled 4efae55 src/animation_playback_sampling.cpp:325
+					(h2_objanim.c sets the bit) */
 					real frame_index = position *
-						(TEST_FLAG(definition->device.flags, _device_position_loops_bit)
+						(TEST_FLAG(definition->device.flags, _device_position_loops_bit) HALO2(&& !(HALO2_MODE() && (((unsigned long)definition->device.flags >> H2_DEVICE_POSITION_SNAPS_BIT) & 1)))
 							? (real)animation->frame_count
 							: (real)(animation->frame_count - 1));
 
@@ -491,7 +496,7 @@ boolean device_update(
 		}
 	}
 
-	if (device->device.position_group_index != NONE)
+	if (device->device.position_group_index != NONE HALO2(&& __extension__ ({ boolean machine_port_gear_position(long device_index, real *position); real gear_group_value; /* port: a Halo 2 gear's turn its own (machine_update), not pulled back to its group's value each update (device_machines.c) */ !machine_port_gear_position(device_index, &gear_group_value); })))
 	{
 		struct device_group_datum *group = datum_get(
 			device_groups_data,
@@ -560,6 +565,7 @@ boolean device_update(
 
 				if (old_position != device->device.position)
 					device->device.flags |= FLAG(_device_position_changed_bit);
+				HALO2(if (HALO2_SCRIPTS_LEVEL() && old_position != device->device.position) { void h2_device_animation_events(long, real, real, boolean); /* port: the Halo 2 sound and effect events its position animation crosses (h2_scripts.c; Kirk's device_advance_tick, devices.cpp:1443) */ h2_device_animation_events(device_index, old_position, device->device.position, FALSE); })
 			}
 		}
 		else
@@ -574,9 +580,10 @@ boolean device_update(
 real device_get_position(
 	long device_index)
 {
-	if (device_index != NONE)
+	/* port: a device deleted since the script had it is none (#1861) */
+	if (object_try_and_get(device_index))
 	{
-		struct device_datum *device = device_get(device_index);
+		struct device_datum *device = device_get(device_index); HALO2({ boolean machine_port_gear_position(long device_index, real *position); real gear_position; if (machine_port_gear_position(device_index, &gear_position)) return gear_position; })
 
 		return device->device.position;
 	}
@@ -587,7 +594,8 @@ real device_get_position(
 real device_get_power(
 	long device_index)
 {
-	if (device_index != NONE)
+	/* port: a device deleted since the script had it is none (#1861) */
+	if (object_try_and_get(device_index))
 	{
 		struct device_datum *device = device_get(device_index);
 
@@ -653,7 +661,7 @@ void device_group_set_actual_value(
 			device->device.flags |= FLAG(_device_position_changed_bit);
 			device->device.position = actual_value;
 			device->device.position_velocity = 0.0f;
-		}
+		} HALO2(if (device->device.power_group_index == group_index || device->device.position_group_index == group_index) h2_object_sleep_wake(iterator.index);)
 	}
 
 	return;
@@ -815,7 +823,7 @@ static boolean device_group_change(
 			while ((device = object_iterator_next(&iterator)) != NULL)
 			{
 				struct device_definition *definition =
-					device_definition_get(device->definition_index);
+					device_definition_get(device->definition_index); HALO2(if (device->device.power_group_index == group_index || device->device.position_group_index == group_index) h2_object_sleep_wake(iterator.index);)
 
 				if (device->device.power_group_index == group_index)
 				{
@@ -830,7 +838,7 @@ static boolean device_group_change(
 	}
 
 	return changed;
-}
+} HALO2(void device_h2_placement_scale( long device_index, void const *scenario_device) { extern boolean h2_rules_level(void); real scale; memcpy(&scale, (byte const *)scenario_device + 0x38, sizeof(scale)); if (h2_rules_level() && scale > 0.05f && scale < 20.f && scale != 1.f) { struct object_datum *object = object_get(device_index); object_disconnect_from_map(device_index); object->object.scale = scale; object_compute_node_matrices(device_index); object_reconnect_to_map(device_index, NULL); } })
 
 void device_one_sided_set(
 	long device_index,
@@ -908,7 +916,7 @@ void device_touched(
 	long device_index,
 	long unit_index)
 {
-	struct device_datum *device = device_get(device_index);
+	struct device_datum *device = device_get(device_index); HALO2(h2_object_sleep_wake(device_index);)
 
 	switch (device->object.type)
 	{
@@ -1007,8 +1015,9 @@ void device_set_actual_position(
 	long device_index,
 	real position)
 {
-	if (device_index != NONE)
-	{
+	/* port: a device deleted since the script had it is none (#1861) */
+	if (object_try_and_get(device_index))
+	{ HALO2(h2_object_sleep_wake(device_index);)
 		struct device_datum *device = device_get(device_index);
 
 		if (device->device.position_group_index != NONE)
@@ -1025,8 +1034,9 @@ void device_set_actual_position(
 boolean device_set_desired_position(
 	long device_index,
 	real position)
-{
-	if (device_index != NONE)
+{ HALO2(h2_object_sleep_wake(device_index);)
+	/* port: a device deleted since the script had it is none (#1861) */
+	if (object_try_and_get(device_index))
 	{
 		struct device_datum *device = device_get(device_index);
 
@@ -1035,7 +1045,7 @@ boolean device_set_desired_position(
 			return device_group_set_desired_value(
 				device->device.position_group_index,
 				position);
-		}
+		} HALO2({ boolean h2_scripts_device_move(long device_index, real position); return h2_scripts_device_move(device_index, position); })
 	}
 
 	return FALSE;
@@ -1045,8 +1055,9 @@ void device_set_power(
 	long device_index,
 	real power)
 {
-	if (device_index != NONE)
-	{
+	/* port: a device deleted since the script had it is none (#1861) */
+	if (object_try_and_get(device_index))
+	{ HALO2(h2_object_sleep_wake(device_index);)
 		struct device_datum *device = device_get(device_index);
 
 		device->device.flags |= FLAG(_device_position_changed_bit);

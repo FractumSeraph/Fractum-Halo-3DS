@@ -10,10 +10,14 @@ header included in hcex build.
 
 /* ---------- constants */
 
+/* port: the local body posed from the waist down (render_objects.c) */
+enum { _render_model_first_person_legs_bit = 4 };
+
 /* ---------- macros */
 
 /* ---------- structures */
 
+struct _object_datum; /* port: flag team */
 struct model;
 struct model_geometry_part;
 struct object_marker;
@@ -56,6 +60,9 @@ void model_node_matrices_from_orientations(
 short model_find_marker(
 	long model_index,
 	char const *name);
+#ifdef HALO_CONSOLE_MARKER_LOOKUPS
+void model_marker_lookups_forget(void);
+#endif
 struct real_matrix4x3 *model_get_default_inverse_matrix(
 	struct model *model,
 	short node_index);
@@ -74,6 +81,8 @@ short model_get_marker_by_name(
 	short maximum_marker_count);
 void model_build_tangent_matrices(
 	struct model *model);
+/* port: the flag and the hands share a weapon index in first person */
+unsigned long model_flag_team_flags(long definition_index, struct _object_datum const *object);
 void render_model(
 	long model_index,
 	real level_of_detail_pixels,

@@ -102,9 +102,10 @@ symbols in this file:
 
 #include "cseries/cseries.h"
 #include "observer.h"
+#include "director.h" /* port: director_unattended_scripted_camera */
 
 #include "game/players.h"
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 #include "game/game.h"
 #endif
 #include "networking/network_connection.h"
@@ -113,6 +114,7 @@ symbols in this file:
 #include "physics/collision_usage.h"
 #include "scenario/scenario.h"
 #include "structures/structure_bsp_definitions.h"
+#include "stubbs_mode.h" /* port: port/common/modes/stubbs/game/stubbs_mode.c */
 
 /* ---------- constants */
 
@@ -237,7 +239,7 @@ typedef char observer_globals_size_assert[
 	sizeof(struct observer_globals) == 0xA74 ? 1 : -1];
 #endif
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 /* The camera's velocity over the last game tick, for the sound listener's
 Doppler shift (sound_manager.c, refresh_listener). The observer runs once a
 frame, and its velocity is that frame's. A first-person camera snaps to
@@ -465,7 +467,7 @@ void observer_dispose_from_old_map(
 	return;
 }
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 void observer_get_tick_velocity(
 	short local_player_index,
 	real_vector3d *velocity)
@@ -485,7 +487,33 @@ void observer_get_tick_velocity(
 	return;
 }
 
+/* port: where the observer's camera is centered (the unit it follows, a
+camera point) before its offset and distance, for drawing it between ticks
+(port/linux/game/render_interpolation.c); TRUE while it glides there frame by
+frame (a timed command), FALSE when it is put on its target, which moves once
+a tick */
+boolean observer_get_focus(
+	short local_player_index,
+	real_point3d *focus)
+{
+	struct observer *observer = observer_get(local_player_index);
+
+	*focus = observer->focus_position;
+
+	return observer->last_command.parameter_timers[_observer_command_parameter_focus_position] > 0.f;
+}
+
 #endif
+
+/* port: where the camera looks from before its offset and distance: the
+head in first person, the vehicle a chase camera circles. The camera's
+velocity was this point's (observer_postcheck). For the sounds' Doppler
+effect (sound_manager.c). */
+real_point3d const *observer_get_focus_position(
+	short local_player_index)
+{
+	return &observer_get(local_player_index)->focus_position;
+}
 struct observer_result const *observer_get_camera(
 	short local_player_index)
 {
@@ -539,7 +567,10 @@ void observer_reconnect_to_structure_bsp(
 		local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS;
 		local_player_index++)
 	{
-		if (local_player_get_player_index(local_player_index) != NONE)
+		/* port: and a host's with no player of its own, filming the scripts'
+		camera (director.c) */
+		if (local_player_get_player_index(local_player_index) != NONE ||
+			director_unattended_scripted_camera(local_player_index))
 		{
 			struct observer *observer = observer_get(local_player_index);
 
@@ -763,6 +794,14 @@ static boolean observer_collision_test_with_t(
 	{
 		SET_FLAG(flags, _collision_test_media_bit, FALSE);
 	}
+	/* port: Stubbs mode's camera behind Stubbs (stubbs_player.c) kept on
+	his side of doors too: Halo's camera passes machines, and a40's lineup
+	puts Stubbs with his back to the police station's door, the camera
+	behind it looking at its star */
+	if (stubbs_mode_active())
+	{
+		SET_FLAG(flags, _collision_test_objects_machines_bit, TRUE);
+	}
 
 	match_assert(
 		"c:\\halo\\SOURCE\\camera\\observer.c",
@@ -932,19 +971,40 @@ static void observer_update_polynomial(
 	return;
 }
 
+/* port: whether this step of the observer is a frame shorter than a tick
+(a frame rate above 30): only then are the smallest turns kept
+(observer_apply_rotational_displacement, observer_rotational_displacement).
+At a tick a frame the observer steps as the Xbox's did, cutoff and all, and
+so do the scripts' camera snaps (camera_scripting.c's observer_update of
+0.0001 s, the Xbox's own) */
+static boolean observer_port_frame_within_tick(
+	void)
+{
+	return observer_globals.dtime > 0.001f && observer_globals.dtime < (real)(0.999/30.0);
+}
+
 static void observer_apply_rotational_displacement(
 	real_vector3d const *rotational_displacement,
 	real_vector3d *forward,
 	real_vector3d *up)
 {
 	real_vector3d axis = *rotational_displacement;
-	real angle = normalize3d(&axis);
+	/* port: by the step's own length in a frame shorter than a tick.
+	normalize3d takes a vector shorter than 0.0001 for none, and the observer
+	steps every drawn frame: at very high frame rates a turn's steps fell
+	under it and were dropped (the main menu's camera moved but never turned,
+	d40's ending camera turned away) */
+	real angle = observer_port_frame_within_tick() ? magnitude3d(&axis) : normalize3d(&axis);
 
-	if (angle != 0.f)
+	if (angle > 0.f)
 	{
-		real sine_value = (real)sin(angle);
-		real cosine_value = (real)cos(angle);
+		real sine_value;
+		real cosine_value;
 
+		if (observer_port_frame_within_tick())
+			scale_vector3d(&axis, 1.f / angle, &axis);
+		sine_value = (real)sin(angle);
+		cosine_value = (real)cos(angle);
 		rotate_vector_about_axis(forward, &axis, sine_value, cosine_value);
 		rotate_vector_about_axis(up, &axis, sine_value, cosine_value);
 	}
@@ -1092,7 +1152,38 @@ static void observer_rotational_displacement(
 
 	matrix4x3_rotation_from_vectors(&matrix0, forward0, up0);
 	matrix4x3_rotation_from_vectors(&matrix1, forward1, up1);
-	vector_from_matrices4x3(&matrix0, &matrix1, rotation);
+	/* port: vector_from_matrices4x3's turn, measured without normalize3d's
+	cutoff in a frame shorter than a tick (a turn under about 0.0002 read as
+	none, and the observer's timers steered a turn that wasn't happening at
+	very high frame rates); still the shorter way round. At a tick a frame,
+	the Xbox's measure */
+	if (!observer_port_frame_within_tick())
+		vector_from_matrices4x3(&matrix0, &matrix1, rotation);
+	else
+	{
+		real_matrix4x3 inverse1;
+		real_matrix4x3 relative;
+		real_quaternion quaternion;
+		real length;
+		real angle;
+
+		matrix4x3_inverse(&matrix1, &inverse1);
+		matrix4x3_multiply(&matrix0, &inverse1, &relative);
+		matrix4x3_rotation_to_quaternion(&relative, &quaternion);
+		*rotation = quaternion.v;
+		length = magnitude3d(rotation);
+		if (length > 0.f)
+		{
+			scale_vector3d(rotation, 1.f / length, rotation);
+			angle = 2.f * arctangent(length, quaternion.w);
+			if (angle > _pi)
+			{
+				negate_vector3d(rotation, rotation);
+				angle = _pi * 2.f - angle;
+			}
+			scale_vector3d(rotation, angle, rotation);
+		}
+	}
 
 	return;
 }
@@ -1245,6 +1336,8 @@ static void observer_postcheck(
 	real focus_distance = PIN(observer->focus_distance, 0.f, REAL_MAX);
 	real_vector2d heading;
 	real water_depth;
+
+	HALO2(if (h2_scripts_level_fast()) { /* port: Halo 2's camera_observer_build_view: a view whose forward and up are not an orthonormal pair - either length squared off 1 by 0.001 or more, or their dot 0.001 or more - is built looking along the world's forward with the world's up, both kept. A camera looking along its own up otherwise gave the frustum a side axis of rounding (08a's frustum-integrity errors). HALO_H2_OBSERVER_AXES_OLD=1: as before, a test */ static signed char h2_old = -1; real h2_dot = dot_product3d(&observer->forward, &observer->up); if (h2_old < 0) h2_old = getenv("HALO_H2_OBSERVER_AXES_OLD") != NULL; if (!h2_old && !(fabs(magnitude_squared3d(&observer->forward) - 1.0f) < 0.001f && fabs(magnitude_squared3d(&observer->up) - 1.0f) < 0.001f && fabs(h2_dot) < 0.001f)) { observer->forward = *global_forward3d; observer->up = *global_up3d; } })
 
 	match_assert(
 		"c:\\halo\\SOURCE\\camera\\observer.c",
@@ -1405,10 +1498,13 @@ void observer_update(
 		local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS;
 		local_player_index++)
 	{
-		if (local_player_get_player_index(local_player_index) != NONE)
+		/* port: and a host's with no player of its own, filming the scripts'
+		camera (director.c) */
+		if (local_player_get_player_index(local_player_index) != NONE ||
+			director_unattended_scripted_camera(local_player_index))
 		{
 			struct observer *observer = observer_get(local_player_index);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			boolean gliding, frozen;
 #endif
 
@@ -1424,7 +1520,7 @@ void observer_update(
 
 			observer->updated_for_frame = TRUE;
 			observer_update_command(local_player_index);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			/* (as observer_update_velocities will find the focus: gliding
 			to its target over a timed command, or not) */
 			gliding = observer->last_command.parameter_timers[_observer_command_parameter_focus_position] >
@@ -1436,7 +1532,7 @@ void observer_update(
 				observer_pass_time(local_player_index);
 			}
 			observer_postcheck(local_player_index);
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			if (observer_globals.dtime != 0.f)
 			{
 				observer_tick_velocity_add(

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
 NETWORK_RECORDING.C
 
@@ -16,6 +17,22 @@ each kill. The oldest recordings go once the folder holds more than
 network.recordings_megabytes. A recording is about 40 megabytes an hour of
 a full game. Keep the folder private: it holds players' addresses.
 
+With network.record_my_games on, a player's own game records the network
+games it plays, as a client too (network_recording_client_tick), to the same
+folder: the game as that machine saw it (a client hears of the others as the
+host sends them: those far from its players, or out of their sight, every
+second to sixth tick, NETCODE.md's "The players each client needs", its
+game moving them between from their last input; so they are less exact
+than in a host's recording, and so are the objects that move far off),
+each kill as its copy of the game counts it (the host's
+killer, no headshot; network_recording_kill_seen) and the chat lines it
+heard, but no one's hardware id or address, no hits (only the host checks
+them) and no public copy. A host with network.record_games on writes its
+admins' recording instead, as above. In the browser the folder is the
+browser's own storage on the player's device (OPFS's recordings,
+web_platform.c), never sent to the site's server: the replay viewer lists
+them, and it and the page's Game settings download them.
+
 The file (little-endian): "HREC", a version (2; 1 before records 10 to 16
 and 'G' blocks, 4 bytes), then blocks: a kind, the records' size and the
 block's size (4 bytes each), and the block: 'G' the records as a gzip
@@ -33,7 +50,15 @@ a type a reader does not know it skips:
   3 player:   tick (4), player (1), team (1), name, hardware id, address
   4 frame:    tick (4), count (1), then each living player's: player (1),
               flags (1: crouching 1, primary trigger 2, secondary trigger
-              4, zoomed 8, riding 16), position (3 floats: their feet),
+              4, zoomed 8, riding 16, guessed 32: a client's own
+              recording, where the host had not told it where this other
+              player was since the frame before, so that the game had
+              carried them on as they went: the replay viewer draws them
+              between the frames the host's word came in; world 64: a
+              rider's position is the world's, since 2026-11-12: before
+              it, a rider's was its seat's in its vehicle's space, which
+              the viewer places on the vehicle's track), position (3
+              floats: their feet),
               eye height (2, millimetres), aim (yaw, pitch: 2 each,
               radians times 10000), health and shields (1 each, of 255;
               shields to 2.0), weapon and vehicle (2 each: a tag's number,
@@ -90,6 +115,11 @@ a type a reader does not know it skips:
               contested 4), holder (1: free for all, the player on it; 255
               none), corner count (1), the corners (3 floats each); at the
               start, when it moves or changes hands, and every 5 seconds
+ 19 local:    tick (4), player (1), client (1: 1 the machine was a client, 0
+              the host): a player of the machine that recorded the game (a
+              player's own recording's player, whom the viewer follows
+              first), once each; a client's recording has the players far
+              from its own less exactly than a host's
 
 A block goes to the file every 10 seconds, or sooner when 192 kilobytes of
 records have come: a host that stops loses no more than that.
@@ -131,8 +161,14 @@ game's carnage report, <name>.json beside the copy gives its address:
 #include "units/units.h"
 #include "network_distributed.h"
 #include "network_recording.h"
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_DELTA_PROFILE)
+#include "halo_profile_screen.h" /* profile_names_local_game_name: port/linux/game/profile_names.c */
+#endif
 #include "map_share.h"
 #include "halo_map_families.h"
+#ifdef HALO_PORT_CHAT
+#include "chat.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -178,6 +214,7 @@ enum
 	_record_map,
 	_record_marks,
 	_record_hill,
+	_record_local,
 };
 
 /* event_log.h's EVENT_LOG_* the public copy leaves out: a moderator's
@@ -234,6 +271,15 @@ static struct
 	FILE *file;
 	boolean started;
 	boolean failed;
+	/* a player's own recording (network.record_my_games: no addresses, no
+	public copy), and one a client makes */
+	boolean own;
+	boolean client;
+	/* the file's name, and whether the player was told where to watch it */
+	char name[MAX_PATH];
+	boolean noted;
+	/* the local players told (record 19), by slot: their DATUM_INDEX_NEW */
+	long locals[MAXIMUM_TRACKED_PLAYERS];
 	long started_time;
 	long flushed_time;
 	unsigned long length;
@@ -1233,8 +1279,8 @@ static void recording_score(
 static void recording_start(
 	void)
 {
-	struct network_game_server *server = global_network_game_server_get();
-	struct network_game *network_game = server ? network_game_server_get_game(server) : NULL;
+	/* (the host's game, or the one a client joined) */
+	struct network_game *network_game = network_game_get_game();
 	struct game_variant *variant = game_engine_get_variant();
 	char map[64] = "";
 	char server_name[64] = "";
@@ -1256,7 +1302,10 @@ static void recording_start(
 	recording.tag_count = 0;
 	recording.tag_index_count = 0;
 	for (character = 0; character < MAXIMUM_TRACKED_PLAYERS; character++)
+	{
 		recording.players[character] = NONE;
+		recording.locals[character] = NONE;
+	}
 	{
 		long object;
 
@@ -1315,6 +1364,8 @@ static void recording_start(
 		file_name[length + 1] = 0;
 	}
 	strncat(file_name, ".hrec", sizeof(file_name) - strlen(file_name) - 1);
+	snprintf(recording.name, sizeof(recording.name), "%s", file_name);
+	recording.noted = FALSE;
 	recording.file = fopen(file_name, "wb");
 	if (!recording.file)
 	{
@@ -1329,10 +1380,10 @@ static void recording_start(
 	}
 	error(_error_silent, "recording: %s", file_name);
 	/* (the public copy, network.record_public: the same name in the public
-	folder, its game told in live.json) */
+	folder, its game told in live.json; a host's admins' recording's alone) */
 	recording.public_file = NULL;
 	recording.public_name[0] = 0;
-	if (config_boolean("network.record_public"))
+	if (!recording.own && config_boolean("network.record_public"))
 	{
 		char public_path[MAX_PATH + 16];
 		char const *name = strrchr(file_name, '\\') + 1;
@@ -1371,6 +1422,29 @@ static void recording_start(
 	recording_marks();
 }
 
+/* a player's own recording: where to watch it, in the chat, once it has run
+a few seconds (a client's game begins anew once or twice as it loads, each
+time a recording) */
+static void recording_note_where(
+	void)
+{
+	if (!recording.own || recording.noted || !recording.file ||
+		game_time_get() - recording.started_time < 3 * TICKS_PER_SECOND)
+	{
+		return;
+	}
+	recording.noted = TRUE;
+#ifdef HALO_PORT_CHAT
+#ifdef HALO_BROWSER
+	chat_note("Recording this game (RECORD MY GAMES): watch it at halo.fractumseraph.net/watch/, or download it "
+		"from the page's Game settings.");
+#else
+	chat_note("Recording this game (RECORD MY GAMES) to the recordings folder beside your maps: watch it at "
+		"halo.fractumseraph.net/watch/ with Open a recording.");
+#endif
+#endif
+}
+
 /* the recording ended: its end written, the file closed */
 static void recording_end(
 	void)
@@ -1385,6 +1459,13 @@ static void recording_end(
 		recording_flush();
 		if (recording.file)
 			fclose(recording.file);
+		/* (a player's own that ended within its first second: a client's
+		game beginning anew as it loads, not a game to watch) */
+		if (recording.file && recording.own && recording.last_tick - recording.started_time < TICKS_PER_SECOND)
+		{
+			DeleteFileA(recording.name);
+			error(_error_silent, "recording: %s ended at once; not kept", recording.name);
+		}
 	}
 	/* (the public copy whole: the game is over, nothing held back is a
 	help to its players any more) */
@@ -1406,6 +1487,8 @@ static void recording_end(
 	recording.file = NULL;
 	recording.started = FALSE;
 	recording.failed = FALSE;
+	recording.own = FALSE;
+	recording.client = FALSE;
 	recording.length = 0;
 }
 
@@ -1422,6 +1505,15 @@ static void recording_note_player(
 	short character;
 	byte *at;
 
+	/* (a player of this machine's, once: whom the viewer follows first) */
+	if (player->local_player_index != NONE && recording.locals[player_index] != player_id &&
+		(at = recording_begin(_record_local, 4 + 1 + 1)) != NULL)
+	{
+		recording.locals[player_index] = player_id;
+		at = put_u32(at, (unsigned long)game_time_get());
+		at = put_u8(at, (unsigned long)player_index);
+		put_u8(at, recording.client ? 1 : 0);
+	}
 	if (recording.players[player_index] == player_id && recording.player_teams[player_index] == player->team_index)
 		return;
 	recording.players[player_index] = player_id;
@@ -1432,7 +1524,31 @@ static void recording_note_player(
 		name[character] = player_name_character_ascii(player->name[character]);
 	}
 	name[character] = 0;
-	machine_index = distributed_player_machine(player_index);
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_DELTA_PROFILE)
+	/* (this machine's player whose Halo profile is linked to a Delta profile
+	plays under its handle, cut to a Halo name's 11 letters: the recording
+	keeps the handle whole, the one the cut name begins) */
+	if (player->local_player_index != NONE)
+	{
+		wchar_t whole[24];
+
+		if (profile_names_local_game_name(player->local_player_index, whole, (long)NUMBEROF(whole)))
+		{
+			short length;
+
+			for (length = 0; length < character && whole[length] == (wchar_t)(unsigned char)name[length]; length++)
+				;
+			if (length == character)
+			{
+				for (length = 0; whole[length] && length < (short)sizeof(name) - 1; length++)
+					name[length] = player_name_character_ascii(whole[length]);
+				name[length] = 0;
+			}
+		}
+	}
+#endif
+	/* (the host's admins' recording alone: a player's own keeps no one's) */
+	machine_index = recording.own ? NONE : distributed_player_machine(player_index);
 	if (machine_index != NONE)
 	{
 		char const *id = network_game_server_machine_hardware_id(machine_index);
@@ -1460,8 +1576,12 @@ void network_recording_new_game(
 	recording_end();
 }
 
-void network_recording_host_tick(
-	void)
+/* each tick of a network game, the host's (host TRUE) or a client's: the
+recording started if it is wanted (a host's admins' recording,
+network.record_games, before a player's own, network.record_my_games), and
+the tick written */
+static void recording_tick(
+	boolean host)
 {
 	struct
 	{
@@ -1473,17 +1593,30 @@ void network_recording_host_tick(
 	short index;
 	byte *at;
 
-	if (recording.failed || !config_boolean("network.record_games"))
+	if (recording.failed)
 		return;
 	if (!recording.started)
 	{
+		boolean admins = host && config_boolean("network.record_games");
+
+		if (!admins && !config_boolean("network.record_my_games"))
+			return;
 		if (!game_in_progress() || !global_collision_bsp_get())
 			return;
+		recording.own = !admins;
+		recording.client = !host;
 		recording_start();
 	}
+	/* (its setting turned off: the recording waits, as it was, for the next
+	game; a host's turns to a client's never within one) */
+	else if (recording.own ? !config_boolean("network.record_my_games") : !config_boolean("network.record_games"))
+		return;
+	if (recording.client == host)
+		return;
 	if (!recording.file)
 		return;
 	recording.last_tick = game_time_get();
+	recording_note_where();
 	for (player_index = 0; player_index < MAXIMUM_TRACKED_PLAYERS; player_index++)
 	{
 		struct player_datum *player = distributed_player(player_index);
@@ -1522,15 +1655,19 @@ void network_recording_host_tick(
 			long weapon_index = unit->unit.current_weapon_index != NONE ?
 				unit->unit.weapon_object_indices[unit->unit.current_weapon_index] : NONE;
 			real_point3d eye;
+			real_point3d origin;
 			real_vector3d aim = unit->unit.aiming_vector;
 			byte flags = 0;
 			real yaw, pitch, height;
 
 			unit_get_camera_position(unit_index, &eye);
+			/* (where the unit is in the world: a rider's own position is its
+			seat's, in its vehicle's node's space) */
+			object_get_origin(unit_index, &origin);
 			normalize3d(&aim);
 			yaw = (real)atan2(aim.j, aim.i);
 			pitch = (real)asin(PIN(aim.k, -1.0f, 1.0f));
-			height = (eye.z - unit->object.position.z) * 1000.0f;
+			height = (eye.z - origin.z) * 1000.0f;
 			if (TEST_FLAG(unit->unit.control_flags, _unit_control_crouch_modifier_bit))
 				flags |= 1;
 			if (TEST_FLAG(unit->unit.control_flags, _unit_control_weapon_primary_trigger_bit))
@@ -1541,12 +1678,22 @@ void network_recording_host_tick(
 			if ((signed char)unit->unit.current_zoom_level >= 0)
 				flags |= 8;
 			if (unit->object.parent_object_index != NONE)
-				flags |= 16;
+				flags |= 16 | 64;
+			/* (a client: another player the host sent nothing new of
+			since the last frame, sent less often the further they are
+			from this machine's players; a rider goes with its vehicle's
+			word, which the host sends as an object's) */
+			if (recording.client && unit->object.parent_object_index == NONE &&
+				distributed_player(living[index].player_index)->local_player_index == NONE &&
+				!network_distributed_unit_heard(living[index].player_index))
+			{
+				flags |= 32;
+			}
 			at = put_u8(at, (unsigned long)living[index].player_index);
 			at = put_u8(at, flags);
-			at = put_real(at, unit->object.position.x);
-			at = put_real(at, unit->object.position.y);
-			at = put_real(at, unit->object.position.z);
+			at = put_real(at, origin.x);
+			at = put_real(at, origin.y);
+			at = put_real(at, origin.z);
 			at = put_u16(at, (unsigned long)(short)PIN(height, -32000.0f, 32000.0f));
 			at = put_u16(at, (unsigned long)(short)(yaw * 10000.0f));
 			at = put_u16(at, (unsigned long)(short)(pitch * 10000.0f));
@@ -1586,6 +1733,29 @@ void network_recording_host_tick(
 		recording_flush();
 	/* (the public copy's held back blocks, once old enough) */
 	public_write_due(FALSE);
+}
+
+void network_recording_host_tick(
+	void)
+{
+	recording_tick(TRUE);
+}
+
+void network_recording_client_tick(
+	void)
+{
+	recording_tick(FALSE);
+}
+
+void network_recording_update(
+	void)
+{
+	/* (no network game any more: the player left it, or it ended) */
+	if (recording.started && !global_network_game_server_get() && !global_network_game_client_get())
+	{
+		error(_error_silent, "recording: its network game has gone; it ends");
+		recording_end();
+	}
 }
 
 int network_recording_public_name(
@@ -1672,6 +1842,21 @@ void network_recording_kill(
 	put_u8(at, headshot ? 1 : 0);
 }
 
+void network_recording_kill_seen(
+	long killing_player_index,
+	long dead_player_index)
+{
+	short dead;
+
+	/* (a host's recording has its kills from the fair play checks) */
+	if (!recording.file || !recording.client || dead_player_index == NONE)
+		return;
+	dead = (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(dead_player_index);
+	/* (no player's kill: the player's own death, as the viewer shows one) */
+	network_recording_kill(killing_player_index != NONE ? (short)DATUM_INDEX_TO_ABSOLUTE_INDEX(killing_player_index) :
+		dead, dead, FALSE);
+}
+
 void network_recording_event(
 	long tick,
 	short type,
@@ -1745,4 +1930,18 @@ void network_recording_chat(
 	at = put_u8(at, speaker_index >= 0 && speaker_index < 255 ? (unsigned long)speaker_index : 255);
 	at = put_text(at, speaker);
 	put_text(at, line);
+}
+
+void network_recording_chat_heard(
+	byte kind,
+	byte scope,
+	short speaker_index,
+	char const *name,
+	int name_length,
+	char const *text,
+	int length)
+{
+	/* (a host's recording has the lines it sent on, route's) */
+	if (recording.client)
+		network_recording_chat(kind, scope, speaker_index, name, name_length, text, length);
 }

@@ -239,7 +239,7 @@ typedef char verify_ctf_globals_size[
 
 void ctf_state_message_update_warning(
 	long team_index);
-static long ctf_create_flag_object(
+long ctf_create_flag_object(
 	struct scenario_netgame_flag *flag);
 
 static void create_the_flag(
@@ -255,7 +255,7 @@ static void ctf_award_capture(
 static void ctf_flag_failure_sound(
 	long player_index);
 
-static long ctf_find_flag_carrier(
+long ctf_find_flag_carrier(
 	long weapon_index);
 
 static void ctf_sound_update_warning(
@@ -442,7 +442,7 @@ static void ctf_engine_player_added(
 
 static void ctf_engine_game_starting(
 	void)
-{
+{ HALO2(if (!__extension__ ({ extern boolean h3_hud_messages_level(void); h3_hud_messages_level(); })) /* port: a Halo 3 level's start is its own event's (h3_hud_messages.c) */)
 	game_engine_play_multiplayer_sound(
 		_multiplayer_sound_capture_the_flag);
 
@@ -501,6 +501,74 @@ static wchar_t *ctf_get_team_score_string(
 	return buffer;
 }
 
+#ifndef HALO_CONSOLE_NO_FORGE
+/* port/common/modes/forge/game/forge_netgame.inc's */
+boolean forge_netgame_custom_flags(void);
+boolean shadowrun_mode_active(void);
+void platform_log(char const *format, ...);
+
+/* port: whether a starting location is nearer the enemy's flag than its
+own team's (assault: the other way round), the rule below */
+static boolean ctf_starting_location_near_enemy_flag(
+	struct player_starting_location const *starting_location)
+{
+	boolean assault = game_engine_get_variant()->game_engine_variant.ctf.assault > 0;
+	long own_team_index = starting_location->team_index % 2;
+	real distance_to_own_flag = distance_squared3d(
+		&ctf_globals.flags[own_team_index]->position,
+		&starting_location->position);
+	real distance_to_enemy_flag = distance_squared3d(
+		&ctf_globals.flags[(own_team_index + 1) % 2]->position,
+		&starting_location->position);
+
+	return assault ?
+		distance_to_own_flag < distance_to_enemy_flag :
+		distance_to_own_flag > distance_to_enemy_flag;
+}
+
+/* port: a Forge layout's own flags can stand anywhere, and each spawn of a
+team nearer the enemy's flag leaves that team with none: nobody of it ever
+spawns. Such a team keeps its spawns, the flags' rule not applied to it.
+Only a layout's own flags, and the Shadowrun mode's maps (their flags are
+the artifact's pickup and goal, shadowrun_layouts_ctf_flags): a game with
+Halo's maps has the rule as it was */
+static void ctf_custom_flags_teams_kept(
+	boolean kept[NUMBER_OF_CTF_TEAMS])
+{
+	boolean any[NUMBER_OF_CTF_TEAMS] = { FALSE, FALSE };
+	boolean valid[NUMBER_OF_CTF_TEAMS] = { FALSE, FALSE };
+	short starting_location_count = player_get_starting_location_count();
+	short starting_location_index;
+	long team_index;
+
+	kept[0] = FALSE;
+	kept[1] = FALSE;
+	if ((!forge_netgame_custom_flags() && !shadowrun_mode_active()) || !ctf_globals.flags[0] || !ctf_globals.flags[1])
+		return;
+	for (starting_location_index = 0;
+		starting_location_index < starting_location_count;
+		starting_location_index++)
+	{
+		struct player_starting_location *starting_location =
+			player_get_starting_location(starting_location_index);
+
+		if ((starting_location->team_index == _team_red || starting_location->team_index == _team_blue) &&
+			match_game_type(game_engine_ctf, 4, starting_location->game_types))
+		{
+			any[starting_location->team_index] = TRUE;
+			if (!ctf_starting_location_near_enemy_flag(starting_location))
+				valid[starting_location->team_index] = TRUE;
+		}
+	}
+	for (team_index = 0; team_index < NUMBER_OF_CTF_TEAMS; team_index++)
+	{
+		kept[team_index] = any[team_index] && !valid[team_index];
+		if (kept[team_index])
+			platform_log("ctf: the layout's flags leave team %ld no spawn: its spawns kept", team_index);
+	}
+}
+#endif
+
 static boolean ctf_engine_initialize_for_new_map(
 	void)
 {
@@ -508,6 +576,9 @@ static boolean ctf_engine_initialize_for_new_map(
 	long team_index;
 	short starting_location_count;
 	short starting_location_index;
+#ifndef HALO_CONSOLE_NO_FORGE
+	boolean spawns_kept[NUMBER_OF_CTF_TEAMS];
+#endif
 
 	if (!game_engine_get_variant()->universal_variant.teams)
 	{
@@ -576,13 +647,16 @@ static boolean ctf_engine_initialize_for_new_map(
 	/* port: with Kills Score on, the editor's captures to win, in points */
 	ctf_globals.score_to_win *= ctf_capture_points();
 
+#ifndef HALO_CONSOLE_NO_FORGE
+	ctf_custom_flags_teams_kept(spawns_kept);
+#endif
 	starting_location_count = player_get_starting_location_count();
 	for (starting_location_index = 0;
 		starting_location_index < starting_location_count;
 		starting_location_index++)
 	{
 		struct player_starting_location *starting_location =
-			player_get_starting_location(starting_location_index);
+			player_get_starting_location(starting_location_index); HALO2({ boolean h3_gameplay_neutral_start(struct player_starting_location const *); /* port: a Halo 3 level's neutral start is no team's (h3_gameplay.c) */ if (h3_gameplay_neutral_start(starting_location)) continue; })
 
 		if (starting_location->team_index != _team_red &&
 			starting_location->team_index != _team_blue)
@@ -593,6 +667,10 @@ static boolean ctf_engine_initialize_for_new_map(
 				starting_location_index,
 				starting_location->team_index);
 		}
+		/* port: a map with no flag of a team (a level made with no netgame
+		flags: create_the_flag found none) has no distances to measure */
+		else if (!ctf_globals.flags[0] || !ctf_globals.flags[1])
+			continue;
 		else if (match_game_type(game_engine_ctf, 4, starting_location->game_types))
 		{
 			boolean assault = game_engine_get_variant()->game_engine_variant.ctf.assault > 0;
@@ -605,9 +683,13 @@ static boolean ctf_engine_initialize_for_new_map(
 				&ctf_globals.flags[(own_team_index + 1) % 2]->position,
 				&starting_location->position);
 
-			if (assault ?
+			if ((assault ?
 				distance_to_own_flag < distance_to_enemy_flag :
 				distance_to_own_flag > distance_to_enemy_flag)
+#ifndef HALO_CONSOLE_NO_FORGE
+				&& !spawns_kept[location_team_index]
+#endif
+				)
 			{
 				error(
 					_error_silent,
@@ -630,6 +712,7 @@ static void ctf_engine_player_update(
 
 	if (game_engine_player_has_flag(player_index))
 		game_engine_player_depower_active_camo(player_index);
+	HALO2({ extern void h2_rules_flag_carrier_speed(long player_index, boolean carrying); h2_rules_flag_carrier_speed(player_index, game_engine_player_has_flag(player_index)); /* port: Halo 2's flag carrier runs slower (h2_rules.c) */ })
 
 	/* (a client of the distributed netcode has the host's captures and
 	scores: game_engine_ctf_read_network_state; it sounds the failure
@@ -713,6 +796,7 @@ static void ctf_engine_weapon_update(
 	{
 		if (ctf_globals.flag_swap_timer > 0)
 			ctf_globals.flag_swap_timer--;
+		HALO2(if (HALO2_MODE()) { extern void h3_gametypes_ctf_swap_timer(long *timer, boolean carried); h3_gametypes_ctf_swap_timer(&ctf_globals.flag_swap_timer, TEST_FLAG(weapon->item.flags, _item_attached_to_unit_bit) != 0); /* port: Halo 3's One Flag: a capture ends the round, and the sides change with the round (h3_gametypes.c) */ })
 
 		if (ctf_globals.flag_swap_timer == 0 &&
 			!TEST_FLAG(weapon->item.flags, _item_attached_to_unit_bit))
@@ -738,7 +822,7 @@ static void ctf_engine_weapon_update(
 
 	ticks = game_time_get();
 	if (!network_game_distributed_client() &&
-		(unsigned long)(ticks - weapon->item.last_owned_time) > CTF_FLAG_RETURN_TIME &&
+		(unsigned long)(ticks - weapon->item.last_owned_time) > HALO2((unsigned long)__extension__ ({ extern long h2_rules_ctf_flag_return_ticks(long ticks); h2_rules_ctf_flag_return_ticks(CTF_FLAG_RETURN_TIME); }) + 0 *) CTF_FLAG_RETURN_TIME &&
 		weapon_is_flag(weapon_index))
 	{
 		boolean connected_to_map = TEST_FLAG(
@@ -762,6 +846,7 @@ static void ctf_engine_weapon_update(
 		}
 	}
 
+	HALO2({ /* port: a Halo 3 level's touch return: the team mate who has stood at the dropped flag long enough sends it home (h3_spec_rules.c) */ extern long h3_spec_ctf_touch_return(long weapon_index); long h3_returner = !network_game_distributed_client() && weapon_is_flag(weapon_index) ? h3_spec_ctf_touch_return(weapon_index) : NONE; if (h3_returner != NONE) { struct player_datum *h3_player = player_get(h3_returner); if (game_engine_can_score()) { h3_player->statistics.multiplayer_statistics.ctf_statistics.flag_returns++; { extern void h2_medals_flag_returned(long player_index); h2_medals_flag_returned(h3_returner); } ctf_show_touch_return(h3_returner); if (VALID_INDEX(weapon->object.owner_team_index, NUMBER_OF_CTF_TEAMS)) { ctf_events.returns[weapon->object.owner_team_index]++; ctf_events.returners[weapon->object.owner_team_index] = distributed_player_to_byte(h3_returner); } } ctf_reset_flag(weapon_index); } })
 	carrier_player_index = ctf_find_flag_carrier(weapon_index);
 	team_index = weapon->object.owner_team_index;
 	other_team_index = (team_index + 1) % 2;
@@ -813,12 +898,12 @@ static boolean ctf_weapon_pickup(
 
 		if (weapon->object.owner_team_index == player->team_index)
 		{
-			if (!game_engine_get_variant()->game_engine_variant.ctf.flag_must_reset)
+			if (!game_engine_get_variant()->game_engine_variant.ctf.flag_must_reset HALO2(&& !__extension__ ({ extern boolean h3_spec_ctf_touch_return_timed(void); h3_spec_ctf_touch_return_timed(); /* port: a Halo 3 level's flag goes home once a team mate has stood at it for the touch return time, not at the first touch (h3_spec_rules.c) */ })))
 			{
 				if (TEST_FLAG(weapon->weapon.flags, _ctf_weapon_handled_bit) &&
 					game_engine_can_score())
 				{
-					player->statistics.multiplayer_statistics.ctf_statistics.flag_returns++;
+					player->statistics.multiplayer_statistics.ctf_statistics.flag_returns++; HALO2({ extern void h2_medals_flag_returned(long player_index); h2_medals_flag_returned(player_index); })
 					ctf_show_touch_return(player_index);
 					if (VALID_INDEX(weapon->object.owner_team_index, NUMBER_OF_CTF_TEAMS))
 					{
@@ -828,7 +913,7 @@ static boolean ctf_weapon_pickup(
 				}
 				ctf_reset_flag(weapon_index);
 			}
-			else if (TEST_FLAG(weapon->weapon.flags, _ctf_weapon_handled_bit))
+			else if (TEST_FLAG(weapon->weapon.flags, _ctf_weapon_handled_bit) HALO2(&& game_engine_get_variant()->game_engine_variant.ctf.flag_must_reset))
 			{
 				ctf_flag_failure_sound(player_index);
 			}
@@ -839,7 +924,7 @@ static boolean ctf_weapon_pickup(
 			if (!TEST_FLAG(weapon->weapon.flags, _ctf_weapon_handled_bit) &&
 				game_engine_can_score())
 			{
-				player->statistics.multiplayer_statistics.ctf_statistics.flag_grabs++;
+				player->statistics.multiplayer_statistics.ctf_statistics.flag_grabs++; HALO2({ extern void h2_medals_flag_grabbed(long player_index); h2_medals_flag_grabbed(player_index); })
 				if (!game_engine_get_variant()->game_engine_variant.ctf.assault)
 				{
 					ctf_set_flag_warning(weapon->object.owner_team_index, TRUE);
@@ -891,6 +976,12 @@ static void ctf_engine_update(
 	return;
 }
 
+/* port: the team keeps its score when its last player leaves. */
+long ctf_get_team_score(long team_index)
+{
+	return ctf_globals.scores[team_index];
+}
+
 static long ctf_get_score(
 	long player_index,
 	enum get_score_type score_type)
@@ -905,7 +996,7 @@ static long ctf_get_score(
 		return player->statistics.multiplayer_statistics.ctf_statistics.flag_scores;
 	}
 
-	return ctf_globals.scores[player->team_index];
+	return ctf_get_team_score(player->team_index);
 }
 
 static wchar_t *ctf_get_score_header_string(
@@ -926,7 +1017,11 @@ static wchar_t *ctf_get_score_header_string(
 	return buffer;
 }
 
-static boolean ctf_engine_display_score(
+/* port: CTF's messages on a game type's own two scores (the Shadowrun
+prototype's game type formats the same messages on its rounds won:
+game_engine_shadowrun.c) */
+boolean ctf_format_message_with_scores(
+	long const *scores,
 	long player_index,
 	long message,
 	long parameter2,
@@ -956,8 +1051,8 @@ static boolean ctf_engine_display_score(
 			buffer,
 			buffer_size,
 			ustring_format_checked(string, "dd"),
-			ctf_globals.scores[_team_red],
-			ctf_globals.scores[_team_blue]);
+			scores[_team_red],
+			scores[_team_blue]);
 		break;
 
 	case _ctf_message_you_scored:
@@ -974,8 +1069,8 @@ static boolean ctf_engine_display_score(
 			buffer,
 			buffer_size,
 			ustring_format_checked(string, "dd"),
-			ctf_globals.scores[team_index],
-			ctf_globals.scores[other_team_index]);
+			scores[team_index],
+			scores[other_team_index]);
 		break;
 
 	case _ctf_message_enemy_scored:
@@ -992,8 +1087,8 @@ static boolean ctf_engine_display_score(
 			buffer,
 			buffer_size,
 			ustring_format_checked(string, "dd"),
-			ctf_globals.scores[team_index],
-			ctf_globals.scores[other_team_index]);
+			scores[team_index],
+			scores[other_team_index]);
 		break;
 
 	case _ctf_message_good_guys_scored:
@@ -1010,8 +1105,8 @@ static boolean ctf_engine_display_score(
 			buffer,
 			buffer_size,
 			ustring_format_checked(string, "dd"),
-			ctf_globals.scores[team_index],
-			ctf_globals.scores[other_team_index]);
+			scores[team_index],
+			scores[other_team_index]);
 		break;
 
 	case _ctf_message_you_have_the_flag:
@@ -1157,6 +1252,17 @@ static boolean ctf_engine_display_score(
 	return result;
 }
 
+static boolean ctf_engine_display_score(
+	long player_index,
+	long message,
+	long parameter2,
+	wchar_t *buffer,
+	long buffer_size)
+{
+	return ctf_format_message_with_scores(ctf_globals.scores, player_index, message, parameter2, buffer,
+		buffer_size);
+}
+
 static real ctf_engine_starting_location_rating(
 	long player_index,
 	struct player_starting_location const *starting_location)
@@ -1203,7 +1309,7 @@ static boolean ctf_test_flag(
 
 /* ---------- private code */
 
-static long ctf_create_flag_object(
+long ctf_create_flag_object(
 	struct scenario_netgame_flag *flag)
 {
 	struct object_placement_data placement_data;
@@ -1213,6 +1319,10 @@ static long ctf_create_flag_object(
 	object_placement_data_new(&placement_data, flag_definition_index, NONE);
 	placement_data.position = flag->position;
 	weapon_index = object_new(&placement_data);
+	/* port: a map whose globals have no flag (The Artifact played as an
+	arena) gets none, its callers' NONE, not a halt */
+	if (weapon_index == NONE)
+		return NONE;
 	object_set_automatic_deactivation(weapon_index, FALSE);
 	OutputDebugString("created a flag");
 
@@ -1277,7 +1387,7 @@ static void ctf_award_capture(
 
 	/* port: (a capture's points: 1, or Kills Score's) */
 	ctf_globals.scores[team_index] += ctf_capture_points();
-	player->statistics.multiplayer_statistics.ctf_statistics.flag_scores++;
+	player->statistics.multiplayer_statistics.ctf_statistics.flag_scores++; HALO2({ extern void h3_medals_flag_captured(long player_index); h3_medals_flag_captured(player_index); })
 	ctf_show_capture(player_index, player->team_index);
 	if (VALID_INDEX(team_index, NUMBER_OF_CTF_TEAMS))
 	{
@@ -1293,7 +1403,7 @@ from the event, a client's from the host's state) */
 static void ctf_show_capture(
 	long player_index,
 	long team_index)
-{
+{ HALO2({ extern boolean h3_hud_messages_flag_captured(long player_index, long team_index); if (h3_hud_messages_flag_captured(player_index, team_index)) return; /* port: a Halo 3 level's line and announcer (h3_hud_messages.c) */ })
 	game_engine_play_multiplayer_sound(
 		team_index == _team_red ?
 			_multiplayer_sound_red_team_score :
@@ -1314,7 +1424,7 @@ static void ctf_show_capture(
 static void ctf_show_grab(
 	long player_index)
 {
-	struct player_datum *player = player_get(player_index);
+	struct player_datum *player = player_get(player_index); HALO2({ extern boolean h3_hud_messages_level(void); if (h3_hud_messages_level()) return; /* port: a Halo 3 level's flag taken is told when its carrier has it (h3_hud_messages.c) */ })
 
 	game_engine_play_multiplayer_sound(
 		player->team_index == _team_red ?
@@ -1335,7 +1445,7 @@ static void ctf_show_touch_return(
 {
 	struct player_datum *player = player_get(player_index);
 
-	ctf_set_flag_warning(player->team_index, FALSE);
+	ctf_set_flag_warning(player->team_index, FALSE); HALO2({ extern boolean h3_hud_messages_flag_returned(long player_index, long team_index); if (h3_hud_messages_flag_returned(player_index, player->team_index)) return; /* port: a Halo 3 level's line and announcer (h3_hud_messages.c) */ })
 	game_show_score_you_ally_enemy(
 		player_index,
 		_ctf_message_you_returned_the_flag,
@@ -1352,7 +1462,7 @@ static void ctf_show_touch_return(
 
 static void ctf_show_untouched_return(
 	long team_index)
-{
+{ HALO2({ extern boolean h3_hud_messages_flag_returned(long player_index, long team_index); if (h3_hud_messages_flag_returned(NONE, team_index)) { ctf_set_flag_warning(team_index, FALSE); return; } /* port: a Halo 3 level's line and announcer (h3_hud_messages.c) */ })
 	game_engine_play_multiplayer_sound(
 		team_index == _team_red ?
 			_multiplayer_sound_red_team_flag_returned :
@@ -1371,7 +1481,7 @@ static void ctf_flag_failure_sound(
 	{
 		if (player_index != NONE &&
 			player_get(player_index)->local_player_index != NONE)
-		{
+		{ HALO2(extern boolean h2_rules_level(void); extern void h2_hud_mp_event(int kind, int event, long cause_player_index, long effect_player_index); if (h2_rules_level()) h2_hud_mp_event(3, 13, player_index, NONE); else)
 			game_engine_play_multiplayer_sound(_multiplayer_sound_flag_failure);
 			ctf_globals.next_flag_failure_time =
 				game_time_get() + CTF_FLAG_FAILURE_SOUND_INTERVAL;
@@ -1424,7 +1534,7 @@ static void ctf_client_flag_failure_update(
 	return;
 }
 
-static long ctf_find_flag_carrier(
+long ctf_find_flag_carrier(
 	long weapon_index)
 {
 	struct data_iterator iterator;
@@ -1454,7 +1564,7 @@ static void ctf_sound_update_warning(
 	if (ctf_globals.flag_warnings[team_index])
 	{
 		if (ctf_globals.flag_warning_ticks[team_index] > CTF_WARNING_SOUND_INTERVAL)
-		{
+		{ HALO2(if (!__extension__ ({ extern boolean h3_hud_messages_level(void); h3_hud_messages_level(); })) /* port: Halo 3 says a flag is taken once (h3_hud_messages.c) */)
 			game_engine_play_multiplayer_sound(
 				team_index == _team_red ?
 					_multiplayer_sound_blue_team_has_the_flag :
@@ -1607,6 +1717,19 @@ struct ctf_network_state
 typedef char verify_ctf_network_state_size[
 	sizeof(struct ctf_network_state) == 0x38 ? 1 : -1];
 
+#ifdef HALO_SERVER
+/* port: Capture the Flag's scores and flag swap timer, as Custom Edition's
+clients are told them (port/common/server/host/server_ce.c) */
+void game_engine_ctf_get_state(
+	long scores[2],
+	long *flag_swap_timer)
+{
+	scores[0] = ctf_globals.scores[0];
+	scores[1] = ctf_globals.scores[1];
+	*flag_swap_timer = ctf_globals.flag_swap_timer;
+}
+#endif
+
 /* the distributed netcode (port/linux/game/network_distributed.c): the game
 type's state the host sends its clients, which take it as it is */
 long game_engine_ctf_write_network_state(
@@ -1749,5 +1872,51 @@ void game_engine_ctf_network_state_byte_swap(
 	/* (the flags' warnings are booleans: bytes) */
 	GAME_ENGINE_NETWORK_STATE_SWAP(state, flag_warning_ticks, flag_indices, sizeof(long));
 	GAME_ENGINE_NETWORK_STATE_SWAP(state, flag_team_indices, flag_team_indices, sizeof(short));
+}
+#endif
+
+#if defined(HALO_GAME_BROWSER) && defined(HALO_CUSTOM_EDITION) && !defined(HALO_CONSOLE) && !defined(HALO_SWITCH_CONSOLE)
+/* port: a Custom Edition server's Capture the Flag state (port/linux/game/
+ce_game.c): the teams' scores, and the flag swap timer (NONE: as it is) */
+void game_engine_ctf_set_state(
+	long const scores[2],
+	long flag_swap_timer)
+{
+	if (scores)
+	{
+		ctf_globals.scores[0] = scores[0];
+		ctf_globals.scores[1] = scores[1];
+	}
+	if (flag_swap_timer != NONE)
+		ctf_globals.flag_swap_timer = flag_swap_timer;
+}
+#endif
+
+#ifdef HALO_SERVER_BOTS
+/* port: a dedicated server's bots (server_bots_hooks.h): a team's flag and
+its base, when a CTF game is running; and its score */
+extern struct game_engine *game_engine;
+
+boolean ctf_bot_flag(
+	long team_index,
+	long *weapon_index,
+	real_point3d *base)
+{
+	if (game_engine != &ctf_engine || team_index < 0 || team_index >= NUMBER_OF_CTF_TEAMS ||
+		!ctf_globals.flags[team_index])
+	{
+		return FALSE;
+	}
+	*weapon_index = ctf_globals.weapon_indices[team_index];
+	*base = ctf_globals.flags[team_index]->position;
+	return TRUE;
+}
+
+long ctf_bot_score(
+	long team_index)
+{
+	if (game_engine != &ctf_engine || team_index < 0 || team_index >= NUMBER_OF_CTF_TEAMS)
+		return 0;
+	return ctf_globals.scores[team_index];
 }
 #endif

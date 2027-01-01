@@ -71,14 +71,15 @@ symbols in this file:
 #include "bitmaps/bitmap_group.h"
 #include "cseries/errors.h"
 #include "effects/contrail_definitions.h"
+#include "game/game.h" /* port: game_players_are_double_speed */
 #include "memory/data.h"
 #include "objects/object_definitions.h"
 #include "physics/point_physics.h"
-#ifdef HALO_64BIT
-#include "game/game.h"
-#endif
 #include "saved games/game_state.h"
 #include "scenario/scenario.h"
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+#include "physics/point_leaf_cache.h"
+#endif
 
 /* ---------- constants */
 
@@ -104,7 +105,10 @@ enum
 {
 	_contrail_point_new_bit = 0,
 	_contrail_point_transitioning_bit,
-	_contrail_point_expired_bit
+	_contrail_point_expired_bit,
+	/* port: a head point on the drawn marker until the next update
+	(contrail_add_provisional_points) */
+	_contrail_point_provisional_bit
 };
 
 enum
@@ -154,6 +158,12 @@ static void contrail_update_points(
 	real dt);
 static void contrail_verify(
 	long contrail_index);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+static void contrail_remove_provisional_points(
+	long contrail_index);
+static void contrail_add_provisional_points(
+	long contrail_index);
+#endif
 
 /* ---------- globals */
 
@@ -365,7 +375,7 @@ long contrail_new(
 			if (object_get_function_value(
 				contrail->object_index,
 				contrail->density_function_index,
-				&contrail->density))
+				&contrail->density) HALO2(&& __extension__ ({ extern boolean h3_contrail_on(long contrail_index, long const *window); h3_contrail_on(contrail_index, definition->reserved44); })))
 			{
 				SET_FLAG(contrail->flags, _contrail_active_bit, TRUE);
 				contrail_add_points(contrail_index, 1, TRUE);
@@ -380,28 +390,36 @@ void contrails_update(
 	real dt)
 {
 	long contrail_index;
-#ifndef HALO_XBOX_CONSOLE
 	/* The native builds update contrails every frame, several frames per
 	tick (port/linux/game/render_interpolation.c), but objects and their
 	markers move only on ticks: points due on a frame that ran no tick would
 	land on the last point, be skipped and be lost. Emit on the first frame
 	after each tick, for all the time since the last emission. */
 	static long last_point_game_time = NONE;
-	static real pending_point_dt = 0.0f;
 	real point_dt;
+	long now = game_time_get();
 
-	pending_point_dt += dt;
-	if (last_point_game_time != game_time_get())
+	/* (by whole ticks of game time, not the frames' summed time: at 144 fps
+	that was 28 or 35 ms, uneven, and points with very short states, a far
+	plasma turret's trail, faded unevenly from tick to tick and flickered. A
+	clock that went back or jumped past a second, a new map or a revert,
+	counts as one tick; at the players' double speed a tick is half as long,
+	as game_frame halves the frame's time) */
+	if (last_point_game_time != now)
 	{
-		last_point_game_time = game_time_get();
-		point_dt = pending_point_dt;
-		pending_point_dt = 0.0f;
+		long ticks = last_point_game_time == NONE ? 1 : now - last_point_game_time;
+
+		if (ticks <= 0 || ticks > TICKS_PER_SECOND)
+			ticks = 1;
+		last_point_game_time = now;
+		point_dt = (real)ticks / (real)TICKS_PER_SECOND;
+		if (game_players_are_double_speed())
+			point_dt *= 0.5f;
 	}
 	else
 	{
 		point_dt = 0.0f;
 	}
-#endif
 
 	for (contrail_index = data_next_index(contrail_data, NONE);
 		contrail_index != NONE;
@@ -416,16 +434,24 @@ void contrails_update(
 		real texture_animation_u;
 		real texture_animation_v;
 		short instance_index;
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+		boolean emitted = FALSE;
+#endif
 
 		contrail_verify(contrail_index);
 		contrail->expired_dt = 0.0f;
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+		/* port: last frame's head points off first: what is emitted starts
+		from the last real point */
+		contrail_remove_provisional_points(contrail_index);
+#endif
 
 		if (contrail->object_index != NONE)
 		{
 			boolean active = object_get_function_value(
 				contrail->object_index,
 				contrail->density_function_index,
-				&contrail->density);
+				&contrail->density); HALO2({ extern boolean h3_contrail_on(long contrail_index, long const *window); active = active && h3_contrail_on(contrail_index, definition->reserved44); })
 
 			if (active != TEST_FLAG(contrail->flags, _contrail_active_bit))
 			{
@@ -434,22 +460,24 @@ void contrails_update(
 				contrail->density = 0.0f;
 				contrail_add_points(contrail_index, 1, TRUE);
 				contrail->density = density;
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+				emitted = TRUE;
+#endif
 			}
 
 			SET_FLAG(contrail->flags, _contrail_active_bit, active);
 
 			if (active)
 			{
-#ifndef HALO_XBOX_CONSOLE
+				short new_point_count = contrail_compute_new_point_count(contrail_index, point_dt);
+
 				contrail_add_points(
 					contrail_index,
-					contrail_compute_new_point_count(contrail_index, point_dt),
+					new_point_count,
 					TRUE);
-#else
-				contrail_add_points(
-					contrail_index,
-					contrail_compute_new_point_count(contrail_index, dt),
-					TRUE);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+				if (new_point_count)
+					emitted = TRUE;
 #endif
 			}
 		}
@@ -486,7 +514,29 @@ void contrails_update(
 			texture_animation_v = texture_animation_v * contrail->density;
 		contrail->texture_offset_v = texture_animation_v * frame_dt + contrail->texture_offset_v;
 
-		contrail_update_points(contrail_index, dt);
+		/* port: the points age a tick at a time too, as on the Xbox, which
+		drew a frame a tick: a point's state that ends drops the rest of the
+		frame's time (contrail_update_points), so each state lasted at least a
+		tick. A Shade's or a Spirit's points (states of 0.01, 0.05 and 0.005
+		seconds) lived four ticks, 133 ms, and aged a frame at a time at 240
+		frames a second they lived about half that, the trail half as long.
+		The points' physics and their states' fades step with them, so at a
+		high frame rate a point moves and fades once a tick, as on the Xbox,
+		not on every frame */
+		if (point_dt > 0.0f)
+			contrail_update_points(contrail_index, point_dt);
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+		/* port: in a frame that emitted no point (drawn between ticks, the
+		object moving on from the last point), a head point on the marker as
+		drawn, so the trail stays on its projectile (ChupathingyCE's, over
+		OpenCE's tick-aged points: every frame between ticks emits none) */
+		if (contrail->object_index != NONE &&
+			TEST_FLAG(contrail->flags, _contrail_active_bit) &&
+			!emitted)
+		{
+			contrail_add_provisional_points(contrail_index);
+		}
+#endif
 
 		for (instance_index = 0;
 			instance_index < MAXIMUM_CONTRAIL_INSTANCES;
@@ -520,6 +570,11 @@ void contrail_owner_collision(
 {
 	struct contrail_datum *contrail = contrail_get(contrail_index);
 	struct contrail_definition *definition = contrail_definition_get(contrail->definition_index);
+
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+	/* port: the last points from the last real point */
+	contrail_remove_provisional_points(contrail_index);
+#endif
 
 	if (TEST_FLAG(contrail->flags, _contrail_active_bit))
 	{
@@ -691,7 +746,13 @@ static void contrail_update_points(
 
 				if (state->physics.index != NONE)
 				{
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+					/* port: the point names its cell (point_leaf_cache.c) */
+					point_physics_update_keyed(
+						POINT_LEAF_KEY(_point_leaf_contrail_point, contrail_point_index),
+#else
 					point_physics_update(
+#endif
 						0,
 						point_physics_definition_get(state->physics.index),
 						&contrail_point->location,
@@ -750,6 +811,96 @@ static void contrail_update_points(
 
 	return;
 }
+
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
+/* port: Contrails emit on the first frame after each tick, at their markers
+as drawn then (contrails_update). In the frames after, drawn between ticks
+(port/linux/game/render_interpolation.c), the projectile moved on and the
+trail's head stayed behind, a gap that opened and closed 30 times a second.
+In those frames each trail gets a head point on its marker as drawn, a copy
+of its newest point moved there, made again each frame and taken off before
+anything is emitted. It draws no random numbers and is not aged; with
+display.interpolation off none is made. */
+static void contrail_remove_provisional_points(
+	long contrail_index)
+{
+	struct contrail_datum *contrail = contrail_get(contrail_index);
+	short instance_index;
+
+	for (instance_index = 0; instance_index < MAXIMUM_CONTRAIL_INSTANCES; instance_index++)
+	{
+		long contrail_point_index = contrail->first_contrail_point_indices[instance_index];
+
+		if (contrail_point_index != NONE &&
+			TEST_FLAG(contrail_point_get(contrail_point_index)->flags, _contrail_point_provisional_bit))
+		{
+			contrail->first_contrail_point_indices[instance_index] =
+				contrail_point_get(contrail_point_index)->next_contrail_point_index;
+			contrail->contrail_point_counts[instance_index]--;
+			datum_delete(contrail_point_data, contrail_point_index);
+		}
+	}
+
+	return;
+}
+
+static void contrail_add_provisional_points(
+	long contrail_index)
+{
+	struct contrail_datum *contrail = contrail_get(contrail_index);
+	struct object_datum *object;
+	struct object_marker markers[MAXIMUM_CONTRAIL_INSTANCES];
+	short marker_count;
+	short marker_index;
+
+	if (!halo_interpolation_enabled())
+		return;
+	object = object_get(contrail->object_index);
+	marker_count = object_get_marker_by_name(
+		contrail->object_index,
+		TAG_BLOCK_GET_ELEMENT(
+			&object_definition_get(object->definition_index)->object.attachments,
+			contrail->attachment_index,
+			struct object_attachment_definition)->marker_name,
+		markers,
+		NUMBEROF(markers));
+	for (marker_index = 0; marker_index < marker_count; marker_index++)
+	{
+		long head_index = contrail->first_contrail_point_indices[marker_index];
+		struct contrail_point_datum *head;
+		struct contrail_point_datum *contrail_point;
+		long contrail_point_index;
+		short identifier;
+
+		if (head_index == NONE)
+			continue;
+		head = contrail_point_get(head_index);
+		/* (none where the marker is on the last point) */
+		if (TEST_FLAG(head->flags, _contrail_point_expired_bit) ||
+			!csmemcmp(&markers[marker_index].matrix.position, &head->position, sizeof(real_point3d)))
+		{
+			continue;
+		}
+		contrail_point_index = datum_new(contrail_point_data);
+		if (contrail_point_index == NONE)
+			continue;
+		contrail_point = contrail_point_get(contrail_point_index);
+		/* (the datum's own identifier kept; the head's location too, which
+		only the points' physics reads, and this point never moves) */
+		identifier = contrail_point->identifier;
+		*contrail_point = *head;
+		contrail_point->identifier = identifier;
+		SET_FLAG(contrail_point->flags, _contrail_point_new_bit, FALSE);
+		SET_FLAG(contrail_point->flags, _contrail_point_provisional_bit, TRUE);
+		contrail_point->position = markers[marker_index].matrix.position;
+		contrail_point->next_contrail_point_index = head_index;
+		contrail->contrail_point_counts[marker_index]++;
+		contrail->first_contrail_point_indices[marker_index] = contrail_point_index;
+	}
+
+	return;
+}
+#endif
 
 static void contrail_next_frame(
 	struct contrail_datum *contrail)

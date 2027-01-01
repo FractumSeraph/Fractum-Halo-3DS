@@ -32,14 +32,16 @@ marked as touch */
 void touch_input_menu_read(struct platform_ui_pointer *pointer);
 
 /* outside the menus, presses A for a few polls after a tap when a
-cinematic can be skipped (the on-screen controls: touch_input_controls) */
+cinematic can be skipped, or voted to skip in network co-op: on its skip
+button where one shows (port/linux/game/touch_cinematic.c) (the on-screen
+controls: touch_input_controls) */
 void touch_input_gamepad(XINPUT_GAMEPAD *pad);
 /* the taps outside the menus since the last call while the text chat's
 on-screen keyboard is up (port/linux/game/network_chat.c), and where the
 latest was, 0 to 1 across and down the window */
 int touch_input_chat_taps(float *x, float *y);
 
-#if defined(HALO_ANDROID) || defined(HALO_WEB)
+#if defined(HALO_ANDROID) || defined(HALO_WEB) || defined(HALO_ANDROID32)
 /* the on-screen touch controls (port/android/app/.../TouchControls.java; in
 a browser, port/web/site/touch.js),
 an Android view over the game: tells them whether a menu is up and
@@ -60,6 +62,10 @@ int touch_input_aim_assist(void);
 
 /* port 0's motors, for the phone's vibration while the touch controls show */
 void touch_input_rumble(unsigned int left, unsigned int right);
+
+/* whether the touch controls' Guide is held (read by touch_input_controls):
+it opens and closes the Delta Guide as a controller's Guide button does */
+int touch_input_guide_held(void);
 #endif
 
 #ifdef HALO_ANDROID

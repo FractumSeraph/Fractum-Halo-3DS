@@ -23,8 +23,8 @@ enum
 	P2P_KEY_HASH_SIZE = 16,
 	/* an invite's secret */
 	P2P_TOKEN_SIZE = 16,
-	/* the addresses a machine offers to be reached at */
-	P2P_MAXIMUM_CANDIDATES = 4,
+	/* the addresses a machine offers to be reached at (IPv4 and IPv6) */
+	P2P_MAXIMUM_CANDIDATES = 6,
 	/* an invite link's text: "halo://join/", the host's key hash and the
 	token in hexadecimal, and a terminator */
 	P2P_LINK_SIZE = 12 + 2 * (P2P_KEY_HASH_SIZE + P2P_TOKEN_SIZE) + 1,
@@ -81,10 +81,22 @@ extern pthread_mutex_t p2p_lock;
 
 struct p2p_candidate
 {
-	/* network byte order */
+	/* network byte order: an IPv4 address (0 for an IPv6 one) */
 	unsigned long address;
 	unsigned short port;
+	/* nonzero: an IPv6 address, address6 (first byte first), not address.
+	Make a candidate with p2p_candidate_ipv4 or p2p_candidate_ipv6, never
+	field by field */
+	unsigned char ipv6;
+	unsigned char address6[16];
 };
+
+/* ---------- p2p.c: candidates */
+
+void p2p_candidate_ipv4(struct p2p_candidate *candidate, unsigned long address, unsigned short port);
+void p2p_candidate_ipv6(struct p2p_candidate *candidate, const unsigned char *address, unsigned short port);
+/* whether two are the same address and port */
+int p2p_candidate_equal(const struct p2p_candidate *a, const struct p2p_candidate *b);
 
 /* ---------- p2p.c: what the signalling side calls back */
 
@@ -100,8 +112,12 @@ go of the p2p lock while it may wait for a program */
 void p2p_register_url_scheme(const char *scheme, const char *description);
 /* formats bytes as lower-case hexadecimal (text holds 2 * size + 1) */
 void p2p_hex(const unsigned char *bytes, int size, char *text);
-/* the addresses this machine can be reached at; returns their count */
-int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count);
+/* the addresses this machine can be reached at, for a peer that gave the
+addresses peer (peer_count of them; none if it gave none yet): its home
+network's only for a peer behind the same public address; returns their
+count */
+int p2p_local_candidates(struct p2p_candidate *candidates, int maximum_count, const struct p2p_candidate *peer,
+	int peer_count);
 /* this run's X25519 public key (P2P_KEY_SIZE bytes), whose hash the
 identifier is (p2p_identifier) */
 const unsigned char *p2p_public_key(void);
@@ -140,8 +156,9 @@ packet numbers would start again) */
 int p2p_peer_reoffered(const unsigned char *identifier, const unsigned char *secret,
 	const struct p2p_candidate *candidates, int count, const struct p2p_webrtc *webrtc);
 /* an invite that arrived on the p2p thread (from Discord, or another copy
-of the game) */
-void p2p_invite_received(const char *text);
+of the game); public: a public game's (Discord's Join), which a player in
+it shares on Discord too */
+void p2p_invite_received(const char *text, int public);
 /* a new invite (token) for the game hosted, if its invite was listed in the
 server browser or on the game list (going private, or a password: those who
 saw it must not get in); under p2p_lock */
@@ -173,6 +190,9 @@ void p2p_probe_answer_heard(const unsigned char *token, const unsigned char *mes
 
 /* connects to the brokers, if not already; called from the p2p thread */
 void p2p_signal_start(void);
+/* internet play turned off (network.online, network_gate.h): every broker's
+connection closed and none made, until it is turned on again */
+void p2p_signal_offline(int offline);
 /* adds the signalling sockets to the p2p thread's select lists */
 void p2p_signal_select_sets(int *read, int *read_count, int *write, int *write_count, int maximum_count);
 /* services the sockets and timers; called from the p2p thread each pass */
@@ -207,6 +227,12 @@ void p2p_signal_send_probe(const unsigned char *host_hash, const unsigned char *
 /* the prober's reply topic (hceu/3/ and the reply id in hex) listened on;
 NULL for none */
 void p2p_signal_probe_topic(const unsigned char *reply);
+/* Delta's doorbell (32 of 0-9 and a-f; NULL or "" for none): listened for
+on our brokers, as their user name, starting signalling with only them if
+it was not started */
+void p2p_signal_doorbell(const char *doorbell);
+/* the rings heard since the last call */
+int p2p_signal_doorbell_rings(void);
 /* whether any broker is connected */
 int p2p_signal_connected(void);
 /* every broker's connection made anew at once: after the p2p thread was
@@ -220,8 +246,9 @@ void p2p_signal_lobby_topics(int listed, int browsing);
 on each broker that connects later; closing: a tombstone, after which the
 slot is cleared and nothing is published again */
 void p2p_signal_lobby_publish(const unsigned char *listing, int size, int closing);
-/* asks the hosts to publish again */
-void p2p_signal_lobby_query(void);
+/* asks the hosts to publish again: 0 if no broker carries the slots to ask
+through */
+int p2p_signal_lobby_query(void);
 /* the game is quitting: the tombstone published (p2p_signal_lobby_publish)
 and the slot cleared on every ready broker now, whatever their buckets, and
 the connections closed cleanly */
@@ -270,7 +297,6 @@ enum
 	P2P_SHA512_SIZE = 64,
 };
 
-void p2p_sha512(const void *data, int size, unsigned char *digest);
 /* Ed25519 (with SHA-512): a seed's public key (P2P_KEY_SIZE bytes) and,
 unless NULL, its X25519 secret key (the scalar it signs with, whose X25519
 public key is p2p_ed25519_to_x25519 of the Ed25519 one) */
@@ -437,6 +463,8 @@ slot's retained copy, sent on subscribing */
 void p2p_lobby_slot_heard(const char *hash_text, const unsigned char *payload, int size, int retained);
 /* a query was heard */
 void p2p_lobby_query_heard(void);
+/* a query was published to a broker; under p2p_lock */
+void p2p_lobby_query_sent(void);
 /* a probe of a host (its identifier) ended: its ping in milliseconds, -1 if
 it was not reached; under p2p_lock */
 void p2p_lobby_probed(const unsigned char *identifier, int ping);
@@ -454,7 +482,10 @@ void p2p_discord_update(void);
 /* the Discord user signed in, as told (empty if none): under p2p_lock */
 void p2p_discord_user(char *id, int id_size, char *name, int name_size);
 /* the public game hosted, by its invite's code (the hex after halo://join/),
-for the activity's Join game button; NULL for none: under p2p_lock */
-void p2p_discord_set_join(const char *code);
+and its players, for the activity's join secret; NULL for none. party: the
+host's identifier (hex) for a public game this machine joined and is in,
+whose invite it shares too; NULL for this machine's own game. Under
+p2p_lock */
+void p2p_discord_set_join(const char *code, const char *party, int player_count, int maximum_player_count);
 
 #endif

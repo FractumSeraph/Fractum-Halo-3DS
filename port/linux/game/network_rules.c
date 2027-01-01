@@ -9,14 +9,15 @@ The rules of network_rules.h.
 #include "../include/delta.h"
 
 #include <string.h>
+#include "content_bytes.h"
 
 typedef char network_rules_layout_kinds_fit[sizeof(((struct network_rules_layout *)0)->dropped) ==
 	DELTA_LAYOUT_KIND_BYTES ? 1 : -1];
 typedef char network_rules_layout_head_fits[NETWORK_RULES_SETTINGS_HEAD_SIZE == 0x3320 ? 1 : -1];
 
-int network_rules_floor_contact(int airborne, int has_support_surface, int elevator_ticks)
+int network_rules_floor_contact(int airborne, int elevator_ticks)
 {
-	return !airborne && has_support_surface && elevator_ticks == NETWORK_RULES_ELEVATOR_CONTACT_TICKS;
+	return !airborne && elevator_ticks == NETWORK_RULES_ELEVATOR_CONTACT_TICKS;
 }
 
 int network_rules_riding_elevator(int elevator_is_machine, int elevator_moving, int floor_contact)
@@ -60,6 +61,13 @@ int network_rules_stamp_window(int32_t *latest, int32_t stamp, int from_stream, 
 	return 1;
 }
 
+int network_rules_report_stamp_taken(int32_t now, int32_t stamp, int32_t maximum_age)
+{
+	if (stamp == -1 || stamp > now)
+		return 0;
+	return (int64_t)now - (int64_t)stamp <= (int64_t)maximum_age;
+}
+
 static void put16(uint8_t *at, unsigned value)
 {
 	at[0] = (uint8_t)(value & 0xFF);
@@ -72,24 +80,16 @@ static void put32(uint8_t *at, uint32_t value)
 	put16(at + 2, value >> 16);
 }
 
-static unsigned get16(uint8_t const *at)
-{
-	return (unsigned)at[0] | ((unsigned)at[1] << 8);
-}
-
-static uint32_t get32(uint8_t const *at)
-{
-	return (uint32_t)get16(at) | ((uint32_t)get16(at + 2) << 16);
-}
-
 void network_rules_aim_assist_write(uint8_t *message, int block, int32_t game_time)
 {
 	put16(message, (NETWORK_RULES_AIM_ASSIST_SIZE << 4) | (NETWORK_RULES_MESSAGE_TYPE_DATA << 2));
 	message[2] = NETWORK_RULES_AIM_ASSIST_KIND;
 	message[3] = 1;
 	put32(message + 4, (uint32_t)game_time);
-	put16(message + 8, block ? 1 : 0);
-	put16(message + 10, 0);
+	/* (the epoch: the sender's header fills it) */
+	put32(message + NETWORK_RULES_EPOCH_OFFSET, 0);
+	put16(message + NETWORK_RULES_HEADER_SIZE, block ? 1 : 0);
+	put16(message + NETWORK_RULES_HEADER_SIZE + 2, 0);
 }
 
 int network_rules_aim_assist_read(uint8_t const *message, int size, int from_datagram, int *block)
@@ -98,15 +98,15 @@ int network_rules_aim_assist_read(uint8_t const *message, int size, int from_dat
 
 	if (from_datagram || size != NETWORK_RULES_AIM_ASSIST_SIZE)
 		return 0;
-	header = get16(message);
+	header = content_u16le(message);
 	if ((header >> 4) != NETWORK_RULES_AIM_ASSIST_SIZE || ((header >> 2) & 3) != NETWORK_RULES_MESSAGE_TYPE_DATA ||
 		message[2] != NETWORK_RULES_AIM_ASSIST_KIND || message[3] != 1)
 	{
 		return 0;
 	}
-	if (get16(message + 8) > 1 || get16(message + 10) != 0)
+	if (content_u16le(message + NETWORK_RULES_HEADER_SIZE) > 1 || content_u16le(message + NETWORK_RULES_HEADER_SIZE + 2) != 0)
 		return 0;
-	*block = (int)get16(message + 8);
+	*block = (int)content_u16le(message + NETWORK_RULES_HEADER_SIZE);
 	return 1;
 }
 
@@ -127,13 +127,17 @@ void network_rules_input_head_read(uint8_t const *head, int *player, int *struct
 	*player = head[0];
 	*structure_bsp = head[1];
 	*no_friendly_fire = head[2] != 0;
-	*tick = (int32_t)get32(head + 4);
-	*host_time = (int32_t)get32(head + 8);
+	*tick = (int32_t)content_u32le(head + 4);
+	*host_time = (int32_t)content_u32le(head + 8);
 }
 
-int network_rules_mouse_is_aim_device(uint64_t mouse_ms, uint64_t stick_ms, uint64_t touch_ms)
+int network_rules_mouse_is_aim_device(uint64_t mouse_ms, uint64_t stick_ms, uint64_t touch_ms,
+	int gamepad_connected)
 {
 	int mouse = stick_ms == 0 || mouse_ms >= stick_ms;
+
+	if (mouse_ms == 0 && stick_ms == 0 && touch_ms == 0)
+		return !gamepad_connected;
 
 	if (touch_ms != 0 && touch_ms >= mouse_ms && touch_ms >= stick_ms)
 		mouse = 0;
@@ -166,13 +170,84 @@ int network_rules_settings_size_taken(unsigned version, unsigned total_size)
 
 	if (size)
 		return total_size == (unsigned)size;
-	return total_size == NETWORK_RULES_SETTINGS_SIZE || total_size == NETWORK_RULES_SETTINGS_EXTENDED_SIZE;
+	return total_size == NETWORK_RULES_SETTINGS_SIZE || total_size == NETWORK_RULES_SETTINGS_EXTENDED_SIZE ||
+		total_size == NETWORK_RULES_SETTINGS_MCC_SIZE;
 }
 
-void network_rules_settings_fold_options(uint8_t *record, uint8_t *extended)
+int network_rules_header_widen(uint8_t const *message, int size, uint8_t *out, int out_size)
 {
-	network_rules_settings_fold(record, NETWORK_RULES_SETTINGS_EXTENDED_SIZE, NETWORK_RULES_OPTIONS_EXTENDED_SIZE,
-		extended);
+	int at, written;
+
+	if (size < NETWORK_RULES_LEGACY_HEADER_SIZE || size + NETWORK_RULES_EPOCH_SIZE > out_size)
+		return 0;
+	memcpy(out, message, NETWORK_RULES_EPOCH_OFFSET);
+	memset(out + NETWORK_RULES_EPOCH_OFFSET, 0, NETWORK_RULES_EPOCH_SIZE);
+	written = NETWORK_RULES_HEADER_SIZE;
+	if (message[2] != NETWORK_RULES_BATCH_KIND)
+	{
+		memcpy(out + written, message + NETWORK_RULES_LEGACY_HEADER_SIZE, (size_t)(size - NETWORK_RULES_LEGACY_HEADER_SIZE));
+		written += size - NETWORK_RULES_LEGACY_HEADER_SIZE;
+	}
+	else
+	{
+		/* (each of its messages: a length, then the message without its header
+		word, an epoch after its tick too) */
+		at = NETWORK_RULES_LEGACY_HEADER_SIZE;
+		while (at + 2 <= size)
+		{
+			int length = content_u16le(message + at);
+			int inner = NETWORK_RULES_EPOCH_OFFSET - 2;
+
+			if (length > size - at - 2 || length < inner)
+				break;
+			if (written + 2 + length + NETWORK_RULES_EPOCH_SIZE > out_size)
+				return 0;
+			put16(out + written, (uint16_t)(length + NETWORK_RULES_EPOCH_SIZE));
+			memcpy(out + written + 2, message + at + 2, (size_t)inner);
+			memset(out + written + 2 + inner, 0, NETWORK_RULES_EPOCH_SIZE);
+			memcpy(out + written + 2 + inner + NETWORK_RULES_EPOCH_SIZE, message + at + 2 + inner, (size_t)(length - inner));
+			written += 2 + length + NETWORK_RULES_EPOCH_SIZE;
+			at += 2 + length;
+		}
+	}
+	if (written > 0xFFF)
+		return 0;
+	put16(out, (uint16_t)((content_u16le(out) & 0xF) | (written << 4)));
+	return written;
+}
+
+int network_rules_header_narrow(uint8_t *message, int size)
+{
+	int at, written;
+
+	if (size < NETWORK_RULES_HEADER_SIZE)
+		return 0;
+	written = NETWORK_RULES_LEGACY_HEADER_SIZE;
+	if (message[2] != NETWORK_RULES_BATCH_KIND)
+	{
+		memmove(message + written, message + NETWORK_RULES_HEADER_SIZE, (size_t)(size - NETWORK_RULES_HEADER_SIZE));
+		written += size - NETWORK_RULES_HEADER_SIZE;
+	}
+	else
+	{
+		at = NETWORK_RULES_HEADER_SIZE;
+		while (at + 2 <= size)
+		{
+			int length = content_u16le(message + at);
+			int inner = NETWORK_RULES_EPOCH_OFFSET - 2;
+
+			if (length > size - at - 2 || length < inner + NETWORK_RULES_EPOCH_SIZE)
+				break;
+			put16(message + written, (uint16_t)(length - NETWORK_RULES_EPOCH_SIZE));
+			memmove(message + written + 2, message + at + 2, (size_t)inner);
+			memmove(message + written + 2 + inner, message + at + 2 + inner + NETWORK_RULES_EPOCH_SIZE,
+				(size_t)(length - inner - NETWORK_RULES_EPOCH_SIZE));
+			written += 2 + length - NETWORK_RULES_EPOCH_SIZE;
+			at += 2 + length;
+		}
+	}
+	put16(message, (uint16_t)((content_u16le(message) & 0xF) | (written << 4)));
+	return written;
 }
 
 void network_rules_settings_fold(uint8_t *record, int total_size, int options_size, uint8_t *extended)
@@ -236,7 +311,12 @@ void network_rules_extended_options_sanitize(uint8_t *options)
 	if (options[NETWORK_RULES_OPTION_WEAPON_ORDER] > 2)
 		options[NETWORK_RULES_OPTION_WEAPON_ORDER] = 0;
 	options[NETWORK_RULES_OPTION_MELEE_DEMOTES] = options[NETWORK_RULES_OPTION_MELEE_DEMOTES] != 0;
-	for (index = NETWORK_RULES_OPTION_MELEE_DEMOTES + 1; index < NETWORK_RULES_EXTENDED_OPTIONS_SIZE; index++)
+	options[NETWORK_RULES_OPTION_RESERVED_10] = 0;
+	if (options[NETWORK_RULES_OPTION_FRAG_GRENADES] >= NETWORK_RULES_STARTING_GRENADES_VALUES)
+		options[NETWORK_RULES_OPTION_FRAG_GRENADES] = NETWORK_RULES_STARTING_GRENADES_GAME;
+	if (options[NETWORK_RULES_OPTION_PLASMA_GRENADES] >= NETWORK_RULES_STARTING_GRENADES_VALUES)
+		options[NETWORK_RULES_OPTION_PLASMA_GRENADES] = NETWORK_RULES_STARTING_GRENADES_GAME;
+	for (index = NETWORK_RULES_OPTION_PLASMA_GRENADES + 1; index < NETWORK_RULES_EXTENDED_OPTIONS_SIZE; index++)
 		options[index] = 0;
 }
 
@@ -245,12 +325,523 @@ int network_rules_extended_options_mode(uint8_t const *options, int slayer, int 
 	int mode = options[NETWORK_RULES_OPTION_MODE];
 
 	*hardcore = options[NETWORK_RULES_OPTION_HARDCORE] != 0;
+	/* (Headhunter is King's: network_rules_extended_options_engine_mode) */
 	if (!slayer || (mode == NETWORK_RULES_MODE_INFECTION && !teams) || (mode == NETWORK_RULES_MODE_GUN_GAME && teams) ||
-		mode >= NETWORK_RULES_NUMBER_OF_MODES)
+		mode == NETWORK_RULES_MODE_HEADHUNTER || mode >= NETWORK_RULES_NUMBER_OF_MODES)
 	{
 		return NETWORK_RULES_MODE_NONE;
 	}
 	return mode;
+}
+
+int network_rules_extended_options_engine_mode(uint8_t const *options, int engine, int teams, int *hardcore)
+{
+	if (options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_HEADHUNTER)
+	{
+		*hardcore = options[NETWORK_RULES_OPTION_HARDCORE] != 0;
+		return engine == NETWORK_RULES_ENGINE_KING ? NETWORK_RULES_MODE_HEADHUNTER : NETWORK_RULES_MODE_NONE;
+	}
+	return network_rules_extended_options_mode(options, engine == NETWORK_RULES_ENGINE_SLAYER, teams, hardcore);
+}
+
+unsigned network_rules_modes_needed(uint8_t const *options, int engine, int teams)
+{
+	int hardcore = 0;
+	int mode;
+	unsigned needed = 0;
+
+	if (engine == NETWORK_RULES_ENGINE_BOMB)
+		return 0;
+	mode = network_rules_extended_options_mode(options, engine == NETWORK_RULES_ENGINE_SLAYER, teams, &hardcore);
+	if (mode == NETWORK_RULES_MODE_SWAT)
+		needed |= NETWORK_RULES_MODES_SWAT;
+	else if (mode == NETWORK_RULES_MODE_INFECTION)
+		needed |= NETWORK_RULES_MODES_INFECTION;
+	else if (mode == NETWORK_RULES_MODE_GUN_GAME)
+		needed |= NETWORK_RULES_MODES_GUN_GAME;
+	if (hardcore)
+		needed |= NETWORK_RULES_MODES_HARDCORE;
+	return needed;
+}
+
+int network_rules_modes_played(unsigned played, unsigned needed)
+{
+	return (needed & ~played) == 0;
+}
+
+int network_rules_modes_mode(unsigned needed, int *hardcore)
+{
+	*hardcore = (needed & NETWORK_RULES_MODES_HARDCORE) != 0;
+	if (needed & NETWORK_RULES_MODES_SWAT)
+		return NETWORK_RULES_MODE_SWAT;
+	if (needed & NETWORK_RULES_MODES_INFECTION)
+		return NETWORK_RULES_MODE_INFECTION;
+	if (needed & NETWORK_RULES_MODES_GUN_GAME)
+		return NETWORK_RULES_MODE_GUN_GAME;
+	return NETWORK_RULES_MODE_NONE;
+}
+
+void network_rules_mode_options_host(uint8_t *options)
+{
+	network_rules_extended_options_sanitize(options);
+	if ((options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_SWAT &&
+			!(NETWORK_RULES_MODES_PLAYED & NETWORK_RULES_MODES_SWAT)) ||
+		(options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_INFECTION &&
+			!(NETWORK_RULES_MODES_PLAYED & NETWORK_RULES_MODES_INFECTION)) ||
+		(options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_GUN_GAME &&
+			!(NETWORK_RULES_MODES_PLAYED & NETWORK_RULES_MODES_GUN_GAME)) ||
+		(options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_HEADHUNTER && !NETWORK_RULES_HEADHUNTER_PLAYED))
+	{
+		options[NETWORK_RULES_OPTION_MODE] = NETWORK_RULES_MODE_NONE;
+	}
+	if (!(NETWORK_RULES_MODES_PLAYED & NETWORK_RULES_MODES_HARDCORE))
+		options[NETWORK_RULES_OPTION_HARDCORE] = 0;
+}
+
+void network_rules_mode_options_builtin(int mode, int hardcore, uint8_t *options)
+{
+	network_rules_extended_options_default(options);
+	options[NETWORK_RULES_OPTION_MODE] = (uint8_t)mode;
+	options[NETWORK_RULES_OPTION_HARDCORE] = hardcore != 0;
+	network_rules_extended_options_sanitize(options);
+}
+
+int network_rules_kind_byte(int mode, int hardcore)
+{
+	if (mode < 0 || mode >= NETWORK_RULES_NUMBER_OF_MODES)
+		mode = NETWORK_RULES_MODE_NONE;
+	return (mode & 0x7F) | (hardcore ? 0x80 : 0);
+}
+
+int network_rules_kind_of(uint8_t const *options, int engine, int teams)
+{
+	int hardcore = 0;
+	int mode;
+
+	if (engine == NETWORK_RULES_ENGINE_BOMB)
+		return 0;
+	mode = network_rules_extended_options_engine_mode(options, engine, teams, &hardcore);
+	return network_rules_kind_byte(mode, hardcore);
+}
+
+unsigned network_rules_kind_needed(int kind, int engine)
+{
+	uint8_t options[NETWORK_RULES_EXTENDED_OPTIONS_SIZE];
+
+	network_rules_extended_options_default(options);
+	options[NETWORK_RULES_OPTION_MODE] = (uint8_t)(kind & 0x7F);
+	options[NETWORK_RULES_OPTION_HARDCORE] = (kind & 0x80) != 0;
+	network_rules_extended_options_sanitize(options);
+	/* (a listing says nothing of teams: Infection and Gun Game are named
+	for the mode byte alone, as the kind's name is) */
+	return network_rules_modes_needed(options, engine,
+		options[NETWORK_RULES_OPTION_MODE] == NETWORK_RULES_MODE_INFECTION);
+}
+
+int network_rules_mode_refusal(unsigned needed, int has_delta, int has_capability, unsigned machine_modes,
+	unsigned announce)
+{
+	if (!needed)
+		return NETWORK_RULES_MODE_PLAYS;
+	if (!has_delta)
+		return announce >= NETWORK_RULES_MODES_VERSION ? NETWORK_RULES_MODE_PLAYS : NETWORK_RULES_MODE_REFUSE_VERSION;
+	if (!has_capability || !network_rules_modes_played(machine_modes, needed))
+		return NETWORK_RULES_MODE_REFUSE_BUILD;
+	return NETWORK_RULES_MODE_PLAYS;
+}
+
+char const *network_rules_modes_name(unsigned needed)
+{
+	if (needed & NETWORK_RULES_MODES_SWAT)
+		return "SWAT";
+	if (needed & NETWORK_RULES_MODES_INFECTION)
+		return "Infection";
+	if (needed & NETWORK_RULES_MODES_GUN_GAME)
+		return "Gun Game";
+	if (needed & NETWORK_RULES_MODES_HARDCORE)
+		return "Hardcore";
+	return "";
+}
+
+char const *network_rules_modes_unplayed(unsigned needed)
+{
+	unsigned unplayed = needed & ~(unsigned)NETWORK_RULES_MODES_PLAYED;
+
+	return unplayed ? network_rules_modes_name(unplayed) : NULL;
+}
+
+/* ---------- the game modes' rules: Gun Game */
+
+int network_rules_gun_game_list(unsigned has, int order, uint8_t *list)
+{
+	int length = 0;
+	int index;
+
+	for (index = 0; index < NETWORK_RULES_GUN_GAME_WEAPONS; index++)
+	{
+		int weapon = order == NETWORK_RULES_WEAPON_ORDER_WEAKEST ? NETWORK_RULES_GUN_GAME_WEAPONS - 1 - index : index;
+
+		if (has & (1u << weapon))
+			list[length++] = (uint8_t)weapon;
+	}
+	return length;
+}
+
+void network_rules_gun_game_shuffle(uint8_t *list, int length, unsigned (*random)(void *context, unsigned count),
+	void *context)
+{
+	int index;
+
+	for (index = length - 1; index > 0; index--)
+	{
+		unsigned other = random(context, (unsigned)index + 1);
+		uint8_t kept;
+
+		if (other > (unsigned)index)
+			other = (unsigned)index;
+		kept = list[index];
+		list[index] = list[other];
+		list[other] = kept;
+	}
+}
+
+int network_rules_gun_game_level(long score, int length)
+{
+	if (length <= 0 || score < 0)
+		return 0;
+	return score >= length ? length - 1 : (int)score;
+}
+
+int network_rules_gun_game_spent(int holds_rounds, int rounds_loaded, int rounds_carried, float battery_used,
+	long age_ticks, int ticks_per_second)
+{
+	if (holds_rounds)
+		return rounds_loaded <= 0 && rounds_carried <= 0;
+	return battery_used >= 1.0f && age_ticks >= ticks_per_second;
+}
+
+long network_rules_gun_game_death_score(long score, int melee, int friendly_fire, int suicide, int demotes)
+{
+	if (melee && !friendly_fire && !suicide && demotes && score > 0)
+		score--;
+	return score < 0 ? 0 : score;
+}
+
+
+/* ---------- Infection */
+
+static uint32_t infection_u32(uint8_t const *bytes)
+{
+	return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+static void infection_put_u32(uint8_t *bytes, uint32_t value)
+{
+	bytes[0] = (uint8_t)value;
+	bytes[1] = (uint8_t)(value >> 8);
+	bytes[2] = (uint8_t)(value >> 16);
+	bytes[3] = (uint8_t)(value >> 24);
+}
+
+uint32_t network_rules_infection_identity(uint8_t const *name, unsigned machine, unsigned controller,
+	unsigned list_index)
+{
+	uint32_t hash = 2166136261u;
+	int index;
+
+	for (index = 0; index < NETWORK_RULES_INFECTION_NAME_UNITS; index++)
+	{
+		hash ^= (uint32_t)name[index * 2] | (uint32_t)name[index * 2 + 1] << 8;
+		hash *= 16777619u;
+	}
+	hash = (hash ^ (machine & 0xFF)) * 16777619u;
+	hash = (hash ^ (controller & 0xFF)) * 16777619u;
+	hash = (hash ^ (list_index & 0xFF)) * 16777619u;
+	return hash ? hash : 1;
+}
+
+void network_rules_infection_write(struct network_rules_infection_state const *state, uint8_t *bytes)
+{
+	int slot;
+
+	memset(bytes, 0, NETWORK_RULES_INFECTION_STATE_SIZE);
+	infection_put_u32(bytes + 0x00, (uint32_t)state->game);
+	infection_put_u32(bytes + 0x04, (uint32_t)state->revision);
+	infection_put_u32(bytes + 0x08, (uint32_t)state->phase);
+	infection_put_u32(bytes + 0x0C, (uint32_t)state->phase_tick);
+	infection_put_u32(bytes + 0x10, (uint32_t)state->winner);
+	for (slot = 0; slot < NETWORK_RULES_INFECTION_SLOTS; slot++)
+	{
+		uint8_t *entry = bytes + NETWORK_RULES_INFECTION_HEADER_SIZE + slot * NETWORK_RULES_INFECTION_ENTRY_SIZE;
+
+		infection_put_u32(entry + 0, state->entries[slot].identity);
+		infection_put_u32(entry + 4, (uint32_t)state->entries[slot].score);
+		entry[8] = state->entries[slot].role;
+	}
+}
+
+int network_rules_infection_read(uint8_t const *bytes, size_t size, int32_t game, int first, int32_t last_revision,
+	struct network_rules_infection_state *state)
+{
+	struct network_rules_infection_state read;
+	int slot;
+
+	if (!bytes || size != NETWORK_RULES_INFECTION_STATE_SIZE)
+		return 0;
+	read.game = (int32_t)infection_u32(bytes + 0x00);
+	read.revision = (int32_t)infection_u32(bytes + 0x04);
+	read.phase = (int32_t)infection_u32(bytes + 0x08);
+	read.phase_tick = (int32_t)infection_u32(bytes + 0x0C);
+	read.winner = (int32_t)infection_u32(bytes + 0x10);
+	if (read.game != game || read.revision < 0 || (!first && read.revision < last_revision))
+		return 0;
+	if (read.phase < 0 || read.phase >= NETWORK_RULES_INFECTION_PHASES || read.phase_tick < 0)
+		return 0;
+	if (read.winner < NETWORK_RULES_INFECTION_NO_WINNER || read.winner > 1 ||
+		(read.winner != NETWORK_RULES_INFECTION_NO_WINNER && read.phase != NETWORK_RULES_INFECTION_FINISHED))
+	{
+		return 0;
+	}
+	for (slot = 0; slot < NETWORK_RULES_INFECTION_SLOTS; slot++)
+	{
+		uint8_t const *entry = bytes + NETWORK_RULES_INFECTION_HEADER_SIZE + slot * NETWORK_RULES_INFECTION_ENTRY_SIZE;
+
+		read.entries[slot].identity = infection_u32(entry + 0);
+		read.entries[slot].score = (int32_t)infection_u32(entry + 4);
+		read.entries[slot].role = entry[8];
+		if (read.entries[slot].score < 0 || read.entries[slot].score > NETWORK_RULES_INFECTION_MAXIMUM_SCORE ||
+			read.entries[slot].role >= NETWORK_RULES_INFECTION_ROLES || entry[9] || entry[10] || entry[11] ||
+			(read.entries[slot].role && !read.entries[slot].identity))
+		{
+			return 0;
+		}
+	}
+	*state = read;
+	return 1;
+}
+
+struct network_rules_infection_entry const *network_rules_infection_entry_of(
+	struct network_rules_infection_state const *state, int slot, uint32_t identity)
+{
+	if (slot < 0 || slot >= NETWORK_RULES_INFECTION_SLOTS || !identity || state->entries[slot].identity != identity)
+		return NULL;
+	return &state->entries[slot];
+}
+
+long network_rules_infection_team_score(struct network_rules_infection_state const *state, int role)
+{
+	long score = 0;
+	int slot;
+
+	for (slot = 0; slot < NETWORK_RULES_INFECTION_SLOTS; slot++)
+	{
+		if (state->entries[slot].role == role)
+			score += state->entries[slot].score;
+	}
+	return score;
+}
+
+int network_rules_infection_role_team(int role)
+{
+	return role == NETWORK_RULES_INFECTION_HUMAN ? 0 : role == NETWORK_RULES_INFECTION_ZOMBIE ? 1 : -1;
+}
+
+long network_rules_infection_ticks_left(struct network_rules_infection_state const *state, long limit_ticks,
+	long tick)
+{
+	long left = limit_ticks;
+
+	if (limit_ticks <= 0)
+		return 0;
+	if (state->phase >= NETWORK_RULES_INFECTION_ACTIVE && tick > state->phase_tick)
+		left = limit_ticks - (tick - state->phase_tick);
+	return left < 0 ? 0 : left;
+}
+
+int network_rules_infection_blow_strikes_rider(struct network_rules_infection_blow const *blow)
+{
+	return blow->phase == NETWORK_RULES_INFECTION_ACTIVE && blow->striker_role == NETWORK_RULES_INFECTION_ZOMBIE &&
+		blow->striker_holds_skull && blow->rider_role == NETWORK_RULES_INFECTION_HUMAN && blow->rider_alive &&
+		blow->rider_in_vehicle_seat && !blow->seat_hidden;
+}
+
+/* (every change of the state is a revision) */
+static void infection_changed(struct network_rules_infection_round *round)
+{
+	if (round->state.revision < 0x7FFFFFFF)
+		round->state.revision++;
+}
+
+static void infection_phase(struct network_rules_infection_round *round, int phase, long tick)
+{
+	round->state.phase = phase;
+	round->state.phase_tick = (int32_t)(tick < 0 ? 0 : tick);
+	infection_changed(round);
+}
+
+static int infection_count(struct network_rules_infection_round const *round, int role)
+{
+	int count = 0;
+	int slot;
+
+	for (slot = 0; slot < NETWORK_RULES_INFECTION_SLOTS; slot++)
+		count += round->state.entries[slot].role == role;
+	return count;
+}
+
+static void infection_over(struct network_rules_infection_round *round, int winner, long tick)
+{
+	round->state.winner = winner;
+	infection_phase(round, NETWORK_RULES_INFECTION_FINISHED, tick);
+}
+
+void network_rules_infection_round_new(struct network_rules_infection_round *round, int32_t game, int first_zombies,
+	int countdown_seconds, long limit_ticks, int ticks_per_second, long tick)
+{
+	memset(round, 0, sizeof(*round));
+	round->state.game = game;
+	round->state.winner = NETWORK_RULES_INFECTION_NO_WINNER;
+	round->state.phase = NETWORK_RULES_INFECTION_WAITING;
+	round->state.phase_tick = (int32_t)(tick < 0 ? 0 : tick);
+	round->first_zombies = first_zombies < 1 ? 1 : first_zombies;
+	round->countdown_ticks = (long)(countdown_seconds < 0 ? 0 : countdown_seconds) * ticks_per_second;
+	round->limit_ticks = limit_ticks < 0 ? 0 : limit_ticks;
+}
+
+void network_rules_infection_round_joined(struct network_rules_infection_round *round, int slot, uint32_t identity)
+{
+	struct network_rules_infection_entry *entry;
+
+	if (slot < 0 || slot >= NETWORK_RULES_INFECTION_SLOTS)
+		return;
+	entry = &round->state.entries[slot];
+	entry->identity = identity ? identity : 1;
+	entry->score = 0;
+	entry->role = round->state.phase >= NETWORK_RULES_INFECTION_ACTIVE ? NETWORK_RULES_INFECTION_ZOMBIE :
+		NETWORK_RULES_INFECTION_HUMAN;
+	infection_changed(round);
+}
+
+void network_rules_infection_round_left(struct network_rules_infection_round *round, int slot)
+{
+	if (slot < 0 || slot >= NETWORK_RULES_INFECTION_SLOTS || !round->state.entries[slot].role)
+		return;
+	memset(&round->state.entries[slot], 0, sizeof(round->state.entries[slot]));
+	infection_changed(round);
+}
+
+int network_rules_infection_round_killed(struct network_rules_infection_round *round, int dead_slot,
+	int killer_slot)
+{
+	struct network_rules_infection_entry *dead, *killer = NULL;
+	int turned = 0;
+
+	if (round->state.phase != NETWORK_RULES_INFECTION_ACTIVE || dead_slot < 0 ||
+		dead_slot >= NETWORK_RULES_INFECTION_SLOTS)
+	{
+		return 0;
+	}
+	dead = &round->state.entries[dead_slot];
+	if (!dead->role)
+		return 0;
+	if (killer_slot >= 0 && killer_slot < NETWORK_RULES_INFECTION_SLOTS && killer_slot != dead_slot &&
+		round->state.entries[killer_slot].role)
+	{
+		killer = &round->state.entries[killer_slot];
+	}
+	if (killer && killer->role != dead->role)
+	{
+		if (killer->score < NETWORK_RULES_INFECTION_MAXIMUM_SCORE)
+			killer->score++;
+		infection_changed(round);
+	}
+	/* (a human's death by anything but another human) */
+	if (dead->role == NETWORK_RULES_INFECTION_HUMAN && (!killer || killer->role == NETWORK_RULES_INFECTION_ZOMBIE))
+	{
+		dead->role = NETWORK_RULES_INFECTION_ZOMBIE;
+		infection_changed(round);
+		turned = 1;
+	}
+	return turned;
+}
+
+void network_rules_infection_round_abandon(struct network_rules_infection_round *round, long tick)
+{
+	if (round->state.phase != NETWORK_RULES_INFECTION_FINISHED)
+		infection_over(round, NETWORK_RULES_INFECTION_NO_WINNER, tick);
+}
+
+int network_rules_infection_round_tick(struct network_rules_infection_round *round, long tick,
+	uint8_t const *alive, int has_ball, unsigned (*random)(void *context, unsigned count), void *context,
+	uint8_t *picked, int *picked_count)
+{
+	uint8_t living[NETWORK_RULES_INFECTION_SLOTS];
+	int living_count = 0;
+	int slot;
+
+	*picked_count = 0;
+	for (slot = 0; slot < NETWORK_RULES_INFECTION_SLOTS; slot++)
+	{
+		if (alive[slot] && round->state.entries[slot].role)
+			living[living_count++] = (uint8_t)slot;
+	}
+	switch (round->state.phase)
+	{
+	case NETWORK_RULES_INFECTION_WAITING:
+		if (living_count < 2)
+			break;
+		infection_phase(round, NETWORK_RULES_INFECTION_COUNTDOWN, tick);
+		return NETWORK_RULES_INFECTION_COUNTING;
+	case NETWORK_RULES_INFECTION_COUNTDOWN:
+		if (tick - round->state.phase_tick < round->countdown_ticks)
+			break;
+		/* (the players it counted down for are gone or dead: wait again) */
+		if (living_count < 2)
+		{
+			infection_phase(round, NETWORK_RULES_INFECTION_WAITING, tick);
+			break;
+		}
+		if (!has_ball)
+		{
+			infection_over(round, NETWORK_RULES_INFECTION_NO_WINNER, tick);
+			return NETWORK_RULES_INFECTION_OVER;
+		}
+		{
+			int count = living_count - 1 < round->first_zombies ? living_count - 1 : round->first_zombies;
+
+			if (count > 16)
+				count = 16;
+			while (*picked_count < count)
+			{
+				unsigned choice = random(context, (unsigned)living_count);
+
+				if (choice >= (unsigned)living_count)
+					choice = (unsigned)living_count - 1;
+				picked[(*picked_count)++] = living[choice];
+				round->state.entries[living[choice]].role = NETWORK_RULES_INFECTION_ZOMBIE;
+				living[choice] = living[--living_count];
+			}
+		}
+		infection_phase(round, NETWORK_RULES_INFECTION_ACTIVE, tick);
+		return NETWORK_RULES_INFECTION_PICKED;
+	case NETWORK_RULES_INFECTION_ACTIVE:
+		{
+			int humans = infection_count(round, NETWORK_RULES_INFECTION_HUMAN);
+			int zombies = infection_count(round, NETWORK_RULES_INFECTION_ZOMBIE);
+
+			/* (the last human turned beats the clock on the same tick) */
+			if (!humans && !zombies)
+				infection_over(round, NETWORK_RULES_INFECTION_NO_WINNER, tick);
+			else if (!humans)
+				infection_over(round, 1, tick);
+			else if (!zombies || (round->limit_ticks > 0 && tick - round->state.phase_tick >= round->limit_ticks))
+				infection_over(round, 0, tick);
+			else
+				break;
+			return NETWORK_RULES_INFECTION_OVER;
+		}
+	}
+	return NETWORK_RULES_INFECTION_NOTHING;
 }
 
 char const *network_rules_kind_name(int kind, int engine, int short_form)
@@ -258,6 +849,7 @@ char const *network_rules_kind_name(int kind, int engine, int short_form)
 	static char const *const modes[][2] = {
 		{ "SWAT", "HC SWAT" }, { "INFECTION", "HC INFECTION" }, { "GUN GAME", "HC GUN GAME" } };
 	static char const *const modes_full[] = { "HARDCORE SWAT", "HARDCORE INFECTION", "HARDCORE GUN GAME" };
+	static char const *const headhunter[][2] = { { "HEADHUNTER", "HEADHUNTER" }, { "HARDCORE HEADHUNTER", "HC HEADHUNTER" } };
 	static char const *const engines[][2] = {
 		{ "HARDCORE CTF", "HC CTF" }, { "HARDCORE SLAYER", "HC SLAYER" }, { "HARDCORE ODDBALL", "HC ODDBALL" },
 		{ "HARDCORE KING", "HC KING" }, { "HARDCORE RACE", "HC RACE" } };
@@ -265,11 +857,70 @@ char const *network_rules_kind_name(int kind, int engine, int short_form)
 	int hardcore = (kind & 0x80) != 0;
 
 	short_form = short_form != 0;
-	if (engine == 2 && mode >= NETWORK_RULES_MODE_SWAT && mode < NETWORK_RULES_NUMBER_OF_MODES)
+	if (engine == 2 && mode >= NETWORK_RULES_MODE_SWAT && mode < NETWORK_RULES_MODE_HEADHUNTER)
 		return hardcore ? (short_form ? modes[mode - 1][1] : modes_full[mode - 1]) : modes[mode - 1][0];
+	/* (Headhunter, King's: played, so its name is never a reason to leave
+	the game, network_rules_kind_needed's none) */
+	if (engine == NETWORK_RULES_ENGINE_KING && mode == NETWORK_RULES_MODE_HEADHUNTER)
+		return headhunter[hardcore][short_form];
 	if (hardcore && engine >= 1 && engine <= 5)
 		return engines[engine - 1][short_form];
 	return NULL;
+}
+
+/* appends text to text[*length], cut to size - 1 characters */
+static void gametype_append(char *text, size_t size, size_t *length, const char *more)
+{
+	for (; *more && *length < size - 1; more++)
+		text[(*length)++] = *more;
+	text[*length] = 0;
+}
+
+void network_rules_engine_name(int engine, int teams, char *text, size_t size)
+{
+	static char const *const engines[] = { "CTF", "Slayer", "Oddball", "King", "Race", "Bomb" };
+	size_t length = 0;
+
+	if (!size)
+		return;
+	text[0] = 0;
+	if (engine < 1 || engine > (int)(sizeof(engines) / sizeof(engines[0])))
+		return;
+	/* (Capture the Flag is played in teams alone) */
+	if (teams && engine != 1)
+		gametype_append(text, size, &length, "Team ");
+	gametype_append(text, size, &length, engines[engine - 1]);
+}
+
+void network_rules_gametype_name(const char *name, int engine, int teams, int difficulty, char *text, size_t size)
+{
+	static char const *const difficulties[] = { "Easy", "Normal", "Heroic", "Legendary" };
+	size_t length = 0;
+
+	if (!size)
+		return;
+	/* (its own name: printable ASCII, no spaces at either end) */
+	if (name)
+	{
+		while (*name == ' ')
+			name++;
+		for (; *name && length < size - 1; name++)
+			text[length++] = *name >= 0x20 && *name < 0x7F ? *name : '?';
+		while (length && text[length - 1] == ' ')
+			length--;
+	}
+	text[length] = 0;
+	/* (a co-op game: its name, "Co-op" for none, and its difficulty) */
+	if (!engine && difficulty >= 0 && difficulty < (int)(sizeof(difficulties) / sizeof(difficulties[0])))
+	{
+		if (!length)
+			gametype_append(text, size, &length, "Co-op");
+		gametype_append(text, size, &length, " ");
+		gametype_append(text, size, &length, difficulties[difficulty]);
+		return;
+	}
+	if (!length)
+		network_rules_engine_name(engine, teams, text, size);
 }
 
 void network_rules_shield_effects_write(uint8_t *message, int effects, int32_t game_time)
@@ -289,7 +940,7 @@ int network_rules_shield_effects_read(uint8_t const *message, int size, int from
 
 	if (from_datagram || size != NETWORK_RULES_SHIELD_EFFECTS_SIZE)
 		return 0;
-	header = get16(message);
+	header = content_u16le(message);
 	if ((header >> 4) != NETWORK_RULES_SHIELD_EFFECTS_SIZE || ((header >> 2) & 3) != NETWORK_RULES_MESSAGE_TYPE_DATA ||
 		message[2] != NETWORK_RULES_SHIELD_EFFECTS_KIND || message[3] != 1)
 	{
@@ -297,9 +948,75 @@ int network_rules_shield_effects_read(uint8_t const *message, int size, int from
 	}
 	if (maximum > NETWORK_RULES_SHIELD_EFFECTS_LIMIT)
 		maximum = NETWORK_RULES_SHIELD_EFFECTS_LIMIT;
-	if (get16(message + 8) > (unsigned)maximum || get16(message + 10) != 0)
+	if (content_u16le(message + 8) > (unsigned)maximum || content_u16le(message + 10) != 0)
 		return 0;
-	*effects = (int)get16(message + 8);
+	*effects = (int)content_u16le(message + 8);
+	return 1;
+}
+
+void network_rules_shield_look_write(uint8_t *message, int allowed, int32_t game_time)
+{
+	put16(message, (NETWORK_RULES_SHIELD_LOOK_SIZE << 4) | (NETWORK_RULES_MESSAGE_TYPE_DATA << 2));
+	message[2] = NETWORK_RULES_SHIELD_LOOK_KIND;
+	message[3] = 1;
+	put32(message + 4, (uint32_t)game_time);
+	/* (the epoch: the sender's header fills it) */
+	put32(message + NETWORK_RULES_EPOCH_OFFSET, 0);
+	put16(message + NETWORK_RULES_HEADER_SIZE, allowed ? 1u : 0u);
+	put16(message + NETWORK_RULES_HEADER_SIZE + 2, 0);
+}
+
+int network_rules_shield_look_read(uint8_t const *message, int size, int from_datagram, int *allowed)
+{
+	unsigned header;
+
+	if (from_datagram || size != NETWORK_RULES_SHIELD_LOOK_SIZE)
+		return 0;
+	header = content_u16le(message);
+	if ((header >> 4) != NETWORK_RULES_SHIELD_LOOK_SIZE || ((header >> 2) & 3) != NETWORK_RULES_MESSAGE_TYPE_DATA ||
+		message[2] != NETWORK_RULES_SHIELD_LOOK_KIND || message[3] != 1)
+	{
+		return 0;
+	}
+	if (content_u16le(message + NETWORK_RULES_HEADER_SIZE) > 1 ||
+		content_u16le(message + NETWORK_RULES_HEADER_SIZE + 2) != 0)
+	{
+		return 0;
+	}
+	*allowed = (int)content_u16le(message + NETWORK_RULES_HEADER_SIZE);
+	return 1;
+}
+
+void network_rules_kill_feed_write(uint8_t *message, int allowed, int32_t game_time)
+{
+	put16(message, (NETWORK_RULES_KILL_FEED_SIZE << 4) | (NETWORK_RULES_MESSAGE_TYPE_DATA << 2));
+	message[2] = NETWORK_RULES_KILL_FEED_KIND;
+	message[3] = 1;
+	put32(message + 4, (uint32_t)game_time);
+	/* (the epoch: the sender's header fills it) */
+	put32(message + NETWORK_RULES_EPOCH_OFFSET, 0);
+	put16(message + NETWORK_RULES_HEADER_SIZE, allowed ? 1u : 0u);
+	put16(message + NETWORK_RULES_HEADER_SIZE + 2, 0);
+}
+
+int network_rules_kill_feed_read(uint8_t const *message, int size, int from_datagram, int *allowed)
+{
+	unsigned header;
+
+	if (from_datagram || size != NETWORK_RULES_KILL_FEED_SIZE)
+		return 0;
+	header = content_u16le(message);
+	if ((header >> 4) != NETWORK_RULES_KILL_FEED_SIZE || ((header >> 2) & 3) != NETWORK_RULES_MESSAGE_TYPE_DATA ||
+		message[2] != NETWORK_RULES_KILL_FEED_KIND || message[3] != 1)
+	{
+		return 0;
+	}
+	if (content_u16le(message + NETWORK_RULES_HEADER_SIZE) > 1 ||
+		content_u16le(message + NETWORK_RULES_HEADER_SIZE + 2) != 0)
+	{
+		return 0;
+	}
+	*allowed = (int)content_u16le(message + NETWORK_RULES_HEADER_SIZE);
 	return 1;
 }
 
@@ -367,12 +1084,6 @@ int network_rules_host_static_damage_reported(unsigned announce, unsigned delta_
 	return announce < NETWORK_RULES_STATIC_SHIELDS_VERSION;
 }
 
-void network_rules_settings_extended_copy(uint8_t const *record, uint8_t const *extended, int offset, int length,
-	uint8_t *out)
-{
-	network_rules_settings_layout_copy(record, extended, NETWORK_RULES_OPTIONS_EXTENDED_SIZE, offset, length, out);
-}
-
 void network_rules_settings_layout_copy(uint8_t const *record, uint8_t const *extended, int options_size,
 	int offset, int length, uint8_t *out)
 {
@@ -428,6 +1139,9 @@ void network_rules_settings_record_copy(uint8_t const *record, int options_size,
 			out[index] = 0;
 		else if (at < options + options_size + 4)
 			out[index] = record[at - options_size + NETWORK_RULES_OPTIONS_EXTENDED_SIZE];
+		/* (then the MCC digests, 42's, after the local data as in this build's) */
+		else if (at - options_size + NETWORK_RULES_OPTIONS_EXTENDED_SIZE < NETWORK_RULES_SETTINGS_MCC_SIZE)
+			out[index] = record[at - options_size + NETWORK_RULES_OPTIONS_EXTENDED_SIZE];
 		else
 			out[index] = 0;
 	}
@@ -473,6 +1187,7 @@ void network_rules_layout_built_in(unsigned version, struct network_rules_layout
 	memset(layout, 0, sizeof(*layout));
 	layout->version = version;
 	layout->shield_effects_maximum = NETWORK_RULES_SHIELD_EFFECTS_MAXIMUM;
+	layout->join_request_version_at = -1;
 	if (version == NETWORK_RULES_VERSION_UNKNOWN)
 	{
 		/* (either record; 36's message) */
@@ -500,6 +1215,21 @@ void network_rules_layout_built_in(unsigned version, struct network_rules_layout
 		layout_drop(layout, NETWORK_RULES_MAP_VOTE_STATUS_KIND);
 		layout_drop(layout, NETWORK_RULES_MAP_VOTE_CHOICE_KIND);
 	}
+	/* (42: the MCC digests after the local data, the join request's version,
+	the checkpoint boundary and MCC's messages. This fork's game plays 42 and 43 natively, OpenCE's way:
+	none of ChupathingyCE's header, epoch, unit part or ejection facts, which
+	its 41 game takes for them, and the version word a field of the request) */
+	if (rules >= NETWORK_RULES_MCC_VERSION)
+	{
+		unsigned kind;
+
+		layout->settings_size = NETWORK_RULES_SETTINGS_MCC_SIZE;
+		layout->join_request_extra = NETWORK_RULES_JOIN_REQUEST_EXTRA + NETWORK_RULES_JOIN_REQUEST_VERSION_SIZE;
+		for (kind = NETWORK_RULES_CHECKPOINT_KIND; kind <= NETWORK_RULES_MCC_LAST_KIND; kind++)
+			layout_drop(layout, kind);
+	}
+	if (rules >= NETWORK_RULES_RIDING_VERSION)
+		layout_drop(layout, NETWORK_RULES_RIDING_MAP_KIND);
 }
 
 int network_rules_join_request_extra(unsigned version)
@@ -510,6 +1240,16 @@ int network_rules_join_request_extra(unsigned version)
 		return 0;
 	network_rules_layout(version, &layout);
 	return layout.join_request_extra;
+}
+
+int network_rules_join_request_tail_size(unsigned version, int native)
+{
+	/* (fs.00253: the dedicated server, which joins its own game through
+	127.0.0.1, was sent a request cut to 0x70 bytes and refused itself as
+	version 0; tools/test_join_request_version.py) */
+	if (version == NETWORK_RULES_VERSION_UNKNOWN)
+		return 0;
+	return network_rules_join_request_extra(version) - native;
 }
 
 void network_rules_layout_apply(struct network_rules_layout *layout, struct delta_layout_fact const *facts,
@@ -573,6 +1313,74 @@ void network_rules_layout_apply(struct network_rules_layout *layout, struct delt
 				fact->join_request_extra <= NETWORK_RULES_JOIN_REQUEST_EXTRA_LIMIT)
 			{
 				layout->join_request_extra = fact->join_request_extra;
+				/* (a version word no longer within it is gone) */
+				if (layout->join_request_version_at + 2 > layout->join_request_extra)
+					layout->join_request_version_at = -1;
+				layout->learned++;
+			}
+			else
+				layout->refused++;
+		}
+		if (fact->join_request_version_said)
+		{
+			/* (the version word within the request's bytes past 0x70) */
+			if ((int)fact->join_request_version_at + 2 <= layout->join_request_extra)
+			{
+				layout->join_request_version_at = fact->join_request_version_at;
+				layout->learned++;
+			}
+			else
+				layout->refused++;
+		}
+		if (fact->header_extra)
+		{
+			/* (never fewer than an epoch has, once there is one) */
+			if (fact->header_extra <= NETWORK_RULES_HEADER_EXTRA_LIMIT &&
+				!(layout->epoch_kind && fact->header_extra < NETWORK_RULES_EPOCH_SIZE))
+			{
+				layout->header_extra = fact->header_extra;
+				layout->learned++;
+			}
+			else
+				layout->refused++;
+		}
+		if (fact->epoch_kind)
+		{
+			/* (the epoch is the header's first 4 further bytes; its
+			boundary's kind one this build does not know) */
+			if (layout->header_extra >= NETWORK_RULES_EPOCH_SIZE && fact->epoch_kind >= NETWORK_RULES_EPOCH_KIND_FIRST &&
+				fact->epoch_kind <= 255)
+			{
+				layout->epoch_kind = fact->epoch_kind;
+				layout->learned++;
+			}
+			else
+				layout->refused++;
+		}
+		{
+			int bit;
+
+			for (bit = 0; bit < 8; bit++)
+			{
+				if (!fact->unit_part_size[bit] && !fact->unit_part_at[bit])
+					continue;
+				if (!(NETWORK_RULES_UNIT_PARTS_BUILT_IN & (1u << bit)) && fact->unit_part_size[bit] &&
+					fact->unit_part_size[bit] <= NETWORK_RULES_UNIT_PART_LIMIT &&
+					(fact->unit_part_at[bit] == DELTA_LAYOUT_PART_AFTER_UP || fact->unit_part_at[bit] == DELTA_LAYOUT_PART_LAST))
+				{
+					layout->unit_part_size[bit] = fact->unit_part_size[bit];
+					layout->unit_part_at[bit] = fact->unit_part_at[bit];
+					layout->learned++;
+				}
+				else
+					layout->refused++;
+			}
+		}
+		if (fact->rider_ejection_up)
+		{
+			if (fact->rider_ejection_up <= NETWORK_RULES_RIDER_EJECTION_LIMIT)
+			{
+				layout->rider_ejection_up = fact->rider_ejection_up;
 				layout->learned++;
 			}
 			else
@@ -595,6 +1403,38 @@ void network_rules_set_layout_source(int (*source)(struct delta_layout_fact *fac
 	network_rules_layout_source = source;
 }
 
+/* port (this fork): a layout of 42 or later without chupa-43a's facts.
+ChupathingyCE's table says them of OpenCE's 42 to 44 for ChupathingyCE's
+game, whose own is 41's: the join request's version word, the header's 4
+further bytes with the checkpoint epoch and its boundary (96), the unit
+state's pose and deck parts, the riders' ejection. This fork's game is
+OpenCE's own from 42 on (it follows OpenCE's newest number), so it has all
+of them already: its 12-byte header carries the epoch, its join request the
+word, its unit states the parts. Taken again from a table's row of 44, they
+widened every header by 4 more bytes: a client of an OpenCE host of 44 read
+every message 4 bytes off (a kind 0, nothing more applied, its player never
+spawned: "Waiting for space to clear"), and an OpenCE client of this fork's
+host the same. Its built-in 42 and 43 have none (network_rules_layout_built_in);
+so has every later version. A table's record and join request sizes, shield
+effects and dropped kinds still apply. */
+static void network_rules_layout_native(struct network_rules_layout *layout)
+{
+	int bit;
+
+	layout->join_request_version_at = -1;
+	layout->header_extra = 0;
+	layout->epoch_kind = 0;
+	for (bit = 0; bit < 8; bit++)
+	{
+		if (!(NETWORK_RULES_UNIT_PARTS_BUILT_IN & (1u << bit)))
+		{
+			layout->unit_part_size[bit] = 0;
+			layout->unit_part_at[bit] = 0;
+		}
+	}
+	layout->rider_ejection_up = 0;
+}
+
 void network_rules_layout(unsigned version, struct network_rules_layout *layout)
 {
 	network_rules_layout_built_in(version, layout);
@@ -607,6 +1447,8 @@ void network_rules_layout(unsigned version, struct network_rules_layout *layout)
 		network_rules_layout_apply(layout, facts, count < 0 ? 0 : count > DELTA_LAYOUT_FACTS ? DELTA_LAYOUT_FACTS :
 			count);
 	}
+	if (version != NETWORK_RULES_VERSION_UNKNOWN && version >= NETWORK_RULES_MCC_VERSION)
+		network_rules_layout_native(layout);
 }
 
 unsigned network_rules_layout_newest(void)
@@ -642,4 +1484,741 @@ int network_rules_settings_options_size(unsigned version, unsigned total_size)
 		return layout.options_size;
 	return total_size == NETWORK_RULES_SETTINGS_EXTENDED_SIZE ? NETWORK_RULES_OPTIONS_EXTENDED_SIZE :
 		NETWORK_RULES_OPTIONS_SIZE;
+}
+
+/* (network_rules.h, "other projects' hosts") */
+static const struct network_rules_fork network_rules_forks[NUMBER_OF_NETWORK_RULES_FORKS] =
+{
+	{
+		"Content Evolved",
+		0xFF00, 0xFF00, 24,
+		44, 0x58,
+		160, 167,
+		{ { 6, "Firefight", 0 }, { 0, NULL, 0 } },
+		{ { 0x40, "Tag Injector profiles", 1 }, { 0x20, "randomizer", 0 }, { 0x08, "skulls", 1 },
+			{ 0x10, "skulls", 1 }, { 0, NULL, 0 } },
+		0x2B,
+		{ { 1, "Floodfection", 0 }, { 2, "Tag Gun Game", 0 }, { 0, NULL, 0 } },
+		"modded games"
+	}
+};
+
+struct network_rules_fork const *network_rules_fork_get(int fork)
+{
+	return fork >= 0 && fork < NUMBER_OF_NETWORK_RULES_FORKS ? &network_rules_forks[fork] : NULL;
+}
+
+char const *network_rules_fork_name(int fork)
+{
+	struct network_rules_fork const *row = network_rules_fork_get(fork);
+
+	return row ? row->name : "";
+}
+
+int network_rules_fork_advertised(uint8_t const *reserved, int size, unsigned *base_version)
+{
+	int fork;
+
+	if (!reserved || size < 2)
+		return NETWORK_RULES_FORK_NONE;
+	for (fork = 0; fork < NUMBER_OF_NETWORK_RULES_FORKS; fork++)
+	{
+		struct network_rules_fork const *row = &network_rules_forks[fork];
+
+		if ((content_u16le(reserved) & row->modded_mask) == row->modded_mark)
+		{
+			if (base_version)
+				*base_version = row->base_version_at + 2 <= size ? content_u16le(reserved + row->base_version_at) : 0;
+			return fork;
+		}
+	}
+	return NETWORK_RULES_FORK_NONE;
+}
+
+int network_rules_fork_settings(unsigned version, unsigned total_size)
+{
+	struct network_rules_layout layout;
+	int fork;
+
+	if (version == NETWORK_RULES_VERSION_UNKNOWN)
+		return NETWORK_RULES_FORK_NONE;
+	network_rules_layout(version, &layout);
+	if (!layout.settings_size || total_size == (unsigned)layout.settings_size)
+		return NETWORK_RULES_FORK_NONE;
+	for (fork = 0; fork < NUMBER_OF_NETWORK_RULES_FORKS; fork++)
+	{
+		struct network_rules_fork const *row = &network_rules_forks[fork];
+		/* (its options grow in front of the local data, the record with them) */
+		int size = layout.settings_size + row->options_size - layout.options_size;
+
+		if (version == row->version && row->options_size > layout.options_size &&
+			size <= NETWORK_RULES_SETTINGS_MAXIMUM && total_size == (unsigned)size)
+		{
+			return fork;
+		}
+	}
+	return NETWORK_RULES_FORK_NONE;
+}
+
+int network_rules_fork_options_size(int fork)
+{
+	struct network_rules_fork const *row = network_rules_fork_get(fork);
+
+	return row ? row->options_size : 0;
+}
+
+int network_rules_fork_option_at(int fork)
+{
+	struct network_rules_fork const *row = network_rules_fork_get(fork);
+
+	return row && row->option_values[0].name ? row->option_at : -1;
+}
+
+int network_rules_fork_drops(int fork, unsigned kind)
+{
+	struct network_rules_fork const *row = network_rules_fork_get(fork);
+
+	return row && kind >= row->dropped_first && kind <= row->dropped_last;
+}
+
+/* text + what, no further than size bytes (ended) */
+static void fork_append(char *text, int size, int *length, char const *what)
+{
+	while (*what && *length < size - 1)
+		text[(*length)++] = *what++;
+	text[*length] = 0;
+}
+
+char const *network_rules_fork_refusal(int fork, long engine, int modded, unsigned flags, int option_value,
+	char *text, int size)
+{
+	struct network_rules_fork const *row = network_rules_fork_get(fork);
+	struct network_rules_fork_mark const *found = NULL;
+	char const *name = NULL;
+	int plural = 1;
+	int length = 0;
+	int index;
+
+	if (!row || !text || size <= 0)
+		return NULL;
+	for (index = 0; !found && index < (int)(sizeof(row->engines) / sizeof(row->engines[0])) && row->engines[index].name;
+		index++)
+	{
+		if (engine >= 0 && (unsigned long)engine == row->engines[index].value)
+			found = &row->engines[index];
+	}
+	for (index = 0; !found && modded && index < (int)(sizeof(row->flags) / sizeof(row->flags[0])) &&
+		row->flags[index].name; index++)
+	{
+		if (flags & row->flags[index].value)
+			found = &row->flags[index];
+	}
+	for (index = 0; !found && option_value > 0 &&
+		index < (int)(sizeof(row->option_values) / sizeof(row->option_values[0])) && row->option_values[index].name;
+		index++)
+	{
+		if ((unsigned)option_value == row->option_values[index].value)
+			found = &row->option_values[index];
+	}
+	if (found)
+	{
+		name = found->name;
+		plural = found->plural;
+	}
+	else if (modded)
+		name = row->modded_name;
+	else
+		return NULL;
+	text[0] = 0;
+	fork_append(text, size, &length, row->name);
+	fork_append(text, size, &length, "'s ");
+	fork_append(text, size, &length, name);
+	fork_append(text, size, &length, plural ? " aren't playable here yet." : " isn't playable here yet.");
+	return text;
+}
+
+void network_rules_lobby_budget_reset(struct network_rules_lobby_budget *budget)
+{
+	memset(budget, 0, sizeof(*budget));
+}
+
+int network_rules_lobby_budget_take(struct network_rules_lobby_budget *budget, uint32_t now)
+{
+	const uint32_t full = NETWORK_RULES_LOBBY_BURST * 1000u;
+
+	if (!budget->started)
+	{
+		budget->started = 1;
+		budget->tokens = full;
+	}
+	else
+	{
+		/* (the time since, wrapping; a clock that went back adds none) */
+		uint32_t elapsed = now - budget->time;
+
+		if (elapsed > 0x7FFFFFFFu)
+			elapsed = 0;
+		/* (elapsed milliseconds at NETWORK_RULES_LOBBY_PER_SECOND a second
+		are that many thousandths each) */
+		if (elapsed >= full / NETWORK_RULES_LOBBY_PER_SECOND)
+			budget->tokens = full;
+		else
+		{
+			budget->tokens += elapsed * NETWORK_RULES_LOBBY_PER_SECOND;
+			if (budget->tokens > full)
+				budget->tokens = full;
+		}
+	}
+	budget->time = now;
+	if (budget->tokens < 1000u)
+		return 0;
+	budget->tokens -= 1000u;
+	return 1;
+}
+
+int network_rules_ready_budget_take(struct network_rules_lobby_budget *budget, uint32_t now)
+{
+	const uint32_t full = NETWORK_RULES_READY_BURST * 1000u;
+
+	if (!budget->started)
+	{
+		budget->started = 1;
+		budget->tokens = full;
+	}
+	else
+	{
+		/* (the time since, wrapping; a clock that went back adds none) */
+		uint32_t elapsed = now - budget->time;
+
+		if (elapsed > 0x7FFFFFFFu)
+			elapsed = 0;
+		if (elapsed >= full / NETWORK_RULES_READY_PER_SECOND)
+			budget->tokens = full;
+		else
+		{
+			budget->tokens += elapsed * NETWORK_RULES_READY_PER_SECOND;
+			if (budget->tokens > full)
+				budget->tokens = full;
+		}
+	}
+	budget->time = now;
+	if (budget->tokens < 1000u)
+		return 0;
+	budget->tokens -= 1000u;
+	return 1;
+}
+
+int network_rules_address_is_local(uint32_t address)
+{
+	return address == 0 ||
+		(address & 0xFF000000u) == 0x7F000000u ||
+		(address & 0xFF000000u) == 0x0A000000u ||
+		(address & 0xFFF00000u) == 0xAC100000u ||
+		(address & 0xFFFF0000u) == 0xC0A80000u ||
+		(address & 0xFFFF0000u) == 0xA9FE0000u;
+}
+
+int network_rules_address_full(uint32_t address, uint32_t const *others, int count, long maximum)
+{
+	int index;
+	long same = 0;
+
+	if (maximum <= 0 || network_rules_address_is_local(address))
+		return 0;
+	for (index = 0; index < count; index++)
+	{
+		if (others[index] == address)
+			same++;
+	}
+	return same >= maximum;
+}
+
+int network_rules_address_joins_as_lan(uint32_t address)
+{
+	return network_rules_address_is_local(address) || (address & 0xFFC00000u) == 0x64400000u;
+}
+
+int network_rules_join_password_refused(uint32_t address, int has_password)
+{
+	return has_password && !network_rules_address_joins_as_lan(address);
+}
+
+int network_rules_search_answered(uint32_t address, int direct_ip_host, uint32_t now,
+	struct network_rules_search_budget *budget)
+{
+	const uint32_t full = NETWORK_RULES_SEARCH_BURST * 1000u;
+
+	if (network_rules_address_joins_as_lan(address))
+		return 1;
+	/* (the internet's: multicast, the reserved range and broadcast never) */
+	if (!direct_ip_host || address >= 0xE0000000u)
+		return 0;
+	if (!budget->started)
+	{
+		budget->started = 1;
+		budget->tokens = full;
+	}
+	else
+	{
+		/* (the time since, wrapping; a clock that went back adds none) */
+		uint32_t elapsed = now - budget->time;
+
+		if (elapsed > 0x7FFFFFFFu)
+			elapsed = 0;
+		if (elapsed >= full / NETWORK_RULES_SEARCH_PER_SECOND)
+			budget->tokens = full;
+		else
+		{
+			budget->tokens += elapsed * NETWORK_RULES_SEARCH_PER_SECOND;
+			if (budget->tokens > full)
+				budget->tokens = full;
+		}
+	}
+	budget->time = now;
+	if (budget->tokens < 1000u)
+		return 0;
+	budget->tokens -= 1000u;
+	return 1;
+}
+
+/* ---------- chupa-43a's facts */
+
+static void rules_put_word(uint8_t *bytes, unsigned value)
+{
+	bytes[0] = (uint8_t)value;
+	bytes[1] = (uint8_t)(value >> 8);
+}
+
+/* (the join request's version word: the packet codec's order, big-endian) */
+static void rules_put_codec_word(uint8_t *bytes, unsigned value)
+{
+	bytes[0] = (uint8_t)(value >> 8);
+	bytes[1] = (uint8_t)value;
+}
+
+static void rules_put_long(uint8_t *bytes, uint32_t value)
+{
+	bytes[0] = (uint8_t)value;
+	bytes[1] = (uint8_t)(value >> 8);
+	bytes[2] = (uint8_t)(value >> 16);
+	bytes[3] = (uint8_t)(value >> 24);
+}
+
+/* the message header's size (in this machine's order, as the transport
+gives it) set */
+static void rules_header_size(uint8_t *message, int size)
+{
+	uint16_t header;
+
+	memcpy(&header, message, sizeof(header));
+	header = (uint16_t)((header & 0xF) | ((unsigned)size << 4));
+	memcpy(message, &header, sizeof(header));
+}
+
+int network_rules_join_request_tail(unsigned version, uint8_t *tail, int room)
+{
+	return network_rules_join_request_tail_word(version, version, tail, room);
+}
+
+int network_rules_join_request_tail_word(unsigned version, unsigned word, uint8_t *tail, int room)
+{
+	struct network_rules_layout layout;
+
+	if (version == NETWORK_RULES_VERSION_UNKNOWN)
+		return 0;
+	network_rules_layout(version, &layout);
+	if (layout.join_request_extra > room)
+		return -1;
+	memset(tail, 0, (size_t)layout.join_request_extra);
+	if (layout.join_request_version_at >= 0 && layout.join_request_version_at + 2 <= layout.join_request_extra)
+		rules_put_codec_word(tail + layout.join_request_version_at, word);
+	return layout.join_request_extra;
+}
+
+int network_rules_snapshot_due(int never_sent, int again_due, int players_changed, uint32_t sent_epoch,
+	uint32_t epoch)
+{
+	return never_sent || again_due || players_changed || sent_epoch != epoch;
+}
+
+int network_rules_client_keeps_object(int revives, int unit, int dead_here, int dead_on_host)
+{
+	return !(revives && unit && dead_here && !dead_on_host);
+}
+
+int network_rules_host_takes(uint32_t epoch, uint32_t host_epoch, int kind, int size, int count, int from_stream,
+	int in_batch)
+{
+	if (epoch == host_epoch && host_epoch)
+		return 1;
+	return kind == NETWORK_RULES_CLIENT_READY_KIND && size == NETWORK_RULES_HEADER_SIZE && count >= 0 && count <= 1 &&
+		from_stream && !in_batch;
+}
+
+int network_rules_client_held_back(int epoch_layout, int client, int synchronized, int kind)
+{
+	return epoch_layout && client && !synchronized && kind != NETWORK_RULES_CLIENT_READY_KIND;
+}
+
+int network_rules_client_takes_unsynchronized(int kind, int from_stream, int in_batch)
+{
+	return kind == NETWORK_RULES_OBJECT_CHANGES_KIND || kind == NETWORK_RULES_OBJECTS_SYNCHRONIZED_KIND ||
+		(kind == NETWORK_RULES_INVENTORIES_KIND && from_stream && !in_batch);
+}
+
+int network_rules_reliable_split(int size, int count, int entry_size, int extra, int maximum)
+{
+	if (size + extra <= maximum)
+		return 0;
+	if (entry_size <= 0 || count < 2 || size - NETWORK_RULES_HEADER_SIZE != count * entry_size ||
+		NETWORK_RULES_HEADER_SIZE + (count - count / 2) * entry_size + extra > maximum)
+	{
+		return -1;
+	}
+	return count / 2;
+}
+
+int network_rules_unit_state_length(struct network_rules_layout const *layout, uint8_t const *record, int size,
+	int powerups)
+{
+	/* (network_distributed.c's bits: flags alive 0, placed 1, predicted 7;
+	parts riding 0, up 1, damage 2, powerups 3, camouflage 4, killer 5) */
+	int length = 3, alive, placed, after_up, last;
+	unsigned parts;
+
+	if (size < 3)
+		return 0;
+	alive = record[1] & 1;
+	placed = (record[1] >> 1) & 1;
+	parts = record[2];
+	after_up = network_rules_unit_part_bytes(layout, parts, DELTA_LAYOUT_PART_AFTER_UP, alive, placed);
+	last = network_rules_unit_part_bytes(layout, parts, DELTA_LAYOUT_PART_LAST, alive, placed);
+	if (after_up < 0 || last < 0)
+		return 0;
+	if (alive)
+	{
+		length += 4;
+		if (parts & 1)
+			length += 4 + 2;
+		if (placed)
+			length += 12 + 6 + 6 + ((parts & 2) ? 6 : 0) + after_up;
+		if (record[1] & 0x80)
+			length += 2;
+		length += 2 + 2;
+		if (parts & 4)
+			length += 8;
+		if (parts & 8)
+			length += 2 * powerups;
+		if (parts & 16)
+			length += 2;
+		length += last;
+	}
+	else if (parts & 32)
+		length += 1;
+	return length <= size ? length : 0;
+}
+
+int network_rules_revert_boundary_to(int client, int local, int ready)
+{
+	return client && !local && ready;
+}
+
+unsigned network_rules_client_settings_version(unsigned joined, int hosting, unsigned announce)
+{
+	return hosting ? announce : joined;
+}
+
+int network_rules_lobby_needs_both_teams(int teams, int start_alone, long player_count)
+{
+	return teams && (!start_alone || player_count > 1);
+}
+
+unsigned network_rules_join_retry_version(unsigned joined, int hosting, unsigned long waited)
+{
+	struct network_rules_layout layout;
+	unsigned newest;
+
+	if (joined != NETWORK_RULES_VERSION_UNKNOWN || hosting || waited < NETWORK_RULES_JOIN_RETRY_MS)
+		return 0;
+	newest = network_rules_layout_newest();
+	network_rules_layout(newest, &layout);
+	return layout.join_request_version_at >= 0 ? newest : 0;
+}
+
+int network_rules_join_request_word(unsigned version, uint8_t const *tail, int tail_size)
+{
+	struct network_rules_layout layout;
+
+	if (version == NETWORK_RULES_VERSION_UNKNOWN || !tail)
+		return -1;
+	network_rules_layout(version, &layout);
+	if (layout.join_request_version_at < 0 || tail_size != layout.join_request_extra ||
+		layout.join_request_version_at + 2 > tail_size)
+	{
+		return -1;
+	}
+	return (int)content_u16be(tail + layout.join_request_version_at);
+}
+
+int network_rules_join_request_refused(unsigned version, uint8_t const *tail, int tail_size)
+{
+	struct network_rules_layout layout;
+
+	if (version == NETWORK_RULES_VERSION_UNKNOWN)
+		return 0;
+	network_rules_layout(version, &layout);
+	if (!tail)
+		tail_size = 0;
+	if (layout.join_request_version_at < 0)
+		return 0;
+	if (tail_size != layout.join_request_extra || layout.join_request_version_at + 2 > tail_size)
+		return 1;
+	return content_u16be(tail + layout.join_request_version_at) != version;
+}
+
+int network_rules_header_expand(uint8_t const *message, int size, uint8_t *out, int room, int extra, int has_epoch,
+	uint32_t epoch)
+{
+	int in = NETWORK_RULES_HEADER_SIZE, at;
+
+	if (size < NETWORK_RULES_HEADER_SIZE || extra < 0 || extra > NETWORK_RULES_HEADER_EXTRA_LIMIT ||
+		size + extra > room || (has_epoch && extra < NETWORK_RULES_EPOCH_SIZE))
+	{
+		return 0;
+	}
+	memcpy(out, message, NETWORK_RULES_HEADER_SIZE);
+	memset(out + NETWORK_RULES_HEADER_SIZE, 0, (size_t)extra);
+	if (has_epoch)
+		rules_put_long(out + NETWORK_RULES_HEADER_SIZE, epoch);
+	at = NETWORK_RULES_HEADER_SIZE + extra;
+	if (message[2] != NETWORK_RULES_BATCH_KIND)
+	{
+		memcpy(out + at, message + in, (size_t)(size - in));
+		at += size - in;
+	}
+	else
+	{
+		/* (each message: its size word, then its header past the message
+		header (6 bytes), the further bytes, its entries) */
+		while (in < size)
+		{
+			unsigned length;
+
+			if (size - in < 2)
+				return 0;
+			length = content_u16le(message + in);
+			if (length < NETWORK_RULES_HEADER_SIZE - 2 || (int)length > size - in - 2 ||
+				at + 2 + (int)length + extra > room)
+			{
+				return 0;
+			}
+			rules_put_word(out + at, length + (unsigned)extra);
+			memcpy(out + at + 2, message + in + 2, NETWORK_RULES_HEADER_SIZE - 2);
+			memset(out + at + NETWORK_RULES_HEADER_SIZE, 0, (size_t)extra);
+			if (has_epoch)
+				rules_put_long(out + at + NETWORK_RULES_HEADER_SIZE, epoch);
+			memcpy(out + at + NETWORK_RULES_HEADER_SIZE + extra, message + in + NETWORK_RULES_HEADER_SIZE,
+				length - (NETWORK_RULES_HEADER_SIZE - 2));
+			at += 2 + (int)length + extra;
+			in += 2 + (int)length;
+		}
+	}
+	if (at > 0xFFF)
+		return 0;
+	rules_header_size(out, at);
+	return at;
+}
+
+int network_rules_header_strip(uint8_t const *message, int size, uint8_t *out, int extra, int has_epoch, uint32_t want,
+	int keep_kind, uint32_t *epoch)
+{
+	int in, at = NETWORK_RULES_HEADER_SIZE;
+
+	*epoch = 0;
+	if (size < NETWORK_RULES_HEADER_SIZE + extra || (has_epoch && extra < NETWORK_RULES_EPOCH_SIZE))
+		return 0;
+	if (has_epoch)
+		*epoch = content_u32le(message + NETWORK_RULES_HEADER_SIZE);
+	memcpy(out, message, NETWORK_RULES_HEADER_SIZE);
+	in = NETWORK_RULES_HEADER_SIZE + extra;
+	if (message[2] != NETWORK_RULES_BATCH_KIND)
+	{
+		memcpy(out + at, message + in, (size_t)(size - in));
+		at += size - in;
+	}
+	else
+	{
+		while (in < size)
+		{
+			unsigned length;
+			uint32_t inner = 0;
+
+			/* (reading stops at a size word past the end, or shorter than a
+			message's header: the messages before it are kept) */
+			if (size - in < 2)
+				break;
+			length = content_u16le(message + in);
+			if ((int)length < NETWORK_RULES_HEADER_SIZE - 2 + extra || (int)length > size - in - 2)
+				break;
+			if (has_epoch)
+				inner = content_u32le(message + in + NETWORK_RULES_HEADER_SIZE);
+			if (!has_epoch || inner == want || (keep_kind && message[in + 2] == keep_kind))
+			{
+				rules_put_word(out + at, length - (unsigned)extra);
+				memcpy(out + at + 2, message + in + 2, NETWORK_RULES_HEADER_SIZE - 2);
+				memcpy(out + at + NETWORK_RULES_HEADER_SIZE, message + in + NETWORK_RULES_HEADER_SIZE + extra,
+					length - (unsigned)extra - (NETWORK_RULES_HEADER_SIZE - 2));
+				at += 2 + (int)length - extra;
+			}
+			in += 2 + (int)length;
+		}
+	}
+	rules_header_size(out, at);
+	return at;
+}
+
+int network_rules_epoch_newer(uint32_t epoch, uint32_t current)
+{
+	return (int32_t)(epoch - current) > 0;
+}
+
+uint32_t network_rules_epoch_next(uint32_t current)
+{
+	return current + 1 ? current + 1 : 1;
+}
+
+int network_rules_boundary_taken(int size, int count, int from_stream, int in_batch, uint32_t epoch,
+	uint32_t current)
+{
+	return size == NETWORK_RULES_HEADER_SIZE && count == 0 && from_stream && !in_batch && epoch &&
+		network_rules_epoch_newer(epoch, current);
+}
+
+int network_rules_unit_part_bytes(struct network_rules_layout const *layout, unsigned parts, int where, int alive,
+	int placed)
+{
+	int bit, bytes = 0;
+
+	for (bit = 0; bit < 8; bit++)
+	{
+		if (!(parts & (1u << bit)) || (NETWORK_RULES_UNIT_PARTS_BUILT_IN & (1u << bit)))
+			continue;
+		if (!layout->unit_part_size[bit])
+			return -1;
+		if (layout->unit_part_at[bit] != where)
+			continue;
+		if (!alive || (where == DELTA_LAYOUT_PART_AFTER_UP && !placed))
+			return -1;
+		bytes += layout->unit_part_size[bit];
+	}
+	return bytes;
+}
+
+float network_rules_rider_ejection_up(struct network_rules_layout const *layout)
+{
+	return (float)layout->rider_ejection_up / 1000.0f;
+}
+
+void network_rules_guest_name(uint16_t *name, int size, int guest)
+{
+	int length = 0, room;
+
+	if (!name || guest < 1 || guest > 9 || size < 5)
+		return;
+	while (length < size - 1 && name[length])
+		length++;
+	/* (" [n]": four letters, then the 0) */
+	room = size - 1 - 4;
+	if (length > room)
+		length = room;
+	while (length > 0 && name[length - 1] == ' ')
+		length--;
+	name[length++] = ' ';
+	name[length++] = '[';
+	name[length++] = (uint16_t)('0' + guest);
+	name[length++] = ']';
+	name[length] = 0;
+}
+
+int network_rules_loaded_machine_timed_out(uint32_t silence, uint32_t since_loaded, uint32_t timeout, uint32_t grace)
+{
+	if (since_loaded < grace && grace > timeout)
+		return silence > grace;
+	return silence > timeout;
+}
+
+int network_rules_first_frames_timed_out(uint32_t silence, uint32_t since_loaded, int first_frames_over,
+	uint32_t timeout, uint32_t grace, uint32_t limit, uint32_t window)
+{
+	if (!first_frames_over && since_loaded < window && limit > grace)
+		return silence > limit;
+	return network_rules_loaded_machine_timed_out(silence, since_loaded, timeout, grace);
+}
+
+/* the error each slower schedule adds to a copy, against sending it every
+tick (world units, 95 times in 100). Players: every copy of every other
+player on three clients, each tick, at that period alone, 16 players at a
+150 ms round trip and 3% loss, the more of Blood Gulch's and Chill Out's.
+Objects: the dropped
+weapons' copies where each state came (the most the error gets between
+them), which grew by about 0.043 a tick of the period (NETCODE.md, "The
+schedule"). */
+struct network_rules_period_cost
+{
+	int period;
+	float added_error;
+};
+
+static const struct network_rules_period_cost network_rules_player_costs[] =
+{
+	{ 2, 0.010f }, { 3, 0.012f }, { 4, 0.030f }, { 6, 0.073f }, { 8, 0.111f },
+};
+
+static const struct network_rules_period_cost network_rules_object_costs[] =
+{
+	{ 2, 0.043f }, { 3, 0.086f }, { 4, 0.129f }, { 6, 0.215f }, { 8, 0.301f },
+};
+
+/* (the error seen: added_error over the distance, in radians, times the
+pixels a radian takes; compared squared) */
+static int network_rules_period(struct network_rules_period_cost const *costs, size_t count, float distance_squared,
+	float magnification)
+{
+	int period = 1;
+	size_t index;
+
+	if (!(magnification >= 1.0f))
+		magnification = 1.0f;
+	for (index = 0; index < count; index++)
+	{
+		float seen = costs[index].added_error * NETWORK_RULES_VIEW_PIXELS_PER_RADIAN * magnification;
+
+		if (!(seen * seen <= NETWORK_RULES_SCHEDULE_PIXELS * NETWORK_RULES_SCHEDULE_PIXELS * distance_squared))
+			break;
+		period = costs[index].period;
+	}
+	return period;
+}
+
+int network_rules_player_period(float distance_squared, float magnification)
+{
+	return network_rules_period(network_rules_player_costs,
+		sizeof(network_rules_player_costs) / sizeof(network_rules_player_costs[0]), distance_squared, magnification);
+}
+
+int network_rules_object_period(float distance_squared)
+{
+	return network_rules_period(network_rules_object_costs,
+		sizeof(network_rules_object_costs) / sizeof(network_rules_object_costs[0]), distance_squared, 1.0f);
+}
+
+int network_rules_in_zoomed_view(float along, float distance_squared, float magnification)
+{
+	float tangent;
+
+	if (!(magnification >= 1.0f))
+		magnification = 1.0f;
+	tangent = NETWORK_RULES_VIEW_CORNER_TANGENT / magnification;
+	/* (along / distance >= cos(atan(tangent)): along^2 (1 + tangent^2) >= distance^2) */
+	return along > 0.0f && along * along * (1.0f + tangent * tangent) >= distance_squared;
 }

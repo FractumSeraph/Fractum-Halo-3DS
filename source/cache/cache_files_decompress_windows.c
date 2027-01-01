@@ -223,6 +223,9 @@ symbols in this file:
 #include "cseries/errors.h"
 #include "cache/cache_files.h"
 #include "cache/cache_files_decompress_windows.h"
+#ifdef HALO_CONSOLE_LOAD_TIMING
+#include "map_load_timing.h" /* port: port/console/game/map_load_timing.c */
+#endif
 /* port: the port's zlib (1.3), not the game's 1.1.3, inflates the maps,
 which are anyone's files; its inflate needs about 40 KB of ZLIB_BUFFER_SIZE,
 and frees what it takes in the reverse order, as cache_copy_compressed_free
@@ -230,6 +233,16 @@ wants */
 #include "../../port/third_party/zlib/zlib_prefixed.h"
 
 #include <xtl.h>
+
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+/* port: a copy's map read ahead and its cache file written behind, on
+threads of the port's own (port/linux/src/xbox_files.c), so the reads, the
+unpacking and the writes overlap; platform_file_written waits for the writes
+handed over (FALSE if one failed) and, with flush, has the drive hold them */
+BOOL platform_file_read_ahead(HANDLE handle, BOOL on);
+BOOL platform_file_write_behind(HANDLE handle, BOOL on);
+BOOL platform_file_written(HANDLE handle, BOOL flush);
+#endif
 
 /* ---------- constants */
 
@@ -745,10 +758,13 @@ static void cache_copy_initialize_file_data(
 	short read_buffer_index;
 	short write_buffer_index;
 
+	/* (FILE_SHARE_READ: on the Xbox a map being copied to the cache stays
+	open while the game checks the same map is there; with no sharing the
+	kernel refused that open and the map looked missing) */
 	self->source_file = CreateFile(
 		self->src_name,
 		GENERIC_READ,
-		0,
+		FILE_SHARE_READ,
 		NULL,
 		OPEN_EXISTING,
 		FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
@@ -771,6 +787,12 @@ static void cache_copy_initialize_file_data(
 	{
 		cache_copy_set_flag(_copy_bad_file_bit);
 	}
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+	else
+	{
+		platform_file_read_ahead(self->source_file, TRUE);
+	}
+#endif
 
 	csmemset(self->overlapped_in_use_flags, 0, sizeof(self->overlapped_in_use_flags));
 	csmemset(self->overlapped_completed_flags, 0, sizeof(self->overlapped_completed_flags));
@@ -1021,6 +1043,11 @@ static void cache_copy_yield(
 short cache_copy_get_status(
 	real *progress)
 {
+	/* port: whether the copy is complete is asked before its flags are read.
+	The copy thread sets a failure's flag, then its complete event: asked
+	after them, a copy that failed between the two reads (a map a tool
+	unpacked: no zlib stream) was taken for one that finished */
+	boolean complete = WaitForSingleObject(global_self->copy_complete_event, 0) == 0;
 	unsigned long flags = cache_copy_get_flags();
 	short status = 0;
 
@@ -1036,7 +1063,7 @@ short cache_copy_get_status(
 	{
 		if (global_self->header.size > 0)
 		{
-			status = (short)((WaitForSingleObject(global_self->copy_complete_event, 0) == 0) +
+			status = (short)(complete +
 				_cache_copy_in_progress);
 			if (WaitForSingleObject(global_self->progress_update_event, 0) == 0)
 			{
@@ -1177,6 +1204,9 @@ static void cache_copy_issue_read(
 	OVERLAPPED *overlapped;
 	long error;
 	BOOL issued;
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+	unsigned long first_try;
+#endif
 
 	decompressor_timer_start(_decompressor_timer_read_file);
 
@@ -1199,6 +1229,12 @@ static void cache_copy_issue_read(
 
 	QueryPerformanceCounter(&self->overlapped_timer_starts[overlapped_index]);
 
+	/* port: a system short of resources is waited for 5 seconds at most (the
+	original Xbox's for as long as it takes: HALO_CONSOLE_IO_RETRY_FOREVER)
+	(cache_files_windows.c's CACHED_MAP_ISSUE_RETRY_MILLISECONDS, #1149) */
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+	first_try = GetTickCount();
+#endif
 	do
 	{
 		SleepEx(0, TRUE);
@@ -1207,6 +1243,9 @@ static void cache_copy_issue_read(
 		error = GetLastError();
 	}
 	while (!issued &&
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+		GetTickCount() - first_try < 5000 &&
+#endif
 		(error == ERROR_INVALID_USER_BUFFER || error == ERROR_NOT_ENOUGH_MEMORY ||
 			error == ERROR_NO_SYSTEM_RESOURCES));
 
@@ -1237,6 +1276,9 @@ static void cache_copy_issue_write(
 	OVERLAPPED *overlapped;
 	long error;
 	BOOL issued;
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+	unsigned long first_try;
+#endif
 
 	decompressor_timer_start(_decompressor_timer_write_file);
 
@@ -1260,6 +1302,12 @@ static void cache_copy_issue_write(
 
 	QueryPerformanceCounter(&self->overlapped_timer_starts[overlapped_index]);
 
+	/* port: a system short of resources is waited for 5 seconds at most (the
+	original Xbox's for as long as it takes: HALO_CONSOLE_IO_RETRY_FOREVER)
+	(cache_files_windows.c's CACHED_MAP_ISSUE_RETRY_MILLISECONDS, #1149) */
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+	first_try = GetTickCount();
+#endif
 	do
 	{
 		SleepEx(0, TRUE);
@@ -1268,6 +1316,9 @@ static void cache_copy_issue_write(
 		error = GetLastError();
 	}
 	while (!issued &&
+#ifndef HALO_CONSOLE_IO_RETRY_FOREVER
+		GetTickCount() - first_try < 5000 &&
+#endif
 		(error == ERROR_INVALID_USER_BUFFER || error == ERROR_NOT_ENOUGH_MEMORY ||
 			error == ERROR_NO_SYSTEM_RESOURCES));
 
@@ -1432,8 +1483,18 @@ static void cache_copy_initialize_read_data(
 	self->async_write_bytes_left = 0;
 	csmemset(&self->header, 0, sizeof(self->header));
 
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+	platform_file_write_behind(self->destination_file, TRUE);
+#endif
 	cache_copy_issue_write_raw(self, &self->header, sizeof(self->header), 0);
 	cache_copy_block_on_raw_write(self);
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+	/* port: the cleared header on the drive before any of the new map is
+	written over the old: a copy cut off (the power lost) leaves a cache file
+	with no map's header, which is copied again (cache_files_open_cache_files) */
+	if (!platform_file_written(self->destination_file, TRUE))
+		cache_copy_set_flag(_copy_write_failed_bit);
+#endif
 
 	match_assert(
 		"c:\\halo\\SOURCE\\cache\\cache_files_decompress_windows.c",
@@ -1630,15 +1691,33 @@ static void cache_copy_run_decompression(
 		if (self->write_requests_pending > 1)
 			decompressor_timer_stop(_decompressor_timer_zlib_during_write_file);
 
+		/* port: a stream that ends a little before the size the header gives
+		the map, inside the buffer being written (Halo 1: NHE's atlas, 1,584
+		bytes short), has the rest written as zeros, as the Xbox's game played
+		it (what the buffer held from before would be written there
+		otherwise) */
+		if (zlib_result == Z_STREAM_END &&
+			zlib_stream->total_out < (uLong)(self->header.size - sizeof(self->header)) &&
+			(uLong)(self->header.size - sizeof(self->header)) - zlib_stream->total_out <= zlib_stream->avail_out)
+		{
+			uInt missing = (uInt)((uLong)(self->header.size - sizeof(self->header)) - zlib_stream->total_out);
+
+			error(_error_log, "the map's data ends %u bytes before its header says; the rest is zeros",
+				missing);
+			csmemset(zlib_stream->next_out, 0, missing);
+			zlib_stream->next_out += missing;
+			zlib_stream->avail_out -= missing;
+			zlib_stream->total_out += missing;
+		}
 		/* port: a stream that ends before the size the header gives the map
-		is a bad file: the rest of the cache file would be taken for it */
+		otherwise is a bad file: the rest of the cache file would be taken for
+		it */
 		if (zlib_result == Z_STREAM_END &&
 			zlib_stream->total_out != (uLong)(self->header.size - sizeof(self->header)))
 		{
-			match_vassert(
-				"c:\\halo\\SOURCE\\cache\\cache_files_decompress_windows.c",
-				1248,
-				FALSE,
+			/* port: logged, not asserted: a damaged map file is refused
+			(game_precache_new_map_refusable), where the Xbox's stopped */
+			error(_error_silent, "%s",
 				csprintf(
 					decompressor_globals.message,
 					"decompression ended after %lu of %ld bytes",
@@ -1667,10 +1746,8 @@ static void cache_copy_run_decompression(
 			if (cache_copy_stop_requested())
 				break;
 
-			match_vassert(
-				"c:\\halo\\SOURCE\\cache\\cache_files_decompress_windows.c",
-				1248,
-				FALSE,
+			/* port: (logged, not asserted: as above) */
+			error(_error_silent, "%s",
 				csprintf(
 					decompressor_globals.message,
 					"decompression fucked up with error code (%d), msg '%s'",
@@ -1802,6 +1879,14 @@ static unsigned long __stdcall simple_cache_copy_thread(
 				if (!self->write_bytes_left)
 				{
 					cache_copy_wait_for_async_io(self);
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+					/* port: the whole map on the drive before its header, which
+					says the cache file holds it; a write that failed writes no
+					header */
+					if (!platform_file_written(self->destination_file, TRUE))
+						cache_copy_set_flag(_copy_write_failed_bit);
+					else
+#endif
 					cache_copy_issue_write_raw(self, &self->header, sizeof(self->header), 0);
 				}
 			}
@@ -1810,11 +1895,40 @@ static unsigned long __stdcall simple_cache_copy_thread(
 		}
 
 		cache_copy_wait_for_async_io(self);
+#ifdef HALO_CONSOLE_COPY_OVERLAP
+		/* port: the header on the drive too, once the copy is whole; the
+		threads let go of both files */
+		if (self->destination_file && self->destination_file != INVALID_HANDLE_VALUE)
+		{
+			if (!platform_file_written(self->destination_file,
+				!self->write_bytes_left && !(self->flags & ALL_COPY_FAILURE_FLAGS)))
+			{
+				cache_copy_set_flag(_copy_write_failed_bit);
+			}
+			platform_file_write_behind(self->destination_file, FALSE);
+		}
+		if (self->source_file && self->source_file != INVALID_HANDLE_VALUE)
+			platform_file_read_ahead(self->source_file, FALSE);
+#endif
 
 		CloseHandle(self->source_file);
 		self->source_file = NULL;
 
 		decompressor_timer_stop(_decompressor_timer_copying);
+#ifdef HALO_CONSOLE_LOAD_TIMING
+		/* (before the copy is complete: the game goes on as soon as it is) */
+		{
+			long *times = decompressor_globals.times;
+#define TIMER_MS(timer) ((unsigned long)((double)(unsigned long)times[timer] * 1000.0 / performance_frequency))
+
+			map_load_timing_copy_end(self->read_file_size, self->header.size,
+				TIMER_MS(_decompressor_timer_copying), TIMER_MS(_decompressor_timer_read_file),
+				TIMER_MS(_decompressor_timer_zlib), TIMER_MS(_decompressor_timer_write_file),
+				TIMER_MS(_decompressor_timer_thread_blocked),
+				(self->flags & ALL_COPY_FAILURE_FLAGS) != 0 || self->write_bytes_left != 0);
+#undef TIMER_MS
+		}
+#endif
 
 		self->destination_file = NULL;
 		SetEvent(self->copy_complete_event);

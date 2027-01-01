@@ -222,7 +222,7 @@ struct network_game_message_packet_definitions
 	struct data_packet_definition server_begin_game;
 	struct data_packet_field server_graceful_game_exit_pregame_fields[2];
 	struct data_packet_definition server_graceful_game_exit_pregame;
-	struct data_packet_field client_join_game_request_fields[5];
+	struct data_packet_field client_join_game_request_fields[6]; /* port: shared agreement */
 	struct data_packet_definition client_join_game_request;
 	struct data_packet_field client_add_player_request_pregame_fields[4];
 	struct data_packet_definition client_add_player_request_pregame;
@@ -299,7 +299,7 @@ DEFINE_NETWORK_GAME_MESSAGE(message_server_postgame_keep_alive, 0x02);
 /* (port: the joining machine's hardware id after the Xbox's, 0x20 bytes of
 hex: p2p.c's p2p_hardware_id; then a Discord account's pass, 170 bytes, and
 its proof, 64: port/linux/src/player_link.c) */
-DEFINE_NETWORK_GAME_MESSAGE(message_client_join_game_request, 0x70 + 170 + 64);
+DEFINE_NETWORK_GAME_MESSAGE(message_client_join_game_request, 0x70 + 170 + 64 + 2); /* port: shared agreement */
 DEFINE_NETWORK_GAME_MESSAGE(message_client_add_player_request_pregame, 0x20);
 DEFINE_NETWORK_GAME_MESSAGE(message_client_remove_player_request_pregame, 0x20);
 DEFINE_NETWORK_GAME_MESSAGE(message_client_settings_request, 0x44);
@@ -414,6 +414,7 @@ static struct network_game_message_packet_definitions data_0030aa68 =
 		DATA_PACKET_FIELD(_data_packet_field_bytes, 32),
 		/* (port: the Discord pass, 170 bytes, and its proof, 64) */
 		DATA_PACKET_FIELD(_data_packet_field_bytes, 234),
+		DATA_PACKET_FIELD(_data_packet_field_shorts, 1), /* port: shared agreement */
 		DATA_PACKET_FIELD_END,
 	},
 	NETWORK_GAME_MESSAGE_DEFINITION(client_join_game_request, "message_client_join_game_request_packet", message_client_join_game_request),
@@ -707,6 +708,20 @@ void *create_network_game_message_with_tail(
 	short message_struct_size,
 	short tail_size)
 {
+	return create_network_game_message_with_tail_bytes(message_type, message_struct, message_struct_size, NULL,
+		tail_size);
+}
+
+/* port: ... and the tail's bytes as given (NULL: zeros), such as the join
+request's version word to a host whose layout has one
+(network_rules_join_request_tail) */
+void *create_network_game_message_with_tail_bytes(
+	enum network_game_message_type message_type,
+	const void *message_struct,
+	short message_struct_size,
+	const void *tail,
+	short tail_size)
+{
 	/* as large as the packet group lets the encoder write */
 	byte encoded_message[HALO_PORT_NETWORK_PACKET_SIZE];
 	union network_game_message_size encoded_message_size;
@@ -881,7 +896,10 @@ void *create_network_game_message_with_tail(
 			long type_at = encoded_message_size.value - 1;
 
 			encoded_message[type_at + tail_size] = encoded_message[type_at];
-			csmemset(encoded_message + type_at, 0, tail_size);
+			if (tail)
+				csmemcpy(encoded_message + type_at, tail, tail_size);
+			else
+				csmemset(encoded_message + type_at, 0, tail_size);
 			encoded_message_size.value += tail_size;
 		}
 		else if (tail_size > 0)

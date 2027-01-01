@@ -82,6 +82,10 @@ symbols in this file:
 #include "units/units.h"
 #include "units/vehicle_definitions.h"
 #include "units/vehicles.h"
+#include "opensauce_units.h" /* port: port/common/modes/opensauce/game/opensauce_units.c */
+#include "map_kind.h" /* port: port/linux/include/map_kind.h */
+
+#include "cache/cache_files.h" /* port: cache_file_tags_are_ce (this fork's Custom Edition loader) */
 
 /* ---------- constants */
 
@@ -258,6 +262,37 @@ static boolean action_vehicle_desirable(
 	return desirable;
 }
 
+/* port: the unit whose seat an actor goes for when it isn't a vehicle: a
+biped with seats, on an OpenSauce map (opensauce_units.c) and on any map the
+Custom Edition loader loaded, whose scripts send AI into bipeds' seats as
+Halo PC lets them; NULL on an Xbox map, which keeps the vehicle-only rule */
+static struct unit_datum *action_vehicle_port_seat_parent(
+	long unit_index)
+{
+	struct unit_datum *unit = opensauce_units_seat_parent(unit_index);
+
+	if (!unit && map_kind_is(MAP_KIND_HALO_PC))
+	{
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(unit_index, _object_mask_biped);
+		if (unit && unit_definition_get(unit->definition_index)->unit.seats.count <= 0)
+			unit = NULL;
+	}
+
+	return unit;
+}
+
+/* port: whether the actor's unit sits in a seat of that biped
+(action_vehicle_port_seat_parent) */
+static boolean action_vehicle_port_rides_biped(
+	long unit_index,
+	long biped_index)
+{
+	struct unit_datum *unit = unit_try_and_get(unit_index);
+
+	return unit && biped_index != NONE && unit->object.parent_object_index == biped_index &&
+		unit->unit.parent_seat_index != NONE && action_vehicle_port_seat_parent(biped_index);
+}
+
 static boolean action_vehicle_evaluate_seat(
 	long actor_index,
 	long vehicle_index,
@@ -362,7 +397,15 @@ static boolean action_vehicle_evaluate_seat(
 
 			if (result)
 			{
-				struct unit_datum *vehicle = vehicle_get(vehicle_index);
+				/* port: on an OpenSauce map a biped's seats too
+				(port/common/modes/opensauce/game/opensauce_units.c), and on Custom Edition maps a
+				biped's (action_vehicle_port_seat_parent); otherwise on Custom
+				Edition maps any unit, as on Halo PC: their scripts send AI to
+				bipeds, and ai_scripting_go_to_vehicle_internal takes any unit */
+				struct unit_datum *vehicle = action_vehicle_port_seat_parent(vehicle_index) ?
+					action_vehicle_port_seat_parent(vehicle_index) :
+					object_get_and_verify_type(vehicle_index,
+						cache_file_tags_are_ce() ? _object_mask_unit : _object_mask_vehicle);
 				real_vector2d to_seat_direction;
 				real facing_dot;
 				boolean within_range;
@@ -370,7 +413,7 @@ static boolean action_vehicle_evaluate_seat(
 				boolean could_potentially_fake;
 				real seat_weight;
 
-				if (!allow_any_seat)
+				if (!allow_any_seat && vehicle->object.type == _object_type_vehicle)
 				{
 					vehicle_specific_definition_get(vehicle->definition_index);
 					unit_seat_is_driver(vehicle_index, seat_index);
@@ -784,7 +827,12 @@ boolean action_vehicle_perform(
 		161,
 		!actor->meta.swarm);
 
-	if (actor->input.vehicle_index != NONE)
+	/* port: on an OpenSauce map a biped's seats too, and the actor is in
+	once it rides the biped it went for (port/common/modes/opensauce/game/opensauce_units.c) */
+	if (!vehicle)
+		vehicle = action_vehicle_port_seat_parent(state_data->vehicle_index);
+	if (actor->input.vehicle_index != NONE ||
+		action_vehicle_port_rides_biped(actor->meta.unit_index, state_data->vehicle_index))
 	{
 		state_data->vehicle_entry_done = TRUE;
 	}

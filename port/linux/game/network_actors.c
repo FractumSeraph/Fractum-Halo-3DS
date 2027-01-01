@@ -33,6 +33,7 @@ an AI unit the same way it kills a player's.
 /* ---------- headers */
 
 #include "cseries.h"
+#include "cseries/errors.h"
 #include "game/game.h"
 #include "networking/network_game_globals.h"
 #include "objects/objects.h"
@@ -42,7 +43,9 @@ an AI unit the same way it kills a player's.
 #include "units/units.h"
 #include "units/unit_control_data.h"
 #include "network_coop.h"
+#include "net_monitor.h"
 #include "network_distributed.h"
+#include "vehicle_riding.h"
 
 #include <math.h>
 
@@ -61,6 +64,10 @@ enum
 	CONTROL_HELD_TICKS = 2 * TICKS_PER_SECOND,
 	/* an impulse is repeated in this many entries, in case one is lost */
 	IMPULSE_REPEAT_TICKS = 3,
+	/* a client tries a throw the host's unit began for this long: one tick's
+	flag, which the next entry clears, before the grenade it throws may have
+	come (an actor is given it as it throws) */
+	THROW_HELD_TICKS = 6,
 	/* the number of unit_start_animation_impulse impulses (private to units.c) */
 	NUMBER_OF_UNIT_ANIMATION_IMPULSES = 14,
 	NO_IMPULSE = 0xFF,
@@ -148,6 +155,12 @@ struct distributed_actor_state
 	struct distributed_vector up;
 };
 
+/* (its sound and graph go as their tags' keys in Halo 2 and Halo 3 modes, its animation by name: titles/h2_tag_map.c) */
+typedef char distributed_actor_state_tags_offset_assert[
+	offsetof(struct distributed_actor_state, speech_sound) == H2_TAG_MAP_ACTOR_STATE_SPEECH &&
+	offsetof(struct distributed_actor_state, user_animation_graph) == H2_TAG_MAP_ACTOR_STATE_GRAPH &&
+	offsetof(struct distributed_actor_state, user_animation) == H2_TAG_MAP_ACTOR_STATE_ANIMATION ? 1 : -1];
+
 /* the damage an AI unit is taking: its shield's flare and its body's wounds
 are drawn by it */
 struct distributed_actor_damage
@@ -182,6 +195,8 @@ struct host_actor
 	struct unit_control_data control;
 	/* the control flags of the last tick's entry */
 	word sent_control_flags;
+	/* how many more entries carry the throw it began */
+	short throw_sends;
 	/* the latest impulse, how many more entries carry it, and its number */
 	short impulse;
 	short impulse_sends;
@@ -205,7 +220,12 @@ struct client_actor
 {
 	long unit_index;
 	long received_time;
+	/* the host's game time of the entry received then (the shots' spread,
+	network_distributed.c) */
+	long host_time;
 	struct unit_control_data control;
+	/* when the host said it throws a grenade (NONE: not, or thrown here) */
+	long throw_time;
 	/* the impulse to play, and the number of the last one played */
 	short impulse;
 	byte impulse_number;
@@ -228,15 +248,170 @@ struct client_actor
 
 /* ---------- globals */
 
+/* The tables of the actors (host_actors and the states it sends, and
+client_actors: about 86 KB on the original Xbox for every actor it can hold):
+held from the start, or on a console with HALO_CONSOLE_COOP_HEAP
+(halo_console_features.h) taken from the heap as a co-op game needs them,
+ACTOR_TABLE_STEP actors at a time as the level drives more at once (an AI
+unit's first control: host_actor_for, client_actor_for), and given back at
+the next game's start, so that a console's multiplayer, which has no AI,
+keeps the memory and a co-op level holds only as many as it uses */
+#ifdef HALO_CONSOLE_COOP_HEAP
+static struct host_actor *host_actors;
+/* (network_actors_host_tick's: each unit's state, and whether it goes to
+every client this tick) */
+static struct distributed_actor_state *host_actor_states;
+static boolean *host_actor_urgent;
+#else
 static struct host_actor host_actors[MAXIMUM_NETWORK_ACTORS];
+#endif
 static short host_actor_count;
 /* host: the numbers of every unit's impulses, speech and animations, from
 one counter, so a unit that drops out of the table and comes back can't
 repeat the number a client last played */
 static byte host_event_number;
 
+#ifdef HALO_CONSOLE_COOP_HEAP
+static struct client_actor *client_actors;
+#else
 static struct client_actor client_actors[MAXIMUM_NETWORK_ACTORS];
+#endif
 static short client_actor_count;
+
+#ifdef HALO_CONSOLE_COOP_HEAP
+enum
+{
+	ACTOR_TABLE_STEP = 32,
+};
+
+/* the actors each side's tables hold, and the most they held this game */
+static struct
+{
+	short host_capacity, client_capacity;
+	short host_peak, client_peak;
+	boolean told;
+} actor_tables;
+
+/* a table at a new size, what it held copied and the rest cleared (the old
+one is left for the caller); NULL when the heap has no room */
+static void *actor_table_grow(
+	void const *table,
+	short old_capacity,
+	short capacity,
+	unsigned long entry_size)
+{
+	byte *grown = system_malloc(capacity * entry_size);
+
+	if (!grown)
+		return NULL;
+	if (table)
+		csmemcpy(grown, table, old_capacity * entry_size);
+	csmemset(grown + old_capacity * entry_size, 0, (capacity - old_capacity) * entry_size);
+	return grown;
+}
+
+static void actor_tables_told(
+	char const *side,
+	short capacity)
+{
+	if (!actor_tables.told)
+		error(_error_silent, "co-op: no room for the %s actor table at %d actors: AI units past it not synchronized",
+			side, (int)capacity);
+	actor_tables.told = TRUE;
+}
+
+/* room in the host's tables for one more actor than it has */
+static boolean host_actor_tables_take(
+	void)
+{
+	short capacity;
+	struct host_actor *actors;
+	struct distributed_actor_state *states;
+	boolean *urgent;
+
+	if (host_actor_count < actor_tables.host_capacity)
+		return TRUE;
+	capacity = (short)MIN(actor_tables.host_capacity + ACTOR_TABLE_STEP, MAXIMUM_NETWORK_ACTORS);
+	actors = actor_table_grow(host_actors, actor_tables.host_capacity, capacity, sizeof(*host_actors));
+	states = actors ? actor_table_grow(host_actor_states, actor_tables.host_capacity, capacity,
+		sizeof(*host_actor_states)) : NULL;
+	urgent = states ? actor_table_grow(host_actor_urgent, actor_tables.host_capacity, capacity,
+		sizeof(*host_actor_urgent)) : NULL;
+	if (!urgent)
+	{
+		if (actors)
+			system_free(actors);
+		if (states)
+			system_free(states);
+		actor_tables_told("host's", capacity);
+		return FALSE;
+	}
+	if (host_actors)
+	{
+		system_free(host_actors);
+		system_free(host_actor_states);
+		system_free(host_actor_urgent);
+	}
+	host_actors = actors;
+	host_actor_states = states;
+	host_actor_urgent = urgent;
+	actor_tables.host_capacity = capacity;
+	actor_tables.host_peak = MAX(actor_tables.host_peak, capacity);
+	error(_error_silent, "co-op: the host's actor tables grown to %d actors (%lu KB)", (int)capacity,
+		(unsigned long)(capacity * (sizeof(*host_actors) + sizeof(*host_actor_states) + sizeof(*host_actor_urgent))) / 1024);
+	return TRUE;
+}
+
+/* room in the client's table for one more actor than it has */
+static boolean client_actor_table_take(
+	void)
+{
+	short capacity;
+	struct client_actor *actors;
+
+	if (client_actor_count < actor_tables.client_capacity)
+		return TRUE;
+	capacity = (short)MIN(actor_tables.client_capacity + ACTOR_TABLE_STEP, MAXIMUM_NETWORK_ACTORS);
+	actors = actor_table_grow(client_actors, actor_tables.client_capacity, capacity, sizeof(*client_actors));
+	if (!actors)
+	{
+		actor_tables_told("client's", capacity);
+		return FALSE;
+	}
+	if (client_actors)
+		system_free(client_actors);
+	client_actors = actors;
+	actor_tables.client_capacity = capacity;
+	actor_tables.client_peak = MAX(actor_tables.client_peak, capacity);
+	error(_error_silent, "co-op: the client's actor table grown to %d actors (%lu KB)", (int)capacity,
+		(unsigned long)(capacity * sizeof(*client_actors)) / 1024);
+	return TRUE;
+}
+
+/* (both sides', at a game's start: counts are 0 and the units let go) */
+static void actor_tables_give_back(
+	void)
+{
+	if (actor_tables.host_peak || actor_tables.client_peak)
+	{
+		error(_error_silent, "co-op: the actor tables given back: %d host and %d client actors held at most",
+			(int)actor_tables.host_peak, (int)actor_tables.client_peak);
+	}
+	if (host_actors)
+	{
+		system_free(host_actors);
+		system_free(host_actor_states);
+		system_free(host_actor_urgent);
+	}
+	host_actors = NULL;
+	host_actor_states = NULL;
+	host_actor_urgent = NULL;
+	if (client_actors)
+		system_free(client_actors);
+	client_actors = NULL;
+	csmemset(&actor_tables, 0, sizeof(actor_tables));
+}
+#endif
 
 /* ---------- private code */
 
@@ -283,6 +458,10 @@ static struct host_actor *host_actor_for(
 	}
 	if (host_actor_count >= MAXIMUM_NETWORK_ACTORS)
 		return NULL;
+#ifdef HALO_CONSOLE_COOP_HEAP
+	if (!host_actor_tables_take())
+		return NULL;
+#endif
 	csmemset(&host_actors[host_actor_count], 0, sizeof(host_actors[0]));
 	host_actors[host_actor_count].unit_index = unit_index;
 	host_actors[host_actor_count].impulse = NONE;
@@ -303,8 +482,13 @@ static struct client_actor *client_actor_for(
 	}
 	if (client_actor_count >= MAXIMUM_NETWORK_ACTORS)
 		return NULL;
+#ifdef HALO_CONSOLE_COOP_HEAP
+	if (!client_actor_table_take())
+		return NULL;
+#endif
 	csmemset(&client_actors[client_actor_count], 0, sizeof(client_actors[0]));
 	client_actors[client_actor_count].unit_index = unit_index;
+	client_actors[client_actor_count].throw_time = NONE;
 	client_actors[client_actor_count].impulse = NONE;
 	client_actors[client_actor_count].speech_sound = NONE;
 	client_actors[client_actor_count].user_animation_graph = NONE;
@@ -413,7 +597,8 @@ static void actor_state_from_unit(
 Returns FALSE for an entry with invalid values. */
 static boolean actor_state_apply(
 	struct distributed_actor_state const *state,
-	long now)
+	long now,
+	long host_time)
 {
 	struct client_actor *actor;
 	struct unit_datum *unit;
@@ -458,9 +643,13 @@ static boolean actor_state_apply(
 
 	/* the control, applied every tick until the next entry */
 	actor->received_time = now;
+	actor->host_time = host_time;
 	actor->control.animation_state = (char)state->animation_state;
 	actor->control.aiming_speed = (char)state->aiming_speed;
 	actor->control.control_flags = state->control_flags;
+	/* (kept past the entries after it, which may come before it is applied) */
+	if (TEST_FLAG(state->control_flags, _unit_control_throw_grenade_bit))
+		actor->throw_time = now;
 	actor->control.weapon_index = NONE;
 	actor->control.grenade_index = NONE;
 	actor->control.zoom_level = NONE;
@@ -538,9 +727,11 @@ static boolean actor_state_apply(
 
 		if (dx * dx + dy * dy + dz * dz > REMOTE_CORRECTION_TOLERANCE * REMOTE_CORRECTION_TOLERANCE &&
 			network_objects_reconcile(state->unit_index, &state->position, &forward, &up, &velocity, NULL,
-				REMOTE_BLEND_DISTANCE))
+				REMOTE_BLEND_DISTANCE, _network_vehicle_write_state))
 		{
-			distributed_count_correction();
+			real distance = (real)sqrt(dx * dx + dy * dy + dz * dz);
+
+			distributed_count_correction(_net_monitor_actor, distance, net_monitor_snap(distance, REMOTE_BLEND_DISTANCE));
 		}
 	}
 	return TRUE;
@@ -573,6 +764,9 @@ void network_actors_new_game(
 {
 	host_actor_count = 0;
 	client_actor_count = 0;
+#ifdef HALO_CONSOLE_COOP_HEAP
+	actor_tables_give_back();
+#endif
 }
 
 /* host: unit_control calls this when an actor drives its unit */
@@ -724,14 +918,20 @@ Units near the client's players go every tick, others less often. A unit
 with a fresh impulse, action, speech or animation goes to everyone in each
 of the next IMPULSE_REPEAT_TICKS ticks, and one starting a one-tick action
 goes that tick. A unit no actor drove this tick is dropped from the table,
-unless it is fleeing: a unit running blindly moves by itself, without its
-actor's control, and dropped it stood running in place on the clients. */
+unless it is fleeing or seated: fleeing units move without their actor's
+control, and an idle seated actor still needs its seat sent to the clients. */
 void network_actors_host_tick(
 	void)
 {
+#ifdef HALO_CONSOLE_COOP_HEAP
+	/* (with the host's actors: none while there are none) */
+	struct distributed_actor_state *states = host_actor_states;
+	boolean *urgent = host_actor_urgent;
+#else
 	static struct distributed_actor_state states[MAXIMUM_NETWORK_ACTORS];
 	/* sent to every client this tick, whatever its period */
 	static boolean urgent[MAXIMUM_NETWORK_ACTORS];
+#endif
 	struct distributed_actor_state_message message;
 	long machine_indices[HALO_PORT_MAXIMUM_NETWORK_MACHINES];
 	short machine_count = distributed_client_machines(machine_indices, HALO_PORT_MAXIMUM_NETWORK_MACHINES);
@@ -745,7 +945,9 @@ void network_actors_host_tick(
 		struct host_actor *actor = &host_actors[index];
 
 		if (!actor_unit_valid(actor->unit_index) ||
-			(!actor->noted && !TEST_FLAG(unit_get(actor->unit_index)->unit.flags, _unit_running_blindly_bit)))
+			(!actor->noted && !TEST_FLAG(unit_get(actor->unit_index)->unit.flags, _unit_running_blindly_bit) &&
+			(!vehicle_riding_enabled() || unit_get(actor->unit_index)->object.parent_object_index == NONE ||
+			unit_get(actor->unit_index)->unit.parent_seat_index == NONE)))
 		{
 			host_actors[index--] = host_actors[--host_actor_count];
 			continue;
@@ -754,7 +956,17 @@ void network_actors_host_tick(
 		urgent[state_count] = states[state_count].impulse != NO_IMPULSE || states[state_count].speech_sound != NONE ||
 			states[state_count].user_animation_graph != NONE ||
 			(states[state_count].control_flags & ~actor->sent_control_flags & ONE_SHOT_CONTROL_FLAGS) != 0;
+		/* (a throw goes in the next few entries, in case one is lost: a
+		client's unit already throwing ignores it) */
+		if (TEST_FLAG(states[state_count].control_flags & ~actor->sent_control_flags, _unit_control_throw_grenade_bit))
+			actor->throw_sends = IMPULSE_REPEAT_TICKS;
 		actor->sent_control_flags = states[state_count].control_flags;
+		if (actor->throw_sends > 0)
+		{
+			SET_FLAG(states[state_count].control_flags, _unit_control_throw_grenade_bit, TRUE);
+			urgent[state_count] = TRUE;
+			actor->throw_sends--;
+		}
 		state_count++;
 		actor->noted = FALSE;
 		if (actor->impulse_sends > 0)
@@ -834,14 +1046,52 @@ word network_actors_entry_size(
 /* client: entries from the host */
 void network_actors_handle_states(
 	void const *entries,
-	short count)
+	short count,
+	long host_time)
 {
 	struct distributed_actor_state const *states = entries;
 	long now = game_time_get();
 	short index;
 
 	for (index = 0; index < count; index++)
-		actor_state_apply(&states[index], now);
+		actor_state_apply(&states[index], now, host_time);
+}
+
+boolean network_actors_control_time(
+	long unit_index,
+	long *host_time,
+	long *received_time)
+{
+	short index;
+
+	for (index = 0; index < client_actor_count; index++)
+	{
+		if (client_actors[index].unit_index == unit_index)
+		{
+			*host_time = client_actors[index].host_time;
+			*received_time = client_actors[index].received_time;
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* Client: the unit no longer driven by the host's control: no longer
+actively controlled, and a vehicle left as a recording leaves it when it ends
+(recorded_animations_update) */
+static void client_actor_release(
+	struct client_actor *actor)
+{
+	if (actor->driven && object_try_and_get_and_verify_type(actor->unit_index, _object_mask_unit))
+	{
+		unit_set_actively_controlled(actor->unit_index, FALSE);
+		if (object_get(actor->unit_index)->object.type == _object_type_vehicle)
+		{
+			unit_set_possessed(actor->unit_index, FALSE);
+			object_set_automatic_deactivation(actor->unit_index, TRUE);
+		}
+	}
+	actor->driven = FALSE;
 }
 
 /* Client: called at the point in the tick where the host runs the AI.
@@ -855,23 +1105,45 @@ void network_actors_drive(
 	for (index = 0; index < client_actor_count; index++)
 	{
 		struct client_actor *actor = &client_actors[index];
+		struct unit_control_data control;
+		boolean vehicle;
 
 		if (!actor_unit_valid(actor->unit_index) || now - actor->received_time > CONTROL_HELD_TICKS)
 		{
-			if (actor->driven && object_try_and_get_and_verify_type(actor->unit_index, _object_mask_unit))
-				unit_set_actively_controlled(actor->unit_index, FALSE);
+			client_actor_release(actor);
 			client_actors[index--] = client_actors[--client_actor_count];
 			continue;
 		}
-		/* vehicles follow the host's transform instead (network_objects.c) */
-		if (object_get(actor->unit_index)->object.type == _object_type_vehicle)
+		/* (only a recording gives a vehicle its own control. Possession keeps its
+		driver from replacing that control, and staying active lets its rotors and
+		wheels animate even far from the players. The host still supplies its position.
+		Outside the map there is no host position to follow, so release the control.) */
+		vehicle = object_get(actor->unit_index)->object.type == _object_type_vehicle;
+		if (vehicle && TEST_FLAG(object_get(actor->unit_index)->object.flags, _object_outside_of_map_bit))
+		{
+			client_actor_release(actor);
 			continue;
+		}
 		if (!actor->driven)
 		{
 			unit_set_actively_controlled(actor->unit_index, TRUE);
+			if (vehicle)
+			{
+				unit_set_possessed(actor->unit_index, TRUE);
+				object_set_automatic_deactivation(actor->unit_index, FALSE);
+			}
 			actor->driven = TRUE;
 		}
-		unit_control(actor->unit_index, &actor->control);
+		/* (the last control can outlive the throw if the next entry is lost) */
+		if (actor->throw_time != NONE &&
+			(now - actor->throw_time >= THROW_HELD_TICKS ||
+				unit_get(actor->unit_index)->unit.grenade_throw_state != _unit_grenade_throw_idle))
+		{
+			actor->throw_time = NONE;
+		}
+		control = actor->control;
+		SET_FLAG(control.control_flags, _unit_control_throw_grenade_bit, actor->throw_time != NONE);
+		unit_control(actor->unit_index, &control);
 		if (actor->impulse != NONE && actor->impulse_number != actor->played_impulse_number)
 		{
 			real_vector2d *alignment = actor->impulse_aligned ? &actor->impulse_alignment : NULL;
@@ -952,7 +1224,7 @@ boolean network_actors_wire_entries(
 }
 #endif
 
-#if defined(HALO_BIG_ENDIAN) || defined(HALO_NETWORK_WIRE_CAPTURE)
+#ifdef HALO_NETWORK_WIRE_SAMPLES
 /* (network_distributed.h) this module's sample entries */
 word network_actors_wire_sample(
 	byte type,

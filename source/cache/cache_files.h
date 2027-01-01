@@ -74,6 +74,8 @@ void const *cache_file_loaded_header(
 	void);
 char const *cache_files_build_region(
 	char const *build);
+unsigned long cache_files_build_tag_cache_size(
+	char const *build);
 char const *cache_files_multiplayer_region(
 	char build[0x20]);
 boolean cache_files_map_plays_multiplayer(
@@ -84,6 +86,10 @@ boolean cache_files_map_needs_delta(
 void cache_files_show_multiplayer_unavailable(
 	char const *map_name,
 	char const *build);
+boolean cache_files_map_host_refused(
+	char const *map_name,
+	char *message,
+	long size);
 unsigned long cache_files_map_version(
 	char const *map_name);
 
@@ -93,6 +99,9 @@ build without them */
 #ifdef HALO_CUSTOM_EDITION
 boolean cache_file_tags_are_ce(void);
 #define CACHE_FILE_TAGS_ARE_CE() cache_file_tags_are_ce()
+/* port: the loaded Custom Edition map's own tags, as its file has them
+(the game adds its menus' after them): 0 for another map */
+long cache_file_ce_own_tag_count(void);
 #else
 #define CACHE_FILE_TAGS_ARE_CE() FALSE
 #endif
@@ -116,6 +125,8 @@ boolean cache_files_ce_map_check(
 boolean cache_files_map_present(
 	char const *map_name,
 	unsigned long version);
+boolean cache_files_map_installed(
+	char const *map_name);
 
 unsigned long cache_files_get_checksum(
 	void);
@@ -200,6 +211,9 @@ void cache_files_precache_map_end(
 	void);
 void cache_files_precache_map_queue_end(
 	void);
+/* port: a failed copy ended, its slot left empty (cache_files_windows.c) */
+void cache_files_precache_map_abandon(
+	void);
 
 boolean cache_files_precache_map_begin(
 	char const *map_name,
@@ -207,6 +221,13 @@ boolean cache_files_precache_map_begin(
 /* port: the error for a map that could not be precached (cache_files_windows.c) */
 void cache_files_display_map_error(
 	char const *map_name);
+/* port: whether a map can be loaded, asked before the game it would end is
+left (cache_files_windows.c); the reason it can't is logged, and a Custom
+Edition map's refusal is written to reason (when it has one) */
+boolean cache_files_map_loadable(
+	char const *map_name,
+	char *reason,
+	long reason_size);
 
 void cache_file_promote_read(
 	short request_index);
@@ -224,6 +245,20 @@ short cache_file_read(
 	void *buffer,
 	boolean *completion_flag_reference,
 	boolean blocking);
+
+/* port: a read's completion flag is set on the cache thread and read on the
+game's. On a CPU that orders memory loosely (the PowerPC consoles, ARM) the
+flag could be seen set before the data the read put in the buffer: the
+thread that sets it makes its data visible first (CACHE_FILE_READ_PUBLISH),
+and one that sees it set reads the data after (CACHE_FILE_READ_SEEN). On
+x86 both are only the compiler's barriers. */
+#if defined(__GNUC__) || defined(__clang__)
+#define CACHE_FILE_READ_PUBLISH() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define CACHE_FILE_READ_SEEN() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#else
+#define CACHE_FILE_READ_PUBLISH() ((void)0)
+#define CACHE_FILE_READ_SEEN() ((void)0)
+#endif
 
 unsigned long tag_get_group_tag(long tag_index);
 

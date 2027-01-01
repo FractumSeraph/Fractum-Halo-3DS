@@ -76,6 +76,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "cseries/cseries.h"
+#include "mcc_grenades.h" /* port: port/linux/game/mcc_grenades.h */
 #include "bitmaps/bitmap_group.h"
 #include "camera/director.h"
 #include "cache/texture_cache.h"
@@ -85,6 +86,8 @@ symbols in this file:
 #include "game/game_globals.h"
 #include "game/players.h"
 #include "interface/hud.h"
+#include "mcc_hud_draw.h" /* port: port/common/mcc/game/mcc_hud_draw.c */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
 #include "interface/hud_definitions.h"
 #ifdef HALO_CUSTOM_EDITION
 #include "interface/hud_draw.h" /* port: hud_bitmap_group_scale */
@@ -111,8 +114,9 @@ symbols in this file:
 #include "tag_files/tag_files.h"
 #include "text/draw_string.h"
 #include "coop_spectate.h" /* port: port/linux/game/coop_spectate.c */
-#include "follow_camera.h" /* port: port/linux/game/follow_camera.c */
-#include "powerup_timers.h" /* port: port/linux/game/powerup_timers.c */
+#include "headhunter.h" /* port: port/linux/game/headhunter.c */
+#include "follow_camera.h" /* port: port/common/ui/game/follow_camera.c */
+#include "powerup_timers.h" /* port: port/common/ui/game/powerup_timers.c */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 /* (port: text chat, HALO_PORT_CHAT: halo_port_features.h; the browser build's
 too) */
@@ -121,10 +125,17 @@ too) */
 #endif
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "network_votekick.h" /* port: port/linux/game/network_votekick.c */
+#include "stubbs_mode.h" /* port: port/common/modes/stubbs/game/stubbs_mode.c */
+#include "stubbs_functions.h" /* port: port/common/modes/stubbs/game/stubbs_functions.c */
+#include "stubbs_player.h" /* port: port/common/modes/stubbs/game/stubbs_player.c */
+#include "shadowrun_mode.h" /* port: port/common/modes/shadowrun/game/shadowrun_mode.c */
+#include "headhunter.h" /* port: port/linux/game/headhunter.c */
 #include "text/font_group.h"
 #include "text/text_group.h"
 #include "units/unit_definitions.h"
 #include "units/units.h"
+#include "mcc_skulls.h" /* port: MCC's skulls on MCC maps */
+#include "lua_scripting.h" /* port: mods' Lua scripts (port/linux/game/lua_scripting.c) */
 
 /* ---------- constants */
 
@@ -306,6 +317,12 @@ boolean scripted_show_hud_help_text(
 	boolean show)
 {
 	hud_scripted_globals->show_hud_help_text = show;
+	/* port: Stubbs mode only: for every player, as the retail Stubbs game
+	keeps it (port/common/modes/stubbs/game/stubbs_functions.c) */
+	if (stubbs_mode_active())
+	{
+		stubbs_functions_help_text_shown_to_all(show);
+	}
 	return hud_scripted_globals->show_hud_help_text;
 }
 
@@ -334,6 +351,7 @@ void hud_update(
 			}
 		}
 	}
+	HALO2({ void h2_hud_sounds_update(void); /* port: a Halo 2 level's HUD warning sounds, once a tick (h2_hud.c); nothing on any other level */ h2_hud_sounds_update(); })
 	return;
 }
 
@@ -347,13 +365,46 @@ static long get_object_icon_text_index(
 		object_get(object_index)->definition_index)->object.icon_text_index;
 }
 
+/* port: a vehicle's name for its prompts: its icon text index where the
+hud's icon text has that string, else HUD_STATE_TEXT_GENERIC_VEHICLE
+("vehicle"), not "<missing string>": an MCC map's own vehicle can name one
+past the list (#1376). A retail map's vehicles all have theirs. */
+static short hud_vehicle_name_index(
+	long object_index)
+{
+	long list_index = hud_globals->messaging.alternate_icon_text.index;
+	long text_index = get_object_icon_text_index(object_index);
+	struct string_list const *list;
+
+	if (text_index == NONE || list_index == NONE)
+		return (short)text_index;
+	list = unicode_string_list_definition_get(list_index);
+	if (!list || !VALID_INDEX(text_index, list->strings.count))
+		return HUD_STATE_TEXT_GENERIC_VEHICLE;
+	return (short)text_index;
+}
+
 static void hud_show_action_response(
 	long player_index)
 {
 	struct player_datum *player = player_get(player_index);
 	short respawn_failure = players_get_respawn_failure();
-	short item_name_index;
+	short item_name_index; HALO2(extern void hud_h2_prompt_tail_set(short local_player_index, wchar_t const *tail); extern wchar_t const *h2_vehicle_seat_prompt(long vehicle_index, short seat_index, boolean evict); hud_h2_prompt_tail_set(render.local_player_index, NULL);) HALO2({ boolean hud1_zoom_hides_prompt(short); /* port (hud1): no prompt over a Halo 3 scope (hud1_zoom.c) */ if (hud1_zoom_hides_prompt(render.local_player_index)) { hud_enable_custom_state_message(render.local_player_index, FALSE); return; } })
 
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: Forge's monitor (port/common/modes/forge/game/forge.c): its hidden unit's
+	prompt is not its to act on, and one shown as the monitor started (a
+	weapon at the player's feet) is taken off the screen */
+	{
+		extern boolean forge_monitor_hides_prompt(short local_player_index);
+
+		if (forge_monitor_hides_prompt(render.local_player_index))
+		{
+			hud_enable_custom_state_message(render.local_player_index, FALSE);
+			return;
+		}
+	}
+#endif
 	if (respawn_failure != _player_respawn_failure_none &&
 		player->unit_index == NONE)
 	{
@@ -383,6 +434,19 @@ static void hud_show_action_response(
 				_hud_message_respawn_failed_vehicle);
 			return;
 
+		case 5:
+			/* port: Stubbs mode only: the level's script has turned co-op
+			respawns off (player_enable_respawn; players_respawn_coop gives
+			this reason). Which message the retail Stubbs game shows for it
+			is not worked out, so none is shown. Halo never has this
+			reason and still falls to its assert. */
+			if (stubbs_mode_active())
+			{
+				hud_enable_custom_state_message(render.local_player_index, FALSE);
+				return;
+			}
+			/* fallthrough */
+
 		default:
 			match_assert(
 				"c:\\halo\\SOURCE\\interface\\hud.c",
@@ -402,7 +466,7 @@ static void hud_show_action_response(
 	{
 		item_name_index = object_definition_get(
 			object_get(player->action_object_index)->definition_index)->object.icon_text_index;
-	}
+	} HALO2({ /* port: a Halo 2 weapon's prompt in Halo 2's words and its own name, not its stand-in's (h2_hud.c) */ boolean h2_hud_weapon_prompt_show(short local_player_index, long player_index); if (h2_hud_weapon_prompt_show(render.local_player_index, player_index)) return; })
 
 	switch (player->action_result)
 	{
@@ -445,7 +509,7 @@ static void hud_show_action_response(
 		hud_set_state_message_text(
 			render.local_player_index,
 			0,
-			(short)get_object_icon_text_index(unit->object.parent_object_index),
+			hud_vehicle_name_index(unit->object.parent_object_index),
 			FALSE);
 		return;
 	}
@@ -508,7 +572,7 @@ static void hud_show_action_response(
 				hud_set_state_message_icon(
 					render.local_player_index,
 					0,
-					icon);
+					icon); HALO2({ /* port: a Halo 3 weapon's own picture in its prompt, not its stand-in's (h3_hud_messages.c) */ void h3_hud_prompt_weapon_note(short local_player_index, void const *icon, long definition_index); h3_hud_prompt_weapon_note(render.local_player_index, icon, weapon->definition_index); })
 			}
 			else
 			{
@@ -551,7 +615,7 @@ static void hud_show_action_response(
 				hud_set_state_message_icon(
 					render.local_player_index,
 					0,
-					icon);
+					icon); HALO2({ /* port: a Halo 3 weapon's own picture in its prompt, not its stand-in's (h3_hud_messages.c) */ void h3_hud_prompt_weapon_note(short local_player_index, void const *icon, long definition_index); h3_hud_prompt_weapon_note(render.local_player_index, icon, weapon->definition_index); })
 			}
 			else
 			{
@@ -584,8 +648,9 @@ static void hud_show_action_response(
 		hud_set_state_message_text(
 			render.local_player_index,
 			1,
-			item_name_index,
-			FALSE);
+			hud_vehicle_name_index(player->action_object_index),
+			FALSE); HALO2({ /* port: a Halo 3 vehicle's seat prompt names the Halo 3 vehicle, not its stand-in ("driver seat of Ghost" on a Wraith; h3_spec_vehicles.c) */ wchar_t const *h3_vehicle_seat_prompt(long vehicle_index, short seat_index, boolean evict); wchar_t const *h2_tail = h2_vehicle_seat_prompt(player->action_object_index, player->action_seat_index, player->action_result == _player_action_result_evict_from_vehicle); hud_h2_prompt_tail_set(render.local_player_index, h2_tail ? h2_tail : h3_vehicle_seat_prompt(player->action_object_index, player->action_seat_index, player->action_result == _player_action_result_evict_from_vehicle)); })
+		HALO2({ /* port: Halo 3 takes this seat with the button held, and its prompt says so - "Hold RB to drive Warthog", not "Press" (h3_spec_rules.c) */ boolean halo3_mode_active(void); boolean h3_spec_seat_held(long unit_index); void hud_h3_prompt_hold_set(short local_player_index, boolean hold); if (halo3_mode_active()) hud_h3_prompt_hold_set(render.local_player_index, h3_spec_seat_held(player->unit_index)); })
 		return;
 	}
 
@@ -596,14 +661,17 @@ static void hud_show_action_response(
 		hud_set_state_message_text(
 			render.local_player_index,
 			0,
-			(short)get_object_icon_text_index(player->action_object_index),
-			FALSE);
+			hud_vehicle_name_index(player->action_object_index),
+			FALSE); HALO2({ /* port: a Halo 2 or Halo 3 vehicle's own name, not its stand-in's ("flip Ghost" on a Wraith), in one run of text; h2_vehicle_damage.c, h3_spec_vehicles.c (both answer NULL off their levels) */ wchar_t const *h2_vehicle_flip_prompt(long vehicle_index); wchar_t const *h3_vehicle_flip_prompt(long vehicle_index); void hud_h2_prompt_tail_set(short local_player_index, wchar_t const *tail); wchar_t const *h3_flip = h3_vehicle_flip_prompt(player->action_object_index); hud_h2_prompt_tail_set(render.local_player_index, h3_flip ? h3_flip : h2_vehicle_flip_prompt(player->action_object_index)); })
 		return;
 
 	default:
 	{
-		wchar_t state_message[1024];
+		wchar_t state_message[1024]; HALO2(extern boolean h2_rules_level(void);)
 
+		/* (port: a dead player's line on a Halo 2 level is drawn where Halo 2
+		writes it, h2_hud.c's h2_hud_draw_status) */
+		HALO2(if (h2_rules_level() && player->unit_index == NONE) { hud_enable_custom_state_message(render.local_player_index, FALSE); return; })
 		if (game_engine_get_state_message(
 			player_index,
 			state_message,
@@ -703,7 +771,7 @@ static void hud_show_action_response(
 								hud_set_state_message_icon(
 									render.local_player_index,
 									0,
-									icon);
+									icon); HALO2({ void h3_hud_prompt_weapon_note(short local_player_index, void const *icon, long definition_index); h3_hud_prompt_weapon_note(render.local_player_index, icon, candidate_weapon->definition_index); })
 							}
 							else
 							{
@@ -792,6 +860,7 @@ void hud_picked_up_weapon(
 	if (game_engine_bomb_hides_pickup(weapon_definition_index))
 		return;
 #endif
+	HALO2({ /* port: Assault's bomb is the stand-in flag: no "flag" line (h2_assault.c tells its taking) */ boolean h2_assault_hides_pickup(long); if (h2_assault_hides_pickup(weapon_definition_index)) return; })
 	if (local_player_index != NONE)
 	{
 		hud_add_item_message(
@@ -947,7 +1016,10 @@ static void hud_draw_friendly_indicator(
 			interface_get_tag_index(_interface_bitmap_multiplayer_hud),
 			0,
 			0);
-		if (_texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
+		/* port: a map whose multiplayer HUD bitmap has none (a Halo PC
+		campaign map's, SPV3's) draws no indicator: the original read the
+		missing bitmap and crashed the moment a co-op teammate was in view */
+		if (bitmap && _texture_cache_bitmap_get_hardware_format(bitmap, FALSE, TRUE))
 		{
 			position.x =
 				(short)fast_ftol(screen_position.x) - render.camera.viewport_bounds.x0;
@@ -967,9 +1039,10 @@ static void hud_draw_friendly_indicator(
 				&clip,
 #ifdef HALO_CUSTOM_EDITION
 				/* port: at its bitmap's HUD scale */
-				hud_bitmap_group_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)),
+				mcc_cache_tags_loaded() ? mcc_hud_bitmap_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)) :
+					hud_bitmap_group_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)),
 #else
-				1.0f,
+				mcc_hud_bitmap_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)), /* port: MCC bitmap units */
 #endif
 				0.0f,
 				1.0f);
@@ -987,12 +1060,10 @@ static void hud_draw_players(
 
 	if (player_index != NONE)
 	{
-#ifndef HALO_XBOX_CONSOLE
-		/* the native builds' sessions hold more than 16 players */
+		/* port: a session holds as many players as the build's network
+		tables (the Xbox's 16; more on the consoles' 32-player builds and on
+		the desktop) */
 		long teammate_indices[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
-#else
-		long teammate_indices[16];
-#endif
 		long teammate_count = 0;
 		struct data_iterator iterator;
 		struct player_datum *player;
@@ -1005,13 +1076,10 @@ static void hud_draw_players(
 				team_index == player->team_index &&
 				player->unit_index != NONE)
 			{
-#ifndef HALO_XBOX_CONSOLE
-				/* never write past the buffer, whatever the player data holds */
+				/* port: never write past the buffer, whatever the player
+				data holds (the original had no bound, safe at 16 players) */
 				if (teammate_count < (long)NUMBEROF(teammate_indices))
 					teammate_indices[teammate_count++] = iterator.datum_index;
-#else
-				teammate_indices[teammate_count++] = iterator.datum_index;
-#endif
 			}
 		}
 
@@ -1028,8 +1096,12 @@ static void hud_draw_players(
 
 #ifndef HALO_CONSOLE_NO_PLAYER_NAMES
 /* port: in multiplayer and network co-op, players' names above their heads
-(display.player_names: "all", "allies", "enemies" or "none"), a speaker
-beside the name of one talking in voice chat. An ally's goes
+(display.player_names: "all", "allies", "enemies" or "none", the default:
+the Xbox named only the player under the reticle), where the game's host
+allows them (port/linux/game/host_rules.c: its network.allow_player_names, or a
+dedicated server's allow_player_names; a host that says nothing allows none, as
+the Xbox's game had none), a speaker beside the name of one talking in voice
+chat. An ally's goes
 above the triangle the game draws over teammates; an enemy's only within the
 motion sensor's reach, while the view sees them and they are not
 camouflaged, so that it never gives away where they hide. Whose names show
@@ -1045,6 +1117,8 @@ unsigned long config_changes(void);
 machine), and its speaker drawn */
 boolean network_voice_machine_speaking(long machine_index);
 void network_voice_draw_icon(rectangle2d const *bounds, boolean muted, real alpha);
+/* (port/linux/game/host_rules.c) */
+boolean host_rules_player_names(void);
 
 enum
 {
@@ -1066,11 +1140,11 @@ static short hud_player_names_setting(
 		const char *value = config_string("display.player_names");
 
 		read_at = config_changes();
-		setting = _player_names_all;
+		setting = _player_names_none;
 		if (value)
 		{
-			if (!csstrcmp(value, "none"))
-				setting = _player_names_none;
+			if (!csstrcmp(value, "all"))
+				setting = _player_names_all;
 			else if (!csstrcmp(value, "allies") || !csstrcmp(value, "allys"))
 				setting = _player_names_allies;
 			else if (!csstrcmp(value, "enemies"))
@@ -1078,6 +1152,9 @@ static short hud_player_names_setting(
 		}
 	}
 
+	/* (the host's to allow: none where it does not) */
+	if (setting != _player_names_none && !host_rules_player_names())
+		return _player_names_none;
 	return setting;
 }
 
@@ -1134,6 +1211,7 @@ static boolean hud_player_name_in_sight(
 static real hud_player_name_enemy_range(
 	void)
 {
+	HALO2({ /* port: a Halo 2 level's sensor reach, Halo 2's HUD globals' (h2_hud.c) */ int h2_hud_motion_sensor(real *range, real *minimum_speed); real h2_range; if (h2_hud_motion_sensor(&h2_range, NULL)) return h2_range; })
 	return hud_globals ? hud_globals->defaults.motion_sensor_range : 0.0f;
 }
 
@@ -1189,6 +1267,8 @@ static boolean hud_player_name_in_sight_this_tick(
 	return hud_player_name_sight[view][slot].in_sight;
 }
 
+HALO2(static real hud_h2_name_opacity = 1.0f; /* port: the aimed player's name's fade on a Halo 2 level (h2_hud.c), 1 otherwise */)
+
 static void hud_draw_player_name(
 	long player_index,
 	boolean ally,
@@ -1200,7 +1280,10 @@ static void hud_draw_player_name(
 	real_point3d head_position;
 	real_point3d view_position;
 	real_point2d screen_position;
-	wchar_t name[NUMBEROF(player->name) + 1];
+	/* port: (the name the scoreboard shows: game_engine_player_shown_name),
+	with room for Headhunter's skulls after it */
+	wchar_t name[GAME_ENGINE_SHOWN_NAME_LENGTH];
+	wchar_t const *shown;
 	real_argb_color color;
 	rectangle2d bounds;
 	struct font_header *font;
@@ -1247,10 +1330,12 @@ static void hud_draw_player_name(
 		{
 #ifdef HALO_CUSTOM_EDITION
 			/* (the triangle drawn at its bitmap's HUD scale) */
-			y -= (short)(bitmap->registration_point.y *
-				hud_bitmap_group_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)));
+			y -= (short)(bitmap->registration_point.y * (mcc_cache_tags_loaded() ?
+				mcc_hud_bitmap_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud)) :
+				hud_bitmap_group_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud))));
 #else
-			y -= bitmap->registration_point.y;
+			y -= (short)(bitmap->registration_point.y *
+				mcc_hud_bitmap_scale(interface_get_tag_index(_interface_bitmap_multiplayer_hud))); /* port: match the MCC arrow's scale */
 #endif
 		}
 	}
@@ -1260,9 +1345,17 @@ static void hud_draw_player_name(
 	bounds.x1 = x + 160;
 	bounds.y1 = y;
 	bounds.y0 = y - (font->ascending_height + font->descending_height);
-	for (index = 0; index < (short)NUMBEROF(player->name); index++)
-		name[index] = player->name[index];
-	name[NUMBEROF(player->name)] = 0;
+	/* port: a verified player by their Delta name, an impersonation masked,
+	as the scoreboard shows them; else the game name, as the Xbox drew it */
+	shown = game_engine_player_shown_name(player_index, name, NUMBEROF(name));
+	if (shown != name)
+	{
+		for (index = 0; index < (short)NUMBEROF(player->name); index++)
+			name[index] = shown[index];
+		name[NUMBEROF(player->name)] = 0;
+	}
+	/* port: Headhunter's skulls carried after it, "Guven (4)" */
+	headhunter_name_with_skulls(headhunter_player_skulls(player_index), name, NUMBEROF(name));
 	hud_player_name_color(ally, &color);
 	if (ally)
 	{
@@ -1275,9 +1368,28 @@ static void hud_draw_player_name(
 		/* (whole up to four fifths of the range, then fading out) */
 		color.alpha = PIN((enemy_range - distance) / (0.2f * enemy_range), 0.0f, 1.0f);
 	}
+	HALO2(color.alpha *= hud_h2_name_opacity;)
 	/* (centred: 2; scaled about its bottom's middle, over the head) */
 	draw_string_set_draw_mode(font_index, NONE, 2, 0, &color);
 	rasterizer_text_set_scale(hud_player_name_scale(), (real)x, (real)y);
+#ifdef HALO_PORT_CHAT
+	/* port (#2974): an ally's name with color codes in their colors, as
+	chat draws it (chat.colors); an enemy's stays red */
+	{
+		boolean chat_name_colored(wchar_t const *name);
+		void chat_draw_name(rectangle2d const *bounds, long font_index, real_argb_color const *color, wchar_t const *name,
+			boolean centered);
+		wchar_t coded[GAME_ENGINE_SHOWN_NAME_LENGTH + 2];
+		wchar_t const *with_codes = game_engine_player_shown_name_with_codes(player_index, coded, NUMBEROF(coded));
+
+		if (ally && !headhunter_player_skulls(player_index) && chat_name_colored(with_codes))
+		{
+			chat_draw_name(&bounds, font_index, &color, with_codes, TRUE);
+			rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
+			return;
+		}
+	}
+#endif
 	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, name);
 	rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
 	/* (talking in voice chat: the speaker just left of the name, centred on
@@ -1343,6 +1455,19 @@ static void hud_draw_player_names(
 
 #endif /* HALO_CONSOLE_NO_PLAYER_NAMES */
 
+/* port: on a Halo 2 level the player under the reticle has his name over his
+head, as Halo 2 draws it (red for an enemy), not in the Halo CE spot a sixth
+of the way down the screen (game_engine.c). FALSE: not a Halo 2 level, or no
+names drawn in this build (the engine's line then) */
+HALO2(boolean hud_h2_draw_aimed_player_name(long player_index) { extern unsigned char h2_rules_level(void); extern int halo2_mode_menu_over_hud(void); long viewer_index = local_player_get_player_index(render.local_player_index); if (!h2_rules_level() || viewer_index == NONE || player_index == NONE || player_get(player_index)->unit_index == NONE) return FALSE; if (halo2_mode_menu_over_hud()) return TRUE; /* (none over Halo 2's pause menu, drawn in the HUD's place before it) */)
+#ifndef HALO_CONSOLE_NO_PLAYER_NAMES
+HALO2(hud_draw_player_name(player_index, player_get(player_index)->team_index == player_get(viewer_index)->team_index, FALSE, 25.0f); return TRUE;)
+#else
+HALO2(return FALSE;)
+#endif
+HALO2(})
+HALO2(boolean hud_h2_draw_aimed_player_name_faded(long player_index, real opacity) { boolean drawn; hud_h2_name_opacity = opacity; drawn = hud_h2_draw_aimed_player_name(player_index); hud_h2_name_opacity = 1.0f; return drawn; })
+
 static void temporary_hud_draw(
 	void)
 {
@@ -1388,6 +1513,12 @@ static void temporary_hud_draw(
 			&scenario_get_game_globals()->grenades,
 			unit->unit.current_grenade_index,
 			struct game_globals_grenade);
+		/* port: retain MCC inventory counts with bounded tag-name formatting. */
+		if (mcc_grenades_active())
+			snprintf(temporary + csstrlen(temporary), sizeof(temporary) - csstrlen(temporary), "%d %s|n",
+				mcc_grenades_get(player->unit_index, unit->unit.current_grenade_index),
+				tag_name_strip_path(tag_get_name(grenade->projectile.index)));
+		else
 		snprintf(
 			temporary + csstrlen(temporary),
 			sizeof(temporary) - csstrlen(temporary),
@@ -1489,17 +1620,11 @@ is back on the map at every multiple of its period on the clock. */
 static boolean hud_match_timer_setting(
 	void)
 {
-	static boolean setting = FALSE;
-	static unsigned long read_at = (unsigned long)-1;
-
-	/* (read again when Settings changes it) */
-	if (read_at != config_changes())
-	{
-		read_at = config_changes();
-		setting = config_boolean("display.match_timer") != 0;
-	}
-
-	return setting;
+	/* (port, this fork: OpenCE's clock is left out: display.match_timer is
+	ChupathingyCE's, "off", "remaining" or "elapsed", which game_engine.c
+	draws; read as a boolean here it is no setting, and the log said so
+	each time Settings changed) */
+	return FALSE;
 }
 
 static void hud_draw_match_timer(
@@ -1546,20 +1671,23 @@ void hud_draw_screen(
 	long player_index = local_player_get_player_index(render.local_player_index);
 	director_perspective perspective = director_get_perspective(render.local_player_index);
 
-	rasterizer_hud_begin();
-	if (player_index != NONE)
+	rasterizer_hud_begin(); HALO2_HOOK_HUD_MENU();
+	halo_mod_hud_draw(TRUE); /* port: only this view's HUD draws use mod pictures */
+	if (player_index != NONE HALO2(&& !(__extension__ ({ boolean halo3_mode_active(void); boolean halo3odst_mode_active(void); halo3_mode_active() || halo3odst_mode_active(); }) && __extension__ ({ int h3_theater_hud_draw(short); h3_theater_hud_draw(render.local_player_index); /* port: a Halo 3 film's Theater HUD, the watched player's (port/linux/game/halo3/h3_theater.c) */ }))))
 	{
 		struct player_datum *player = player_get(player_index);
+		/* port: related MCC HUD elements share this player's unit safe frame. */
+		mcc_hud_view_begin(player->unit_index);
 
 		if ((!game_engine_running() || game_engine_display_team_indicators()) &&
-			!cinematic_in_progress())
+			!cinematic_in_progress() HALO2(&& !__extension__ ({ extern int h3_hud_waypoints_players_drawn(void); h3_hud_waypoints_players_drawn(); /* port: a Halo 3 level's teammates have its own waypoints (h3_hud_waypoints.c) */ })))
 		{
 			hud_draw_players();
 		}
 
 		/* port: players' names above their heads, in multiplayer and network co-op */
 #ifndef HALO_CONSOLE_NO_PLAYER_NAMES
-		if ((game_engine_running() || network_coop_active()) && !cinematic_in_progress())
+		if ((game_engine_running() || network_coop_active()) && !cinematic_in_progress() HALO2(&& !__extension__ ({ extern int h3_hud_waypoints_players_drawn(void); h3_hud_waypoints_players_drawn(); })))
 			hud_draw_player_names();
 #endif
 		/* port: who a dead network co-op player is watching */
@@ -1576,9 +1704,20 @@ void hud_draw_screen(
 		if (cinematic_in_progress())
 			coop_skip_vote_draw(render.local_player_index);
 #if defined(HALO_PORT_CHAT) || defined(HALO_BROWSER)
-		/* port: text chat's lines (port/linux/game/chat.c; the browser's too) */
-		if (!cinematic_in_progress())
+		/* port: text chat's lines (port/linux/game/chat.c; the browser's too);
+		in network co-op through cinematics too, so the players can talk over a
+		cutscene (only a menu hides them there) */
+		if (!cinematic_in_progress() || network_coop_active())
 			chat_draw(render.local_player_index);
+#endif
+#ifndef HALO_CONSOLE_NO_FORGE
+		/* port: Forge's monitor's HUD (port/common/modes/forge/game/forge.c) */
+		if (!cinematic_in_progress())
+		{
+			extern void forge_draw(short local_player_index);
+
+			forge_draw(render.local_player_index);
+		}
 #endif
 
 		/* port: the match clock, in multiplayer */
@@ -1594,18 +1733,27 @@ void hud_draw_screen(
 			motion_sensor_tick();
 		}
 
-		if (hud_scripted_globals->show_hud)
+		/* port: MCC's Blind skull, "HUD and weapon do not display onscreen" (mcc_skulls.c) */
+		if (hud_scripted_globals->show_hud && !mcc_skull_active(MCC_SKULL_BLIND))
 		{
 			if (perspective != _director_perspective_neutral &&
 				perspective != _director_perspective_scripted &&
 				player->unit_index != NONE)
 			{
-				hud_render_weapon_interface(player);
+				/* port: Stubbs's weapon HUDs are laid out his own way (the dam's
+				track halted drawing one): his HUD is stubbs_player_hud_draw's
+				(Stubbs mode only: port/common/modes/stubbs/game/stubbs_player.c) */
+				if (!stubbs_mode_active() && !shadowrun_mode_hud_replaces_stock() &&
+					!HALO2_HUD_DRAWN(render.local_player_index, player->unit_index))
+					hud_render_weapon_interface(player);
 				hud_show_action_response(player_index);
 				hud_play_unit_sounds(player, hud_scripted_globals->show_hud);
-				hud_render_unit_interface(player);
+				/* port: the Shadowrun prototype's 2005 HUD style draws its own
+				in their place (port/common/modes/shadowrun/game/shadowrun_buy_menu.c) */
+				if (!shadowrun_mode_hud_replaces_stock() && !HALO2_HUD_SHOWN())
+					hud_render_unit_interface(player);
 				hud_render_nav_points(render.local_player_index);
-				hud_render_damage_indicators(render.local_player_index);
+				if (!HALO2_HUD_SHOWN()) hud_render_damage_indicators(render.local_player_index);
 			}
 			else
 			{
@@ -1617,14 +1765,24 @@ void hud_draw_screen(
 		{
 			hud_play_unit_sounds(player, FALSE);
 		}
+		/* port: Stubbs mode's HUD (port/common/modes/stubbs/game/stubbs_player.c) */
+		if (stubbs_mode_active() && hud_scripted_globals->show_hud && player->unit_index != NONE &&
+			!cinematic_in_progress())
+		{
+			stubbs_player_hud_draw(render.local_player_index, player->unit_index);
+		}
 
-		hud_messaging_update(render.local_player_index);
+		hud_messaging_update(render.local_player_index); HALO2({ extern void h2_script_text_draw(short local_player_index); extern void h3_hud_messages_draw(short local_player_index); h2_script_text_draw(render.local_player_index); h3_hud_messages_draw(render.local_player_index); /* port: a Halo 3 level's event lines (h3_hud_messages.c) */ })
 		/* port: network games' text chat, the lines this view's player hears */
 		network_chat_draw(render.local_player_index);
 		/* port: the players' vote running, its box (F1 yes, F2 no) */
 		network_votekick_draw(render.local_player_index);
+		/* port: mods' Lua scripts' draw_text (port/linux/game/lua_chimera_text.c) */
+		lua_scripting_draw_text(render.local_player_index);
+		mcc_hud_view_end(); /* port: no frame choice leaks to another view */
 	}
 
+	halo_mod_hud_draw(FALSE); /* port: subsequent draws use their own textures */
 	rasterizer_hud_end();
 	if (temporary_hud)
 	{

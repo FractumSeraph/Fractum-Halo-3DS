@@ -120,7 +120,12 @@ struct game_options;
 
 #include "cseries/cseries.h"
 #include "game/game.h"
-#include "game_modes.h" /* port: port/linux/game/game_modes.c */
+#include "../../port/linux/game/game_modes.h" /* port: port/linux/game/game_modes.c (by its path: source/game has ChupathingyCE's game_modes.h) */
+#include "stubbs_horde.h" /* port: port/linux/game/stubbs_horde.c */
+#include "stubbs_mode.h" /* port: port/linux/game/stubbs_mode.c */
+#include "stubbs_functions.h" /* port: port/linux/game/stubbs_functions.c */
+#include "stubbs_engine.h" /* port: port/linux/game/stubbs_engine.c */
+#include "stubbs_player.h" /* port: port/linux/game/stubbs_player.c */
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -186,7 +191,11 @@ struct game_options;
 #ifdef HALO_64BIT
 #include "rasterizer/common/rasterizer_common.h"
 #endif
+#include "units/bipeds.h" /* port: bipeds_riding_latch */
+#include "mcc_loading.h" /* port: port/common/mcc/game/mcc_loading.c */
+#include "mcc_cache.h" /* port: mcc_level_name */
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "mcc_loading.h" /* port: port/common/mcc/game/mcc_loading.c */
 #ifdef HALO_PROFILE
 #include "profile_console.h" /* port: port/linux/game/profile_console.c */
 #endif
@@ -196,6 +205,22 @@ struct game_options;
 #include "tag_files/tag_files.h"
 #include "cseries/cseries_windows.h"
 #include "halo_perf_log.h" /* port: console.perf_log */
+#include "game_modes.h" /* port: the game modes layer (docs/modes.md) */
+#include "../../port/linux/game/network_rules.h" /* port: the further options' bytes */
+#include <stddef.h>
+#include "lua_scripting.h" /* port: mods' Lua scripts (port/linux/game/lua_scripting.c) */
+#include "ragdolls.h" /* port: display.ragdolls (port/common/modes/ragdolls/game/ragdolls.c) */
+#include "opensauce_transforms.h" /* port: port/common/modes/opensauce/game/opensauce_transforms.c */
+#include "opensauce_units.h" /* port: port/common/modes/opensauce/game/opensauce_units.c */
+#include "opensauce_bsp_sets.h" /* port: port/common/modes/opensauce/game/opensauce_bsp_sets.c */
+#include "opensauce_scripts.h" /* port: port/common/modes/opensauce/game/opensauce_scripts.c */
+#ifdef HALO_CONSOLE_LOAD_TIMING
+#include "map_load_timing.h" /* port: port/console/game/map_load_timing.c */
+#endif
+
+#ifdef HALO_GAME_MODES
+static void game_mode_options_from_variant_options(void);
+#endif
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -346,6 +371,18 @@ void game_initialize(
 	player_ui_initialize();
 	bink_playback_initialize();
 	progress_bar_initialize();
+	/* port: the Stubbs scripts' activation list, in the game state, in
+	Stubbs mode only (port/linux/game/stubbs_functions.c) */
+	if (stubbs_mode_active())
+	{
+		stubbs_functions_activation_initialize();
+		/* (and the knocked out: port/linux/game/stubbs_horde.c) */
+		stubbs_horde_knockout_initialize();
+		/* (and the special attacks: port/linux/game/stubbs_engine.c) */
+		stubbs_engine_state_initialize();
+		/* (and the attacks the HUD shows: port/linux/game/stubbs_player.c) */
+		stubbs_player_hud_state_initialize();
+	}
 
 	return;
 }
@@ -373,26 +410,48 @@ void game_tick(
 	actors, made the first light from it (Sentry NATIVE-7) */
 	game_state_check_data_arrays();
 	lights_port_recover();
+	/* port: mods' Lua scripts' "pretick" (port/linux/game/lua_scripting.c) */
+	lua_scripting_pretick();
 
 	/* port: a client of another's game, the host's rules (its own cheats and
 	game speed, set before it joined too, put back) */
 	profile_scope(game_tick_cheats_enforce_section, cheats_network_client_enforce();)
 	profile_scope(game_tick_remove_quitting_players_section, remove_quitting_players_from_game();)
 	profile_scope(game_tick_allegiance_section, game_allegiance_update();)
+	HALO_PERF_BEGIN(_halo_perf_tick_units);
 	profile_scope(game_tick_units_section, units_update();)
+	HALO_PERF_END(_halo_perf_tick_units);
 	/* (the host's actors drive the host's units, which a client of the
 	distributed netcode has from the host: its own would fight the host's
 	positions, and could place objects of their own) */
+	HALO_PERF_BEGIN(_halo_perf_tick_ai);
 	if (!network_game_distributed_client())
 		profile_scope(game_tick_ai_section, ai_update();)
 	else
 		profile_scope(game_tick_actors_drive_section, network_actors_drive();)
+	HALO_PERF_END(_halo_perf_tick_ai);
+	stubbs_horde_update(); /* port: Stubbs mode only (port/linux/game/stubbs_horde.c) */
+	stubbs_engine_update(); /* port: Stubbs mode only (port/linux/game/stubbs_engine.c) */
+	HALO_PERF_BEGIN(_halo_perf_tick_units);
 	profile_scope(game_tick_players_before_section, players_update_before_game();)
+	HALO_PERF_END(_halo_perf_tick_units);
 
 	seconds_per_tick = game_globals->players_are_double_speed
 		? 1.0f / (2 * TICKS_PER_SECOND)
 		: 1.0f / TICKS_PER_SECOND;
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: a Forge game's or a layout's effects started when due and its
+	decals laid (port/linux/game/forge_effects.inc); nothing in any other
+	game */
+	{
+		extern void forge_effects_tick(void);
+
+		forge_effects_tick();
+	}
+#endif
+	HALO_PERF_BEGIN(_halo_perf_tick_effects);
 	profile_scope(game_tick_effects_section, effects_update(seconds_per_tick);)
+	HALO_PERF_END(_halo_perf_tick_effects);
 	/* An antenna's chain is a simulation of the Xbox's own step, an update a
 	tick: stepped a frame at a time, its springs, its carry and its points'
 	physics act against the frames' own movement of it, and a vehicle at
@@ -404,21 +463,53 @@ void game_tick(
 		rumble_update();
 		first_person_weapons_update();
 		unlock_global_random_seed();)
+	HALO_PERF_BEGIN(_halo_perf_tick_game_engine);
 	profile_scope(game_tick_game_engine_section, game_engine_update();)
+	HALO_PERF_END(_halo_perf_tick_game_engine);
 	profile_scope(game_tick_editor_section, editor_update();)
 	/* port: in network co-op only the host runs the scripts. A client running
 	them would place the map's actors and objects a second time and make
 	decisions that belong to the host. */
 	if (!(network_game_distributed_client() && network_coop_active()))
+	{
 		profile_scope(game_tick_hs_section, hs_update();)
+	}
+	HALO2(else if (__extension__ ({ boolean halo3_mode_active(void); halo3_mode_active(); })) { /* port: a Halo 3 level's own updates on a network co-op joiner, its scripts the host's (halo2_mode.c) */ extern void halo3_mode_coop_client_update(void); halo3_mode_coop_client_update(); })
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: a Forge game's or a layout's volumes act on what is in them
+	(port/linux/game/forge_volumes.inc); nothing in any other game */
+	{
+		extern void forge_volumes_tick(void);
+
+		forge_volumes_tick();
+	}
+#endif
 	profile_scope(game_tick_recorded_animations_section, recorded_animations_update();)
-	profile_scope(game_tick_objects_section, objects_update();)
+	/* port: an OpenSauce map's actor variant transforms step on, before the
+	objects, as OpenSauce's do (port/common/modes/opensauce/game/opensauce_transforms.c); any
+	other map, nothing */
+	opensauce_transforms_update();
+	/* port: OpenSauce's seat boarding and mounted states, before the
+	objects, as OpenSauce's (port/common/modes/opensauce/game/opensauce_units.c); any other
+	map, nothing */
+	opensauce_units_update();
+	HALO_PERF_BEGIN(_halo_perf_tick_objects);
+	HALO2({ void h3_objphys_tick(void); /* port: a Halo 3 level's crates as rigid bodies (h3_objphys.c) */ h3_objphys_tick(); })
+	profile_scope(game_tick_objects_section, objects_update();) HALO2({ void units_boarding_update(void); void h2_spec_play_tick_end(void); if (h2_boarding_rules()) units_boarding_update(); h2_spec_play_tick_end(); })
+	HALO_PERF_END(_halo_perf_tick_objects);
+	HALO_PERF_BEGIN(_halo_perf_tick_units);
 	profile_scope(game_tick_players_after_section, players_update_after_game();)
+	HALO_PERF_END(_halo_perf_tick_units);
 	profile_scope(game_tick_hud_section, hud_update();)
 	profile_scope(game_tick_player_effect_section, player_effect_update();)
+	/* port: the wind steps once a tick (scenario.c; it stepped by the
+	frames' time) */
+	scenario_tick_update();
 	/* port: and at its end, before the frame draws the lights */
 	game_state_check_data_arrays();
 	lights_port_recover();
+	/* port: mods' Lua scripts' "tick" (lua_scripting.c) */
+	lua_scripting_tick();
 
 	profile_exit(game_update_section);
 	collision_log_end_period();
@@ -450,6 +541,11 @@ void game_initial_pulse(
 	void)
 {
 	struct data_iterator iterator;
+
+	/* port: the map's declared value before scripts run; a load must not read
+	it again (vehicle_riding.c) */
+	vehicle_riding_map_start();
+	bipeds_riding_latch();
 
 	data_iterator_new(&iterator, player_data);
 	while (data_iterator_next(&iterator))
@@ -506,11 +602,36 @@ void game_set_game_variant(
 	{
 		game_variant_global = *variant;
 	}
-	/* port: its PC options, until the network game's are given */
+	/* port: its PC options, until the network game's are given, and no
+	further options (the game modes layer's) until they are */
 	game_variant_options_default(&game_variant_global, &game_variant_options_global);
+#ifdef HALO_GAME_MODES
+	game_mode_options_from_variant_options();
+#endif
 
 	return;
 }
+
+#ifdef HALO_GAME_MODES
+/* port, this fork: the game modes layer's further options (game_modes.c),
+from the gametype's options (game_variant_options from its mode on: the same
+16 bytes, network_rules.h's NETWORK_RULES_OPTION_*) */
+typedef char verify_game_mode_options_bytes[
+	offsetof(struct game_variant_options, starting_plasma_grenades) -
+	offsetof(struct game_variant_options, mode) == NETWORK_RULES_OPTION_PLASMA_GRENADES &&
+	sizeof(struct game_variant_options) - offsetof(struct game_variant_options, mode) == GAME_MODE_OPTIONS_SIZE ? 1 : -1];
+
+static void game_mode_options_from_variant_options(
+	void)
+{
+	byte further[GAME_MODE_OPTIONS_SIZE];
+
+	csmemcpy(further, &game_variant_options_global.mode, sizeof(further));
+	/* (this fork's FORCE TEAM SPAWNS, a byte ChupathingyCE leaves 0) */
+	further[NETWORK_RULES_OPTION_RESERVED_10] = 0;
+	game_mode_options_set(further);
+}
+#endif
 
 void game_set_game_variant_options(
 	struct game_variant_options const *options)
@@ -523,6 +644,9 @@ void game_set_game_variant_options(
 	}
 	else
 		game_variant_options_default(&game_variant_global, &game_variant_options_global);
+#ifdef HALO_GAME_MODES
+	game_mode_options_from_variant_options();
+#endif
 
 	return;
 }
@@ -531,6 +655,21 @@ struct game_variant_options const *game_variant_options_get(
 	void)
 {
 	return &game_variant_options_global;
+}
+
+void game_set_game_mode_options(
+	unsigned char const *options)
+{
+#ifdef HALO_GAME_MODES
+	/* port, this fork: the further options are the gametype's options' own
+	bytes (both machines send them there), so ChupathingyCE's game modes layer
+	takes them from those (game_mode_options_from_variant_options) */
+	(void)options;
+	game_mode_options_from_variant_options();
+	game_mode_variant_overrides(&game_variant_global);
+#else
+	(void)options;
+#endif
 }
 
 void game_set_game_engine_index(
@@ -559,57 +698,70 @@ boolean game_all_quiet(
 	return TRUE;
 }
 
+/* port: says which check made it unsafe, as before (debug_game_save), and
+with HALO_CONSOLE_CHECKPOINT_TRACE keeps its name for main_save_map's trace
+in the log (warthog-xbox #84) */
+#ifdef HALO_CONSOLE_CHECKPOINT_TRACE
+char const *game_save_unsafe_check = NULL;
+#endif
+
+static void game_save_unsafe(
+	char const *check)
+{
+	if (debug_game_save)
+		console_warning("not safe to save: %s", check);
+#ifdef HALO_CONSOLE_CHECKPOINT_TRACE
+	game_save_unsafe_check = check;
+#endif
+} HALO2(long game_state_port_checkpoint_tick(void); boolean main_port_map_lost(void); static char const *game_h2_unsafe_to_save( void) { long last; if (!h2_rules_level()) return NULL; last = game_state_port_checkpoint_tick(); if (last != NONE && game_time_get() <= last + 10 * TICKS_PER_SECOND) return "not_enough_time_since_last_save"; if (main_port_map_lost()) return "game_is_lost"; if (cinematic_can_be_skipped()) return "cinematic_can_be_skipped"; return NULL; })
+
 boolean game_safe_to_save(
 	void)
 {
 	boolean safe = TRUE;
 
+#ifdef HALO_CONSOLE_CHECKPOINT_TRACE
+	game_save_unsafe_check = NULL;
+#endif
+
 	if (ai_enemies_can_see_player())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: ai_enemies_can_see_player");
+		game_save_unsafe("ai_enemies_can_see_player");
 		safe = FALSE;
 	}
 	if (safe && dangerous_projectiles_near_player())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: dangerous_projectiles_near_player");
+		game_save_unsafe("dangerous_projectiles_near_player");
 		safe = FALSE;
 	}
 	if (safe && dangerous_items_near_player())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: dangerous_items_near_player");
+		game_save_unsafe("dangerous_items_near_player");
 		safe = FALSE;
 	}
 	if (safe && dangerous_effects_near_player())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: dangerous_effects_near_player");
+		game_save_unsafe("dangerous_effects_near_player");
 		safe = FALSE;
 	}
 	if (safe && any_unit_is_dangerous())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: any_unit_is_dangerous");
+		game_save_unsafe("any_unit_is_dangerous");
 		safe = FALSE;
 	}
 	if (safe && any_player_is_in_the_air())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: any_player_is_in_the_air");
+		game_save_unsafe("any_player_is_in_the_air");
 		safe = FALSE;
 	}
 	if (safe && any_player_is_dead())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: any_player_is_dead");
+		game_save_unsafe("any_player_is_dead");
 		safe = FALSE;
 	}
 	if (safe && vehicle_moving_near_any_player())
 	{
-		if (debug_game_save)
-			console_warning("not safe to save: vehicle_moving_near_any_player");
+		game_save_unsafe("vehicle_moving_near_any_player");
 		safe = FALSE;
 	}
 
@@ -632,7 +784,7 @@ boolean game_is_cooperative(
 	void)
 {
 	return player_spawn_count > 1;
-}
+} HALO2(void game_loading_screen_end(void); boolean h2_loading_begin(void); void h2_loading_end(void); boolean h2_loading_reveal_begin(void); static boolean game_loading_screen_level_in; void h2_loading_prepare(char const *map_name); boolean game_loading_screen_h2_begin(char const *map_name); static void game_loading_screen_shaders_wait(void); void game_loading_screen_h2_hooks(boolean on); void game_loading_screen_h2_wait(void);)
 
 boolean game_load(
 	struct game_options *options)
@@ -657,6 +809,7 @@ boolean game_load(
 		game_options_verify(options));
 
 	random_seed_debug_log(TRUE);
+	mcc_loading_begin(options->map_name); /* port: no-op for Xbox/CE loads */
 	csmemcpy(&game_globals->options, options, sizeof(*options));
 	/* port: debug.determinism's games all play from one seed
 	(port/linux/game/determinism_check.c) */
@@ -667,7 +820,11 @@ boolean game_load(
 	{
 		game_globals->map_loaded = TRUE;
 	}
+#ifdef HALO_CONSOLE_LOAD_TIMING
+	map_load_timing_step("scenario");
+#endif
 
+	mcc_loading_end(game_globals->map_loaded); /* port: includes failed MCC loads */
 	return game_globals->map_loaded;
 }
 
@@ -692,19 +849,38 @@ void game_initialize_for_new_map(
 	real_math_reset_precision();
 	rasterizer_initialize_for_new_map();
 	game_state_initialize_for_new_map();
+	/* port: an OpenSauce map's scripts' runtime values and its BSPs' sets
+	start over with each new game of it, as OpenSauce's do, before the
+	scenario loads a BSP or the scripts run (port/common/modes/opensauce/game/opensauce_scripts.c,
+	opensauce_bsp_sets.c); nothing for any other map */
+	opensauce_scripts_initialize_for_new_map();
+	opensauce_bsp_sets_initialize_for_new_map();
 	game_time_initialize_for_new_map();
 	interface_initialize_for_new_map();
 	game_allegiance_initialize_for_new_map();
 	players_initialize_for_new_map();
 	scenario_initialize_for_new_map();
 	objects_initialize_for_new_map();
+	/* port: (Stubbs mode only: port/linux/game/stubbs_functions.c) */
+	if (stubbs_mode_active())
+	{
+		stubbs_functions_activation_initialize_for_new_map();
+		stubbs_horde_knockout_initialize_for_new_map();
+		stubbs_engine_state_initialize_for_new_map();
+		stubbs_player_hud_state_initialize_for_new_map();
+	}
 	/* nothing of the distributed netcode's carried into the new game
 	(port/linux/game/network_distributed.c), before anything of the map
 	makes an object: a client makes the map's objects, and the game type's
 	(the flags of capture the flag, game_engine_initialize_for_new_map), at
 	the host's indices, not its own objects' of the last game's */
 	network_distributed_new_game();
-	render_interpolation_reset();
+	render_interpolation_reset(); HALO2(/* port: the last map's physics props let go (ragdolls_props.c) */ ragdolls_props_reset();)
+#ifdef HALO_PORT_RAGDOLLS
+	/* port: the last map's ragdolls let go, and its level's mesh
+	(port/common/modes/ragdolls/game/ragdolls.c) */
+	ragdolls_new_map();
+#endif
 	render_initialize_for_new_map();
 	structures_initialize_for_new_map();
 	breakable_surfaces_initialize_for_new_map();
@@ -720,6 +896,16 @@ void game_initialize_for_new_map(
 	game_sound_initialize_for_new_map();
 	weather_particle_systems_initialize_for_new_map();
 	point_physics_initialize_for_new_map();
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: a Forge game's or a layout's teleporters (and game type
+	objects) as the map's netgame flags, before the game type reads them
+	(port/linux/game/forge_netgame.inc); any other game the map's own */
+	{
+		extern void forge_netgame_flags_prepare(void);
+
+		forge_netgame_flags_prepare();
+	}
+#endif
 	game_engine_initialize_for_new_map();
 	game_statistics_start();
 	update_server_new();
@@ -740,8 +926,20 @@ void game_initialize_for_new_map(
 		ai_place();
 	/* (the map's objects, placed as on the host: a distributed client's own
 	from now on go elsewhere, port/linux/game/network_objects.c) */
-	network_objects_placed();
+	network_objects_placed(); SERVER_BOTS(server_bots_map_loaded();)
 	ui_widgets_safe_to_load(TRUE);
+	/* port: mods' Lua scripts: the map's load, and their "map load"
+	(port/linux/game/lua_scripting.c) */
+	lua_scripting_map_load();
+	/* port: the [tuning] knobs and the look (display.look) the map is drawn
+	with, a line in the log for each game (port/linux/src/port_config.c) */
+	{
+		void config_tuning_log(const char *where);
+		void config_look_log(const char *where);
+
+		config_tuning_log("map");
+		config_look_log("map");
+	}
 #ifdef HALO_XBOX_CONSOLE
 	/* port: a test build of more than 16 players logs its memory at each
 	map's start (port/xbox/src/xbox_memory.c; nothing in a stock build) */
@@ -866,15 +1064,33 @@ void game_dispose(
 	return;
 }
 
-void game_precache_new_map(
+/* port: a map's precache; refusable, a map that can't be copied into the
+cache (its file missing, cut short or damaged) returns FALSE, the game as it
+was, where the Xbox's took it for a damaged disc (display_error_damaged_media),
+whose error stops the game for good (game_precache_new_map_refusable) */
+static boolean game_precache_map(
 	char *map_name,
-	boolean blocking)
+	boolean blocking,
+	boolean refusable)
 {
 	long map_status;
 	/* port: display.loading_screen */
 	unsigned long hold_milliseconds = blocking ? game_loading_screen_hold_milliseconds(map_name) : 0;
 	unsigned long hold_start = system_milliseconds();
 
+	/* port: an MCC level's own loading screen, which shows while it is
+	converted (game_load: mcc_loading_begin), is the one held for the
+	least time, instead of a timed screen before it (#1240) */
+	if (hold_milliseconds > 0 && mcc_level_name(map_name))
+	{
+		mcc_loading_hold(hold_milliseconds);
+		hold_milliseconds = 0;
+	}
+
+#ifdef HALO_CONSOLE_LOAD_TIMING
+	if (blocking)
+		map_load_timing_begin(map_name, cache_files_precache_map_loaded(map_name));
+#endif
 	if (!cache_files_precache_map_loaded(map_name))
 	{
 		if (cache_files_precache_in_progress() &&
@@ -892,12 +1108,26 @@ void game_precache_new_map(
 		}
 
 		if (!cache_files_precache_in_progress() &&
-			!cache_files_precache_map_begin(map_name, blocking))
+			!cache_files_precache_map_begin(map_name, blocking && !refusable))
 		{
+			/* port: an MCC level that isn't there (mcc_cache_require
+			wrote why to debug.txt and queued it for the menus) is not
+			waited for: nothing is being copied. The load that follows
+			fails too and goes back to the menus (mcc_main_load_failed,
+			or the network game's own failure) */
+			if (mcc_level_name(map_name))
+			{
+				error(_error_silent, "mcc: %s can't be loaded; not waiting for it", map_name);
+				mcc_loading_hold(0);
+				return FALSE;
+			}
 			error(
 				_error_silent,
 				"shouldn't be here... map '%s' doesn't exist",
 				map_name);
+			/* port: (refused: the game as it was) */
+			if (blocking && refusable)
+				return FALSE;
 			if (blocking)
 			{
 				match_vassert(
@@ -912,8 +1142,9 @@ void game_precache_new_map(
 		if (blocking)
 		{
 			struct game_runtime_globals_prefix *globals = game_globals;
-#ifdef HALO_CONSOLE_MAP_LOAD_HOOKS
-			/* port: the console's renderer (the Switch's: port/switch/guest/dk_shaders.c) */
+#ifdef HALO_MAP_LOAD_HOOKS
+			/* port: the renderer's (the desktop's and Android's: port/linux/src/d3d8_shader_prep.inl; the
+			Switch's: port/switch/guest/dk_shaders.c) */
 			extern int d3d8_gl_map_waiting(void);
 			extern float d3d8_gl_map_progress(void);
 #endif
@@ -932,10 +1163,10 @@ void game_precache_new_map(
 					cache_files_precache_is_copying_map(map_name));
 			ui_widget_load_progress_widget();
 			progress_bar_begin(global_scenario_index != NONE);
-#ifdef HALO_CONSOLE_MAP_LOAD_HOOKS
+#ifdef HALO_MAP_LOAD_HOOKS
 			/* port: the map's shaders are compiled under the loading screen,
-			which stays up for them once the map is read, for ten seconds at
-			most from here (port/switch/guest/dk_shaders.c) */
+			which stays up for them once the map is read, for some seconds at
+			most from here (port/linux/src/d3d8_shader_prep.inl, port/switch/guest/dk_shaders.c) */
 			{
 				extern void d3d8_gl_map_loading(const char *name);
 
@@ -948,12 +1179,14 @@ void game_precache_new_map(
 				/* port: (asked until it is done, then held) */
 				if (!map_status)
 				{
-					map_status = cache_files_precache_map_status(
-						&game_globals->loading_progress);
+					/* port: (no copy going: nothing will finish, #1149) */
+					map_status = cache_files_precache_in_progress() ?
+						cache_files_precache_map_status(&game_globals->loading_progress) :
+						_cached_map_file_failed;
 				}
-#ifdef HALO_CONSOLE_MAP_LOAD_HOOKS
+#ifdef HALO_MAP_LOAD_HOOKS
 				/* port: the loading screen's progress is half the map's copy and half its shaders
-				(port/switch/guest/dk_shaders.c), never going back, so that its light sweeps across the whole
+				(d3d8_shader_prep.inl, port/switch/guest/dk_shaders.c), never going back, so that its light sweeps across the whole
 				time it is up and not across the copy alone, then dark through the shaders' wait */
 				{
 					static real shown;
@@ -980,7 +1213,7 @@ void game_precache_new_map(
 				main_present_frame();
 			}
 			while (!map_status ||
-#ifdef HALO_CONSOLE_MAP_LOAD_HOOKS
+#ifdef HALO_MAP_LOAD_HOOKS
 				(map_status == _cached_map_file_success && d3d8_gl_map_waiting()) ||
 #endif
 				(map_status != _cached_map_file_failed &&
@@ -988,6 +1221,17 @@ void game_precache_new_map(
 
 			progress_bar_end();
 			ui_widgets_close_all();
+			/* port: (refused, its copy ended: the cache slot is emptied as
+			the copy fails) */
+			if (map_status == _cached_map_file_failed && refusable)
+			{
+				error(_error_silent, "the copy of map '%s' into the cache failed", map_name);
+				cache_files_precache_map_abandon();
+				globals = game_globals;
+				globals->map_load_in_progress = FALSE;
+				globals->loading_progress = 0.0f;
+				return FALSE;
+			}
 			if (map_status == _cached_map_file_failed)
 				display_error_damaged_media();
 			cache_files_precache_map_end();
@@ -1000,6 +1244,17 @@ void game_precache_new_map(
 			globals->loading_progress = 1.0f;
 		}
 	}
+#ifdef HALO_CONSOLE_CACHE_FILES_BY_USE
+	/* port: (cache_files_windows.c) */
+	else if (blocking)
+	{
+		extern void cache_files_precache_map_used(const char *map_name);
+
+		cache_files_precache_map_used(map_name);
+		if (hold_milliseconds > 0)
+			game_loading_screen_hold(hold_start, hold_milliseconds);
+	}
+#endif
 	else if (hold_milliseconds > 0)
 	{
 		/* port: a map already in its cache file loads at once; the loading
@@ -1009,6 +1264,9 @@ void game_precache_new_map(
 
 	if (blocking)
 	{
+#ifdef HALO_CONSOLE_LOAD_TIMING
+		map_load_timing_step("loading screen");
+#endif
 		match_assert(
 			"c:\\halo\\SOURCE\\game\\game.c",
 			0x123,
@@ -1021,12 +1279,56 @@ void game_precache_new_map(
 			player_ui_remember_player1_profile(TRUE);
 	}
 
-	return;
+	return TRUE;
+}
+
+/* port: a blocking precache - a map's load - marked for Halo 3 mode, whose
+level's own loading screen goes up for it and not for the lobby's precache
+before it, which reads the level's header while the host's countdown runs
+(halo2_mode.c) */
+static boolean game_precache_map_marked(
+	char *map_name,
+	boolean blocking,
+	boolean refusable)
+{
+	boolean result;
+
+	HALO2(void halo2_mode_level_load(char const *map_name, boolean on); if (blocking) halo2_mode_level_load(map_name, TRUE);)
+	result = game_precache_map(map_name, blocking, refusable);
+	HALO2(if (blocking) halo2_mode_level_load(map_name, FALSE);)
+
+	return result;
+}
+
+boolean game_precache_new_map(
+	char *map_name,
+	boolean blocking)
+{
+	return game_precache_map_marked(map_name, blocking, FALSE);
+}
+
+/* port: a map precached, blocking, as game_precache_new_map does, but a map
+that can't be copied into the cache returns FALSE with nothing of the current
+game disposed of (main_change_map_name, network_game_create_game_objects).
+Based on work by goatbutt and the OpenH1 team. */
+boolean game_precache_new_map_refusable(
+	char *map_name)
+{
+	return game_precache_map_marked(map_name, TRUE, TRUE);
 }
 
 void game_dispose_from_old_map(
 	void)
 {
+	/* port: the map's Lua scripts' "unload", and they close
+	(port/linux/game/lua_scripting.c) */
+	lua_scripting_map_unload(); SERVER_BOTS(server_bots_map_disposed();)
+	/* port: and its film ends and is kept (port/linux/game/films.c) */
+	{
+		void film_record_game_end(void);
+
+		film_record_game_end();
+	}
 #ifdef HALO_XBOX_CONSOLE
 	/* port: and at its end, with the objects' peaks over it */
 	{
@@ -1096,6 +1398,8 @@ void game_frame(
 		585,
 		game_globals->active);
 
+	/* port: mods' Lua scripts' "preframe" (port/linux/game/lua_scripting.c) */
+	lua_scripting_preframe();
 	collision_log_begin_period(1);
 	particles_update(frame_dt);
 	contrails_update(frame_dt);
@@ -1108,6 +1412,8 @@ void game_frame(
 	rasterizer_frame_update(frame_dt);
 	numeric_countdown_timer_update();
 	collision_log_end_period();
+	/* port: and their "frame" */
+	lua_scripting_frame();
 
 	return;
 }
@@ -1187,6 +1493,14 @@ static unsigned long game_loading_screen_hold_milliseconds(
 
 	if (!config_boolean("display.loading_screen") || !_stricmp(tag_name_strip_path(map_name), "ui"))
 		return 0;
+	/* port: Halo 2 mode's main menu is its own map (main_load_ui_scenario), not ui: held for none either, as Halo 2
+	loads its main menu between games with no wait (else three holds, one for each of its precaches, about 12 s of
+	black after a network game) */
+	HALO2(if (HALO2_MODE() && !_stricmp(map_name, HALO2_SHELL_MAP("levels\\ui\\ui"))) return 0;)
+	/* port: nor a Halo 3 level: made as it loads, for seconds, its own screen
+	up over the make (h2_loading.c), as Halo 3's was, with no wait of the disc's
+	before it - held, the 4 s came before the make began, the network silent */
+	HALO2(if (__extension__ ({ boolean halo3_mode_active(void); halo3_mode_active(); })) return 0;)
 #ifdef HALO_GAME_BROWSER
 	{ boolean dedicated_server_active(void);
 	  boolean probe_active(void);

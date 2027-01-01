@@ -8,6 +8,11 @@ threads, asynchronous procedure calls, time, memory and debug output.
 #include "platform.h"
 #include "posix.h"
 #include "thread_stop.h"
+#include "log_paths.h"
+#include "port_config.h"
+#ifdef HALO_SERVER
+#include "server_log_quiet.h"
+#endif
 
 #include <errno.h>
 #include <sched.h>
@@ -27,31 +32,90 @@ threads, asynchronous procedure calls, time, memory and debug output.
 
 /* ---------- logging */
 
+/* while on (platform_log_durable), each line is on the disk before
+platform_log returns, not only handed to the system: for the lines before a
+step that can hang the computer or reset its graphics (bgfx's Vulkan start,
+game issue #2206), which a restart would otherwise lose. The desktops' and
+Android's (posix_sync); elsewhere the lines are written as always */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+#define PLATFORM_LOG_CAN_SYNC 1
+#endif
+static int platform_log_sync_lines;
+
+void platform_log_durable(int on)
+{
+	platform_log_sync_lines = on;
+}
+
+/* platform_log_stderr_only's: no log file this run */
+static int platform_log_no_file;
+
+void platform_log_stderr_only(void)
+{
+	platform_log_no_file = 1;
+}
+
+#ifdef HALO_64BIT
+/* the log's file, opened to add a line; one grown past PLATFORM_LOG_ROLL_SIZE
+rolled to debug.old.txt beside it first (the one before let go). The
+game's own lines roll at 64 MB (errors.c, which counts what it writes); a
+dedicated server whose lines are mostly these grew past that for good, so
+these roll too, by the file's real size, a little later */
+#define PLATFORM_LOG_ROLL_SIZE (96L * 1024 * 1024)
+
+static FILE *platform_log_open(
+	const char *path)
+{
+	FILE *handle = fopen(path, "a");
+	long size;
+	size_t length = strlen(path);
+
+	if (!handle || length < 9 || strcmp(path + length - 9, "debug.txt") || fseek(handle, 0, SEEK_END) ||
+		(size = ftell(handle)) < PLATFORM_LOG_ROLL_SIZE)
+	{
+		return handle;
+	}
+	fclose(handle);
+	{
+		char old_path[1100];
+
+		snprintf(old_path, sizeof(old_path), "%.*sdebug.old.txt", (int)(length - 9), path);
+		remove(old_path);
+		rename(path, old_path);
+	}
+	handle = fopen(path, "a");
+	if (handle)
+		fprintf(handle, PLATFORM_LOG_PREFIX "debug.txt was full: its earlier lines are in debug.old.txt\n");
+	return handle;
+}
+#endif
+
 void platform_log(const char *format, ...)
 {
 	va_list arguments;
-#ifdef HALO_64BIT
 	char buffer[2048];
+#ifdef HALO_64BIT
 	FILE *handle;
 #endif
 
+	va_start(arguments, format);
+	vsnprintf(buffer, sizeof(buffer), format, arguments);
+	va_end(arguments);
+	/* (the home folder as ~, unless debug.log_full_paths: log_paths.h) */
+	log_paths_redact_line(buffer, sizeof(buffer));
 	/* (a console whose standard error is its debug channel gets the line
 	from console_debug_print below: HALO_CONSOLE_DEBUG_CHANNEL) */
 #ifndef HALO_CONSOLE_DEBUG_CHANNEL
-	fputs(PLATFORM_LOG_PREFIX, stderr);
+#ifdef HALO_SERVER
+	/* (the client's screen, audio, menu and HUD lines: the log file and the
+	control panel only, server_log_quiet.h) */
+	if (!server_log_quiet(buffer))
 #endif
-	va_start(arguments, format);
-#ifdef HALO_64BIT
-	vsnprintf(buffer, sizeof(buffer), format, arguments);
-#else
-	vfprintf(stderr, format, arguments);
-#endif
-	va_end(arguments);
-#if defined(HALO_64BIT) && !defined(HALO_CONSOLE_DEBUG_CHANNEL)
-	fputs(buffer, stderr);
-#endif
-#ifndef HALO_CONSOLE_DEBUG_CHANNEL
-	fputc('\n', stderr);
+	{
+		fputs(PLATFORM_LOG_PREFIX, stderr);
+		fputs(buffer, stderr);
+		fputc('\n', stderr);
+	}
 #endif
 #ifdef HALO_CONSOLE_DEBUG_CHANNEL
 	{
@@ -60,10 +124,7 @@ void platform_log(const char *format, ...)
 		void console_debug_print(const char *text);
 		char line[2048];
 
-		va_start(arguments, format);
-		snprintf(line, sizeof(line) - 2, "halo: ");
-		vsnprintf(line + 6, sizeof(line) - 8, format, arguments);
-		va_end(arguments);
+		snprintf(line, sizeof(line) - 2, "halo: %s", buffer);
 		strcat(line, "\r\n");
 		console_debug_print(line);
 	}
@@ -73,47 +134,74 @@ void platform_log(const char *format, ...)
 		/* the dedicated server's recent log, for its control API
 		(server/platform/server_control.c) */
 		void server_control_log(const char *text);
-		char line[2048];
 
-		va_start(arguments, format);
-		vsnprintf(line, sizeof(line), format, arguments);
-		va_end(arguments);
-		server_control_log(line);
+		server_control_log(buffer);
 	}
 #endif
 #ifdef HALO_64BIT
-
+	if (platform_log_no_file)
+		return;
 	{
 		/* the game's log, in the logs folder once it is known (xbox_files.c,
 		platform_folder): an application's working directory is / */
 		extern char platform_log_path[];
 
 		char folder[1024], path[1100];
+		/* (before then, paths.logs, else a named save root's logs/, as
+		platform_folder will have them: from the environment until
+		config.toml is read, as reading it logs as it goes, then from the
+		settings, so a save root named only in config.toml has the lines from
+		there on) */
+		const int loaded = !platform_log_path[0] && config_loaded_yet();
+		const char *logs = loaded ? config_string("paths.logs") : getenv("HALO_LOG_ROOT");
+		const char *saves = !PLATFORM_LOGS_FOLLOW_SAVES ? NULL :
+			loaded ? config_string("paths.saves") : getenv("HALO_SAVE_ROOT");
 
-		handle = platform_log_path[0] ? fopen(platform_log_path, "a") : NULL;
-		/* (before then, the logs folder in the application's folder, when
-		it has one: the macOS application's, or an AppImage's, port_config.c) */
-		if (!platform_log_path[0] && platform_app_folder(folder, sizeof(folder)))
+		handle = platform_log_path[0] ? platform_log_open(platform_log_path) : NULL;
+		if (!platform_log_path[0] && port_folder_logs_override(logs, saves, folder, sizeof(folder)))
+		{
+			char *separator;
+
+			/* (each folder along it: the save root may be new) */
+			for (separator = strpbrk(folder + 1, "/\\"); separator; separator = strpbrk(separator + 1, "/\\"))
+			{
+				char kept = *separator;
+
+				*separator = '\0';
+				posix_make_directory(folder);
+				*separator = kept;
+			}
+			posix_make_directory(folder);
+			snprintf(path, sizeof(path), "%s/debug.txt", folder);
+			handle = platform_log_open(path);
+		}
+		/* (else the logs folder in the application's folder, when it has
+		one: the macOS application's, or an AppImage's, port_config.c) */
+		else if (!platform_log_path[0] && platform_app_folder(folder, sizeof(folder)))
 		{
 			snprintf(path, sizeof(path), "%s/logs", folder);
 			posix_make_directory(path);
 			snprintf(path, sizeof(path), "%s/logs/debug.txt", folder);
-			handle = fopen(path, "a");
+			handle = platform_log_open(path);
 		}
 	}
 	/* (else a logs folder there already, else where the log was before
 	there were logs folders) */
 	if (!handle)
-		handle = fopen("assets/logs/debug.txt", "a");
+		handle = platform_log_open("assets/logs/debug.txt");
 	if (!handle)
-		handle = fopen("logs/debug.txt", "a");
+		handle = platform_log_open("logs/debug.txt");
 	if (!handle)
-		handle = fopen("assets/debug.txt", "a");
+		handle = platform_log_open("assets/debug.txt");
 	if (!handle)
-		handle = fopen("debug.txt", "a");
+		handle = platform_log_open("debug.txt");
 	if (handle)
 	{
 		fprintf(handle, PLATFORM_LOG_PREFIX "%s\n", buffer);
+#ifdef PLATFORM_LOG_CAN_SYNC
+		if (platform_log_sync_lines && fflush(handle) == 0)
+			posix_sync(fileno(handle));
+#endif
 		fclose(handle);
 	}
 #endif
@@ -635,6 +723,7 @@ static void *thread_main(void *context)
 	it starts: the game's threads do not see thread_stop.h's signal) */
 	snprintf(name, sizeof(name), "game thread at %p", (void *)thread->start);
 	stop_slot = thread_stop_enter(name, 0);
+	thread_stop_started();
 	exit_code = thread->start(thread->parameter);
 	thread_stop_leave(stop_slot);
 
@@ -823,6 +912,16 @@ static unsigned long long platform_clock_nanoseconds(void)
 	return value - __atomic_load_n(&start, __ATOMIC_RELAXED);
 }
 
+void platform_sleep_ms(unsigned long milliseconds)
+{
+	SleepEx(milliseconds, FALSE);
+}
+
+unsigned long long platform_microseconds(void)
+{
+	return platform_clock_nanoseconds() / 1000ULL;
+}
+
 DWORD WINAPI GetTickCount(void)
 {
 	return (DWORD)(platform_clock_nanoseconds() / 1000000ULL);
@@ -833,8 +932,53 @@ microsecond counter instead: coarse enough that 32-bit intermediate
 arithmetic in the game stays in range, fine enough for frame timing. */
 #define PLATFORM_PERFORMANCE_FREQUENCY 1000000ULL
 
+/* debug.fixed_step (HALO_FIXED_STEP): a repeatable run, for the draw hash
+(debug.draw_hash, tools/draw_hash.py). The performance counter, which the
+game times its frames by (main.c's main_update_time_unthrottled, with
+display.interpolation on), stands still between frames and moves a
+thirtieth of a second at each one presented (platform_fixed_step_frame,
+d3d8_gl.c): every frame is one tick of game time however long it took to
+draw, so frame n of two runs is the same moment, and what the renderer
+keeps from frame to frame (an object's lighting eased toward its new one)
+is the same too (each game also starts from the same random numbers:
+determinism_check.c). The counter is otherwise used only for the game's
+profiling. From Lord BirchWood's Vita port (its HALO_FIXED_DT). A console
+has it with its developer tools only (HALO_CONSOLE_NO_DRAW_HASH) */
+#ifndef HALO_CONSOLE_NO_DRAW_HASH
+static int fixed_step = -1;
+/* (a count of frames in a word every build has atomics for: the 32-bit
+consoles have none of 64 bits, and the count wraps after 4 years) */
+static unsigned long fixed_step_frames;
+
+int platform_fixed_step(void)
+{
+	if (fixed_step < 0)
+		fixed_step = config_boolean("debug.fixed_step") ? 1 : 0;
+	return fixed_step;
+}
+
+void platform_fixed_step_frame(void)
+{
+	if (platform_fixed_step())
+		__atomic_add_fetch(&fixed_step_frames, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 BOOL WINAPI QueryPerformanceCounter(LARGE_INTEGER *count)
 {
+#ifndef HALO_CONSOLE_NO_DRAW_HASH
+	if (platform_fixed_step())
+	{
+		/* (33334 microseconds a frame, every frame: a thirtieth rounded
+		down to whole microseconds came as 33333 or 33334, and the game's
+		ticks then fell one, none or two to a frame, in a pattern that
+		depended on the frames before the map. A frame a hair longer than
+		a tick is one tick, until the extra adds up to a whole one, every
+		50,000 frames) */
+		count->QuadPart = (LONGLONG)((unsigned long long)__atomic_load_n(&fixed_step_frames, __ATOMIC_RELAXED) * 33334ULL);
+		return TRUE;
+	}
+#endif
 	count->QuadPart = (LONGLONG)(platform_clock_nanoseconds() / (1000000000ULL / PLATFORM_PERFORMANCE_FREQUENCY));
 	return TRUE;
 }

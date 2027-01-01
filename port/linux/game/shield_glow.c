@@ -35,7 +35,8 @@ machines.
 #include "camera/observer.h"
 #include "game/players.h"
 #include "objects/object_lights.h"
-#include "network_shield_effects.h"
+#include "network_host_policy.h"
+#include "overshield_effect.h"
 
 #include <math.h>
 #include <string.h>
@@ -48,9 +49,7 @@ unsigned long config_changes(void);
 /* object_lights.c (port) */
 long light_port_glow_definition_get(void);
 boolean light_port_glow_set(long light_index, long object_index, real_rgb_color const *color, real radius);
-/* port/linux/game/overshield_effect.c */
-real overshield_effect_flare(long unit_index);
-real_rgb_color const *overshield_effect_glow_color(void);
+long light_port_glow_new(long object_index, real_point3d const *position);
 
 enum
 {
@@ -94,7 +93,7 @@ static real shield_glow_scale = 1.f;
 
 /* display.shield_glow, and its intensity (display.shield_glow_intensity):
 "default", or "light_show", three times as bright and as far; in a network
-game, the host's (network_shield_effects.c) */
+game, the host's (network_host_policy.c) */
 static boolean shield_glow_enabled(
 	void)
 {
@@ -125,12 +124,9 @@ light definition to draw it with) */
 static long shield_glow_light_new(
 	long unit_index)
 {
-	long definition_index = light_port_glow_definition_get();
-
-	if (definition_index == NONE)
-		return NONE;
-	return light_new_unattached(definition_index, unit_index, 0, (real_point3d const *)global_zero_vector3d,
-		global_forward3d, 0.0f);
+	/* (object_lights.c's glow light: ChupathingyCE's light_port_glow_new, which
+	marks it the port's, as light_port_glow_set wants it since 0.9.1) */
+	return light_port_glow_new(unit_index, (real_point3d const *)global_zero_vector3d);
 }
 
 /* how far a point is from the nearest local player's camera */
@@ -164,6 +160,9 @@ static real shield_glow_flare(
 	short source;
 	real value;
 	real peak;
+	real overshield;
+	real_rgb_color overshield_color;
+	boolean has_overshield;
 
 	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
 		return 0.f;
@@ -178,21 +177,18 @@ static real shield_glow_flare(
 	if (source < 1 || source > 4)
 		return 0.f;
 	value = object->object.outgoing_function_values[source - 1];
-	/* (an overshield: lit as it rises, then whole while it lasts) */
-	{
-		real overshield = overshield_effect_flare(unit_index);
-
-		if (overshield >= 0.f)
-			value = overshield;
-	}
+	/* (one sample keeps the glow's hue and rise on the same layer) */
+	has_overshield = overshield_effect_light_sample(unit_index, &overshield_color, &overshield);
+	if (has_overshield)
+		value = overshield;
 	if (!(value > 0.f))
 		return 0.f;
 	value = (real)pow((double)value, (double)plasma->intensity_exponent);
 
 	*color = plasma->perpendicular_color;
 	/* (an overshield: its own color) */
-	if (overshield_effect_flare(unit_index) >= 0.f)
-		*color = *overshield_effect_glow_color();
+	if (has_overshield)
+		*color = overshield_color;
 	peak = MAX(color->red, MAX(color->green, color->blue));
 	if (!(peak > 0.f))
 		return 0.f;

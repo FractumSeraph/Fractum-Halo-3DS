@@ -283,6 +283,10 @@ void players_unzoom_all(
 void player_control_unzoom(long unit_index);
 real_euler_angles2d const *player_control_get_facing_angles(
 	short local_player_index);
+void player_control_get_debug_camera_input(
+	short local_player_index,
+	real_vector2d *throttle,
+	real_euler_angles2d *facing_delta);
 real_vector3d *player_control_get_facing_direction(
 	short local_player_index,
 	real_vector3d *facing_direction);
@@ -391,13 +395,34 @@ cutscene ends and a teammate has been free on foot a few seconds (not
 riding a vehicle, nor held by the scripts). */
 boolean players_coop_waiting_to_start(
 	long player_index);
+/* port: a server script's powerup_interact (port/linux/game/lua_sapp.c):
+the powerup equipment given to the player as if picked up; FALSE when it
+isn't a powerup or did nothing */
+boolean player_take_powerup(
+	long player_index,
+	long equipment_index);
 /* port: the co-op host's bringto command: everyone comes to the host */
 boolean players_coop_bring_to_host(
 	void);
+/* port: network co-op: a script's switch_bsp that would switch the BSP back
+while players still stand in the volume another switched it for waits
+(hs.c's switch_bsp; `asks_again`: a continuous script's) */
+boolean players_coop_script_bsp_switch_allowed(
+	short structure_bsp_index,
+	boolean asks_again);
+void players_coop_note_script_bsp_switch(
+	short from_structure_bsp_index,
+	short trigger_volume_index);
 /* port: TRUE if `position` is inside a switch trigger for the BSP that is
 loaded. A player left there switches the level on the next tick. */
 boolean player_position_switches_bsp(
 	real_point3d const *position);
+/* the network co-op host's checkpoint test: one living player safe is enough
+(players.c) */
+boolean players_coop_checkpoint_rule(
+	void);
+boolean players_coop_safe_to_save(
+	void);
 void players_note_checkpoint(
 	void);
 void players_respawn_at_checkpoint(
@@ -459,6 +484,11 @@ boolean player_name_clean(
 boolean player_name_valid(
 	wchar_t const *name,
 	long count);
+
+/* port: the game modes layer's (game_modes.c): a player's unit in the
+player's color as it is now */
+void player_port_recolor_unit(
+	long player_index);
 
 /* ---------- globals */
 

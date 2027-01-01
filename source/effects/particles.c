@@ -95,6 +95,9 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "sound/sound_definitions.h"
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+#include "physics/point_leaf_cache.h"
+#endif
 
 /* ---------- constants */
 
@@ -217,7 +220,7 @@ static boolean particle_update_physics(
 static real const particle_collision_effect_scale_bounds[2] = {1.5f, 0.5f};
 
 static struct profile_section particles_update_section = {"particles_update", NONE, TRUE};
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 /* A frame was a tick on the Xbox. The native builds draw several frames per
 tick (port/linux/game/render_interpolation.c), so what counted frames counts
 30 Hz ticks of game time instead: particles that animate once a frame step
@@ -264,6 +267,8 @@ anyway - found in a ring of the particles in the order they were made; the
 first-person weapon's are never the ones let go. Read each frame; how many
 lived is said every 10 s of play. */
 static long particles_limit;
+/* the fewest particles a network game keeps (the Xbox's own limit) */
+#define PARTICLES_NETWORK_FLOOR 1024
 static long particles_refused;
 static long particles_retired;
 static long particles_made_order[HALO_PORT_MAXIMUM_PARTICLES];
@@ -288,6 +293,7 @@ static boolean particles_make_room(
 		{
 			datum_delete(particle_data, particle_index);
 			particles_retired++;
+			render_tuning_count(_render_tuning_particles_count, 1);
 			return TRUE;
 		}
 	}
@@ -699,7 +705,7 @@ static boolean particle_update_frame_time(
 	{
 		if (TEST_FLAG(definition->flags, _particle_definition_animate_once_per_frame_bit))
 		{
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 			if (dt != 0.0f && particles_update_ticks > 0)
 #else
 			if (dt != 0.0f)
@@ -747,14 +753,23 @@ static boolean particle_update_physics(
 	{
 		boolean settled = FALSE;
 		struct point_physics_definition *physics = point_physics_definition_get(definition->physics.index);
-
+HALO2(		{ extern boolean halo3_mode_active(void); extern int h2_particle_style_motion(void const *definition, float velocity[3], float dt); if (particle->object_index != NONE && halo3_mode_active()) h2_particle_style_motion(definition, &particle->translational_velocity.i, dt); } /* port: the gravity and air friction of a Halo 3 particle attached to an object (a free one's: below) */)
 		if (particle->object_index == NONE)
 		{
 			real_vector3d collision_normal;
 			short collision_material_type;
-			unsigned long collision_flags;
+			unsigned long collision_flags; HALO2({ void h2_particle_move(void const *, real_vector3d *, real); /* port: a Halo 2 particle's own gravity and drag (h2_particle_draw.c) */ h2_particle_move(definition, &particle->translational_velocity, dt); })
 
+			HALO2({ extern boolean halo3_mode_active(void); int h2_particle_style_motion(void const *, float *, float); /* port: a Halo 3 particle's own gravity and drag (a tag made by h2_effects.c alone: h2_particle_styles.c); a Halo 2 one's: h2_particle_move above, once a tick */ if (halo3_mode_active()) h2_particle_style_motion(definition, &particle->translational_velocity.i, dt); })
+			HALO2({ struct point_physics_definition *h2_particle_physics(long, struct point_physics_definition *); /* port: a Halo 2 particle's collisions by its motion rules, its friction and bounce, no gravity or drag of the point physics' (h2_particle_draw.c: its own physics on any other level) */ physics = h2_particle_physics(particle->definition_index, physics); })
+
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+			/* port: the particle names its cell (point_leaf_cache.c) */
+			collision_flags = point_physics_update_keyed(
+				POINT_LEAF_KEY(_point_leaf_particle, particle_index),
+#else
 			collision_flags = point_physics_update(
+#endif
 				0,
 				physics,
 				&particle->location,
@@ -770,6 +785,8 @@ static boolean particle_update_physics(
 			if (TEST_FLAG(collision_flags, _point_physics_collided_with_structure_bit))
 			{
 				long collision_effect_index = definition->collision_effect.index;
+
+				HALO2({ boolean h3_level_direct_loaded(void); void h3_sound1_particle_collision(long, long, real_point3d const *, real_vector3d const *, real_vector3d const *, short); /* port: a Halo 3 particle's first collision plays its own collision attachments - a casing's (h3_sound1.c) */ if (h3_level_direct_loaded()) h3_sound1_particle_collision(particle->definition_index, particle_index, &particle->position, &collision_normal, &particle->translational_velocity, collision_material_type); })
 
 				if (collision_effect_index != NONE ||
 					definition->collision_material_effects.index)
@@ -922,7 +939,10 @@ void particle_new(
 	struct particle_datum *particle;
 	struct location location;
 	real_point3d position;
-	long particle_index;
+	long particle_index; HALO2(if (__extension__ ({ boolean halo2_mode_active(void); halo2_mode_active(); }) && (data->velocity.i != data->velocity.i || data->velocity.j != data->velocity.j || data->velocity.k != data->velocity.k || data->position.x != data->position.x)) return;)
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+	struct point_leaf_cell seed;
+#endif
 
 	match_assert_valid_real_vector3d(
 		"c:\\halo\\SOURCE\\effects\\particles.c",
@@ -964,7 +984,13 @@ void particle_new(
 		position = data->position;
 	}
 
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+	/* port: the point's cell kept for the particle's first move
+	(point_leaf_cache.c): the same leaf */
+	scenario_location_from_point_seed(&location, &position, &seed);
+#else
 	scenario_location_from_point(&location, &position);
+#endif
 
 	if (location.leaf_index == NONE ||
 		!new_particle_is_visible(definition, &location, &position, data->radius))
@@ -975,12 +1001,16 @@ void particle_new(
 	if (particles_limit > 0 && particle_data->actual_count >= particles_limit && !particles_make_room())
 	{
 		particles_refused++;
+		render_tuning_count(_render_tuning_particles_count, 1);
 		return;
 	}
 	particle_index = datum_new(particle_data);
 
 	if (particle_index == NONE)
 		return;
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+	point_leaf_cache_seed_store(POINT_LEAF_KEY(_point_leaf_particle, particle_index), &seed);
+#endif
 	particles_made(particle_index);
 
 	particle = particle_get(particle_index);
@@ -1140,6 +1170,48 @@ boolean particle_drawn(
 			: 1.0f / TICKS_PER_SECOND);
 }
 
+/* port: display.plasma_sparks. A particle that plays one sequence of a
+single sprite and ends (no looping or final sequences) is made in a tick, and on the Xbox the first
+update after it, a whole tick, ran a frame of it out before it was drawn: one
+whose sequence is a single frame at 30 frames a second never showed. The blue
+bolts off a live plasma grenade (detonation start's plasma electric bolts:
+one sprite at 30 frames a second) are such particles. The native builds
+update particles every frame, so at high frame rates they showed for a frame
+or two, and at 30 not at all. Off (the default): a new particle's first update
+is a whole tick, as on the Xbox, at any frame rate. On: it is drawn once
+before its first update, at any frame rate. Thanks to ugoboom. */
+static boolean particles_plasma_sparks;
+
+static real particle_first_frame_time(
+	struct particle_definition const *definition,
+	real dt)
+{
+	struct bitmap_group *bitmap = bitmap_group_get(definition->bitmap.index);
+	short sequence;
+
+	if (definition->looping_sequence_count > 0 ||
+		definition->final_sequence_count > 0 ||
+		TEST_FLAG(definition->flags, _particle_definition_animate_once_per_frame_bit))
+	{
+		return dt;
+	}
+	/* (only one whose sequences are a single sprite each, which the first
+	update ran out: one with more frames is left as it was) */
+	for (sequence = definition->first_sequence_index;
+		sequence < definition->first_sequence_index + definition->initial_sequence_count;
+		sequence++)
+	{
+		if (sequence < 0 || sequence >= bitmap->sequences.count ||
+			TAG_BLOCK_GET_ELEMENT(&bitmap->sequences, sequence, struct bitmap_group_sequence)->sprites.count > 1)
+		{
+			return dt;
+		}
+	}
+	if (particles_plasma_sparks)
+		return 0.0f;
+	return MAX(dt, 1.0f / TICKS_PER_SECOND);
+}
+
 void particles_update(
 	real dt)
 {
@@ -1150,13 +1222,72 @@ void particles_update(
 	/* port: (particle_drawn) */
 	particles_last_update_dt = dt;
 
+	/* port: a stream of particles from an object held back in the tick,
+	made as the frames between the ticks reach them
+	(port/linux/game/render_interpolation.c) */
+	render_interpolation_particles_due();
+
 	{
 		extern long config_integer(const char *name);
+		extern int config_boolean(const char *name);
 		extern void platform_log(const char *format, ...);
 		static long counted_frames, counted_alive, counted_most;
 		static real counted_seconds;
 
+#ifdef HALO_CONSOLE_SETTINGS_ON_CHANGE
+		{
+			/* (read again only when the settings change: halo_port_features.h) */
+			extern unsigned long config_changes(void);
+			static unsigned long limit_read_at = (unsigned long)-1;
+			static long limit;
+
+			if (limit_read_at != config_changes())
+			{
+				limit_read_at = config_changes();
+				limit = config_integer("display.particle_limit");
+			}
+			particles_limit = limit;
+		}
+#else
 		particles_limit = config_integer("display.particle_limit");
+#endif
+		/* port: in a network game nobody sees fewer particles than the Xbox
+		kept, its 1024: a lower display.particle_limit would take away smoke
+		and dust that hide players ([tuning] in config.toml is for what is
+		drawn, never for an edge). Said once a value */
+		if (particles_limit > 0 && particles_limit < PARTICLES_NETWORK_FLOOR &&
+			(game_connection() == _game_connection_network_client ||
+			game_connection() == _game_connection_network_server))
+		{
+			static long said_for;
+
+			if (said_for != particles_limit)
+			{
+				said_for = particles_limit;
+				platform_log("tuning: display.particle_limit %ld held at %d in a network game (the Xbox's own)",
+					particles_limit, PARTICLES_NETWORK_FLOOR);
+			}
+			particles_limit = PARTICLES_NETWORK_FLOOR;
+		}
+#ifdef HALO_XBOX_CONSOLE
+		/* (the original Xbox's default and a network game's floor are its
+		pool's 1024: at it, no limit of the port's, so a full pool makes no
+		new particle, as retail) */
+		if (particles_limit >= 1024)
+			particles_limit = 0;
+#endif
+		{
+			/* (read again only when the settings change: a string's
+			lookup each frame on the consoles) */
+			extern unsigned long config_changes(void);
+			static unsigned long plasma_sparks_read_at = (unsigned long)-1;
+
+			if (plasma_sparks_read_at != config_changes())
+			{
+				plasma_sparks_read_at = config_changes();
+				particles_plasma_sparks = config_boolean("display.plasma_sparks") != 0;
+			}
+		}
 		counted_frames++;
 		counted_alive += particle_data->actual_count;
 		counted_most = MAX(counted_most, (long)particle_data->actual_count);
@@ -1173,7 +1304,7 @@ void particles_update(
 		}
 	}
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 	{
 		long tick;
 
@@ -1201,7 +1332,7 @@ void particles_update(
 
 		particles_updating_index = particle_index;
 
-#ifndef HALO_XBOX_CONSOLE
+#ifdef HALO_PORT_FRAMES_BETWEEN_TICKS
 		if (render.frame_index - particle->last_rendered_frame_index >
 			MAXIMUM_PARTICLE_UNRENDERED_FRAME_COUNT &&
 			particle->last_rendered_frame_index < particles_tick_frame_indices[
@@ -1225,7 +1356,8 @@ void particles_update(
 			}
 			else
 			{
-				if (particle_update_frame_time(particle_index, dt))
+				if (particle_update_frame_time(particle_index,
+					was_new ? particle_first_frame_time(definition, dt) : dt))
 				{
 #ifdef HALO_XBOX_CONSOLE
 					/* the Xbox runs at the game's 30 Hz; the tick mode's tables are left out to save its memory */
@@ -1268,6 +1400,7 @@ void particles_update(
 						}
 					}
 #endif
+					HALO2({ void h2_particle_shed(long, real); /* port: a Halo 2 particle's attached particle system (h2_particle_draw.c) */ if (!was_new) h2_particle_shed(particle_index, dt); })
 				}
 			}
 		}

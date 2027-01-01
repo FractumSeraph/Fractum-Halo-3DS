@@ -352,6 +352,12 @@ static struct virtual_keyboard_globals virtual_keyboard_globals= {0};
 
 /* Keep the computer keyboard's input mode in sync with every open/close
    path. The UI stops processing the virtual keyboard once it is inactive. */
+#if defined(HALO_CONSOLE_MAP_BROWSER) || defined(HALO_MAP_LIST)
+/* (a search's launch: virtual_keyboard_launch_plain) */
+static boolean virtual_keyboard_plain;
+static wchar_t const *virtual_keyboard_plain_caption;
+#endif
+
 static void virtual_keyboard_set_active(boolean active)
 {
 	extern void platform_text_typing(int typing);
@@ -472,12 +478,34 @@ boolean virtual_keyboard_launch(
 			MAXIMUM_VIRTUAL_KEYBOARD_SAVED_TEXT_LENGTH);
 		virtual_keyboard_globals.saved_text[MAXIMUM_VIRTUAL_KEYBOARD_SAVED_TEXT_LENGTH - 1] = L'\0';
 		virtual_keyboard_globals.last_exit_saved_text = FALSE;
+#if defined(HALO_CONSOLE_MAP_BROWSER) || defined(HALO_MAP_LIST)
+		virtual_keyboard_plain = FALSE;
+#endif
 		ui_play_audio_feedback_sound(_ui_audio_feedback_forward);
 		result = TRUE;
 	}
 
 	return result;
 }
+
+#if defined(HALO_CONSOLE_MAP_BROWSER) || defined(HALO_MAP_LIST)
+/* port: a launch for a search (the Map Browser's, port/xbox/game/xbox_maps_screen.c, and the
+map choosers', port/linux/game/menu_functions.c and ui_widget.c):
+its own caption, and whatever is typed done as it is, empty too (a name's
+checks are a saved game's) */
+
+boolean virtual_keyboard_launch_plain(
+	wchar_t *text_buffer,
+	word buffer_size,
+	wchar_t const *caption)
+{
+	if (!virtual_keyboard_launch(text_buffer, buffer_size, FIRST_VIRTUAL_KEYBOARD_CAPTION_STRING_INDEX + 2))
+		return FALSE;
+	virtual_keyboard_plain = TRUE;
+	virtual_keyboard_plain_caption = caption;
+	return TRUE;
+}
+#endif
 
 boolean virtual_keyboard_active(
 	void)
@@ -638,6 +666,165 @@ static wchar_t virtual_keyboard_get_current_character(
 		virtual_keyboard_globals.row][virtual_keyboard_globals.column]);
 }
 
+#ifdef HALO_PORT_WIDE_INTERFACE
+/* port: where the picture ends on the screen: on a wide screen a column
+short of its 640, the last being the stretched band's
+(virtual_keyboard_render_internal). Its column 639 drawn to the picture's
+edge blends with the bitmap's empty columns past it (a power of two wide),
+a dark line between the picture and the band (#2277) */
+static short virtual_keyboard_picture_x1(
+	void)
+{
+	return (short)(halo_screen_width() > 640 ? 639 : 640);
+}
+#else
+#define virtual_keyboard_picture_x1() 640
+#endif
+
+#ifdef HALO_GAME_BROWSER
+/* port: the menus' prompt for a button, B (0) or A (1), drawn as the
+footers draw theirs, right-aligned in these bounds: the keyboard's key cap,
+or the device's own button (port/linux/game/menu_tags.c). FALSE when the
+Xbox's picture is the prompt */
+boolean pc_menu_keyboard_prompt(
+	long which,
+	short x0,
+	short y0,
+	short x1,
+	short y1);
+/* port: the width of that prompt, 0 where the picture is the prompt
+(port/linux/game/menu_tags.c) */
+short pc_menu_keyboard_prompt_width(
+	long which);
+
+/* port: ui\bkd_virtual_keyboard has the Xbox's B and A pictures in its
+picture ("B=BACK  A=ENTER" under the keys), which showed a controller's
+buttons with the keyboard in use. Where the menus' prompts are drawn, the
+picture is drawn without them, a stretch of the plain band beside each
+standing in for it, and the prompts over the gaps: its rows from the band's
+top to its bottom (in the picture's 640x480, as it is drawn), the two
+pictures' columns, and the band's columns they are drawn from */
+enum
+{
+	_virtual_keyboard_band_y0 = 411,
+	_virtual_keyboard_band_y1 = 443,
+	/* (the prompts' rows: centered on the words, "=BACK", as wide as
+	ENTER's key cap fits before them) */
+	_virtual_keyboard_prompt_y0 = 414,
+	_virtual_keyboard_prompt_y1 = 438,
+	NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS = 2,
+};
+
+static short const virtual_keyboard_prompt_columns[NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS][4] =
+{
+	/* x0, x1, the plain band's x0, x1 */
+	{ 369, 393, 342, 366 },
+	{ 470, 494, 457, 469 },
+};
+
+static void virtual_keyboard_background_piece(
+	struct bitmap_data *bitmap,
+	short x0,
+	short y0,
+	short x1,
+	short y1,
+	short texel_x0,
+	short texel_x1)
+{
+	rectangle2d bounds, texels;
+
+	bounds.x0 = x0;
+	bounds.y0 = y0;
+	bounds.x1 = x1;
+	bounds.y1 = y1;
+	/* (draw_bitmap_in_rect takes the texels' size, from draw_bitmap_texel_x
+	and draw_bitmap_texel_y) */
+	texels.x0 = 0;
+	texels.y0 = 0;
+	texels.x1 = (short)(texel_x1 - texel_x0);
+	texels.y1 = (short)(y1 - y0);
+	draw_bitmap_texel_x = texel_x0;
+	draw_bitmap_texel_y = y0;
+	draw_bitmap_in_rect(bitmap, &bounds, &texels, NULL, 0xffffffff, NULL, FALSE);
+	draw_bitmap_texel_x = 0;
+	draw_bitmap_texel_y = 0;
+}
+
+static boolean virtual_keyboard_background_prompts(
+	struct bitmap_data *bitmap)
+{
+	/* (looked up each time: ui.map is loaded again after a game) */
+	long background_tag = tag_loaded(BITMAP_GROUP_TAG, "ui\\bkd_virtual_keyboard");
+	short x = 0;
+	long which;
+
+	if (background_tag == NONE || virtual_keyboard_globals.keyboard->background_bitmap_tag.index != background_tag ||
+		bitmap->width < 640 || bitmap->height < 480 ||
+		!pc_menu_keyboard_prompt(NONE, 0, 0, 0, 0))
+	{
+		return FALSE;
+	}
+	/* (above and below the band, whole) */
+	virtual_keyboard_background_piece(bitmap, 0, 0, virtual_keyboard_picture_x1(), _virtual_keyboard_band_y0, 0,
+		virtual_keyboard_picture_x1());
+	virtual_keyboard_background_piece(bitmap, 0, _virtual_keyboard_band_y1, virtual_keyboard_picture_x1(), 480, 0,
+		virtual_keyboard_picture_x1());
+	/* (how far left each piece of the band moves: a key cap wider than the
+	picture it stands for, ENTER's for A, ends where the picture ended and
+	reaches left of it, and everything before it on the band moves left by
+	as much, as the footers' pieces do (ui_widget.c), so that it does not
+	cover "=BACK"; shifts[which] for the piece before prompt which) */
+	{
+		short shifts[NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS + 1];
+
+		shifts[NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS] = 0;
+		for (which = NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS - 1; which >= 0; which--)
+		{
+			short picture = (short)(virtual_keyboard_prompt_columns[which][0] - shifts[which + 1]);
+			short left = (short)(virtual_keyboard_prompt_columns[which][1] - 2 - shifts[which + 1] -
+				pc_menu_keyboard_prompt_width(which));
+
+			shifts[which] = (short)(shifts[which + 1] + (left < picture ? picture - left : 0));
+		}
+		/* (the band: its pieces between the pictures as they are, moved
+		left; the first loses as much at the screen's edge, where the band
+		is plain; the plain band in the pictures' places, as wide as the
+		pieces leave them) */
+		for (which = 0; which <= NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS; which++)
+		{
+			short end = which < NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS ? virtual_keyboard_prompt_columns[which][0] :
+				virtual_keyboard_picture_x1();
+			short shift = shifts[which];
+
+			if (x == 0)
+				virtual_keyboard_background_piece(bitmap, 0, _virtual_keyboard_band_y0, (short)(end - shift),
+					_virtual_keyboard_band_y1, shift, end);
+			else
+			{
+				virtual_keyboard_background_piece(bitmap, (short)(x - shift), _virtual_keyboard_band_y0,
+					(short)(end - shift), _virtual_keyboard_band_y1, x, end);
+			}
+			if (which == NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS)
+				break;
+			virtual_keyboard_background_piece(bitmap, (short)(virtual_keyboard_prompt_columns[which][0] - shift),
+				_virtual_keyboard_band_y0, (short)(virtual_keyboard_prompt_columns[which][1] - shifts[which + 1]),
+				_virtual_keyboard_band_y1, virtual_keyboard_prompt_columns[which][2],
+				virtual_keyboard_prompt_columns[which][3]);
+			x = virtual_keyboard_prompt_columns[which][1];
+		}
+		/* (the prompts: ending where the pictures ended, beside their
+		words, as the footers' do) */
+		for (which = 0; which < NUMBER_OF_VIRTUAL_KEYBOARD_PROMPTS; which++)
+		{
+			pc_menu_keyboard_prompt(which, (short)(virtual_keyboard_prompt_columns[which][0] - shifts[which]),
+				_virtual_keyboard_prompt_y0,
+				(short)(virtual_keyboard_prompt_columns[which][1] - 2 - shifts[which + 1]), _virtual_keyboard_prompt_y1);
+		}
+	}
+	return TRUE;
+}
+#endif
+
 static void virtual_keyboard_render_internal(
 	void)
 {
@@ -669,13 +856,45 @@ static void virtual_keyboard_render_internal(
 		bounds.y0 = 0;
 		bounds.x0 = 0;
 		bounds.y1 = 480;
-		bounds.x1 = 640;
+		bounds.x1 = virtual_keyboard_picture_x1();
 		bitmap = bitmap_group_get_bitmap_from_sequence(virtual_keyboard_globals.keyboard->background_bitmap_tag.index, 0, 0);
 		match_assert(
 			"c:\\halo\\SOURCE\\interface\\virtual_keyboard.c",
 			1046,
 			bitmap);
+#ifdef HALO_GAME_BROWSER
+		if (!virtual_keyboard_background_prompts(bitmap))
+#endif
 		draw_bitmap_in_rect(bitmap, &bounds, &bounds, NULL, 0xffffffff, NULL, FALSE);
+#ifdef HALO_PORT_WIDE_INTERFACE
+		/* port: on a wide screen the picture's band and lines carried on
+		to the screen's edges, as the other screens' bands are, rather than
+		ending at the 640 columns (#497): a column near each of its edges,
+		which is the band's and the lines' alone, stretched over that side */
+		if (halo_screen_width() > 640 && bitmap->width > 16)
+		{
+			short extra = (short)((halo_screen_width() - 640) / 2);
+			short side;
+
+			for (side = 0; side < 2; side++)
+			{
+				rectangle2d side_bounds = bounds;
+				rectangle2d texels;
+
+				side_bounds.x0 = side ? bounds.x1 : (short)-extra;
+				side_bounds.x1 = side ? (short)(640 + extra) : 0;
+				texels.x0 = 0;
+				texels.y0 = 0;
+				texels.x1 = 1;
+				texels.y1 = bounds.y1 - bounds.y0;
+				/* (the picture is the bitmap's first 640 columns, of a
+				power of two wider) */
+				draw_bitmap_texel_x = side ? (short)(MIN(bitmap->width, 640) - 9) : 8;
+				draw_bitmap_in_rect(bitmap, &side_bounds, &texels, NULL, 0xffffffff, NULL, FALSE);
+				draw_bitmap_texel_x = 0;
+			}
+		}
+#endif
 	}
 
 	draw_string_set_draw_mode(virtual_keyboard_globals.keyboard->font_tag.index, NONE, 0, 0, &caption_color);
@@ -685,6 +904,10 @@ static void virtual_keyboard_render_internal(
 		wchar_t *caption = unicode_string_list_get_string(
 			virtual_keyboard_globals.keyboard->special_key_labels_string_list_tag.index,
 			virtual_keyboard_globals.caption_index);
+#if defined(HALO_CONSOLE_MAP_BROWSER) || defined(HALO_MAP_LIST)
+		if (virtual_keyboard_plain && virtual_keyboard_plain_caption)
+			caption = (wchar_t *)virtual_keyboard_plain_caption;
+#endif
 
 		bounds.y0 = 78;
 		bounds.x0 = 114;
@@ -990,6 +1213,17 @@ static boolean virtual_keyboard_select(
 	switch (keycode)
 	{
 	case _vkey_done:
+#if defined(HALO_CONSOLE_MAP_BROWSER) || defined(HALO_MAP_LIST)
+		/* port: a search's words, as they are */
+		if (virtual_keyboard_plain)
+		{
+			virtual_keyboard_globals.last_exit_saved_text = TRUE;
+			ui_play_audio_feedback_sound(_ui_audio_feedback_back);
+			virtual_keyboard_set_active(FALSE);
+			event_manager_flush();
+			break;
+		}
+#endif
 		/* port: a name kept to one the host's ban command can name: its
 		spaces before and after dropped, and one without a character it can
 		type (player_name_clean) empty, which is refused below */

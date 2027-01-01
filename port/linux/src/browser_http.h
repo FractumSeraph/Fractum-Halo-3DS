@@ -39,14 +39,34 @@ int posix_browser_download_open(const char *url, const char *user_agent, int *st
 end, negative on an error (each read waits about ten seconds at most) */
 int posix_browser_download_read(int download, void *buffer, int size);
 void posix_browser_download_close(int download);
-/* one request at a time: the requests above take it themselves; the
+/* the open download's body given only this many milliseconds from now
+(the default is hours, for a map): a document that holds the lock other
+requests wait on is given far less */
+void posix_browser_download_deadline(int download, int milliseconds);
+/* one request at a time: the requests above take it themselves, the
+downloads above do not (theirs is a lock of their own, so that a slow one
+stops no request); the
 self-updater's downloads (posix_update.c) take it around their uses of
 Mbed TLS too. (Mbed TLS has locks of its own, MBEDTLS_THREADING_C: the game
 thread's DTLS, posix_dtls.c, does not take this one) */
 void posix_browser_lock(void);
 void posix_browser_unlock(void);
+/* the certificate authorities the requests above check servers against (an
+mbedtls_x509_crt *, NULL if none could be loaded), for other Mbed TLS users
+(the Steam content client: steam_bridge_pipe.c), with the lock held */
+void *posix_browser_certificates(void);
 
 int posix_browser_private_key(const char *path, unsigned char *key, int size);
+/* the same for the device key (its own log lines: it can always be made again) */
+int posix_browser_device_key(const char *path, unsigned char *key, int size);
+/* the same for the key bans' addresses are kept with (network_distributed.c) */
+int posix_browser_ban_key(const char *path, unsigned char *key, int size);
 int posix_browser_replace_key(const char *path, const unsigned char *key, int size);
+
+/* (port, this fork: the 32-bit Android app alone, whose requests are made in
+its host half: network.online as the game reads it, and network_gate.h's
+network_player_asks_begin (1) and _end (0)) */
+void posix_network_online(int online);
+void posix_network_player_asks(int begin);
 
 #endif

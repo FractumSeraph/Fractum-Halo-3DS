@@ -45,6 +45,12 @@ enum
 	_game_team_unused8,
 	_game_team_unused9,
 	NUMBER_OF_SOLO_CAMPAIGN_TEAMS,
+#ifdef HALO_STUBBS_LIMITS
+	/* port: Stubbs the Zombie's teams, his scientists and sheep past Halo's
+	ten (Stubbs mode: their units and encounters keep them; a team past
+	Halo's ten is its own friend and everyone's enemy, game_team_is_enemy) */
+	NUMBER_OF_STUBBS_CAMPAIGN_TEAMS = NUMBER_OF_SOLO_CAMPAIGN_TEAMS + 2,
+#endif
 	_team_red = 0,
 	_team_blue,
 	MAXIMUM_MULTIPLAYER_GAME_TEAMS,
@@ -132,7 +138,11 @@ void game_statistics_record_kill(
 void game_initialize(
 	void);
 void game_dispose(void);
-void game_precache_new_map(char *map_name, boolean blocking);
+/* port: FALSE when the map can't be loaded at all and nothing was waited for (an MCC level that
+isn't there, #1149: the error is queued for the menus); TRUE otherwise */
+boolean game_precache_new_map(char *map_name, boolean blocking);
+/* port: (game.c: a map whose copy fails returns FALSE, the game as it was) */
+boolean game_precache_new_map_refusable(char *map_name);
 boolean game_map_loading_in_progress(real *progress);
 #ifdef HALO_BROWSER
 const char *game_map_loading_name(void);
@@ -158,11 +168,20 @@ defaults once it is set, then the network game's */
 struct game_variant_options;
 void game_set_game_variant_options(struct game_variant_options const *options);
 struct game_variant_options const *game_variant_options_get(void);
+/* port: and the gametype's further options (source/game/game_modes.c): the
+game modes layer's, given after the variant and the PC options, as the
+network game's are; the layer's forced settings go on the game's own copy
+of the variant (NULL: the defaults, no mode) */
+void game_set_game_mode_options(unsigned char const *options);
 void game_set_game_engine_index(short index);
 boolean game_all_quiet(
 	void);
 boolean game_safe_to_save(
 	void);
+#ifdef HALO_CONSOLE_CHECKPOINT_TRACE
+/* port: the check that made game_safe_to_save's last answer no, or NULL */
+extern char const *game_save_unsafe_check;
+#endif
 boolean game_safe_to_speak(
 	void);
 boolean game_is_cooperative(void);
@@ -193,6 +212,7 @@ boolean game_time_get_paused(void);
 boolean game_time_held(void);
 /* port: whether the main menu's scene is what ticks (game_time.c) */
 boolean game_time_menu_scene(void);
+long game_time_client_catch_up_ticks(void);
 void game_time_set_paused(boolean paused);
 real game_time_get_speed(void);
 void game_time_set_speed(real speed);
@@ -200,6 +220,8 @@ void game_time_start(void);
 /* the game time set, before the first tick (a distributed game joined in
 progress: the host's) */
 void game_time_set_distributed(long time);
+/* port: catch up through normal ticks to a reliable host update's time. */
+void game_time_synchronize_distributed(long time);
 void game_time_update(real time_delta_sec);
 
 /* ---------- prototypes/MAIN.C */

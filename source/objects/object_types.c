@@ -125,6 +125,7 @@ symbols in this file:
 #include "cseries.h"
 #include "errors.h"
 #include "object_types.h"
+#include "mcc_objects.h" /* port: port/linux/game/mcc_objects.h */
 
 #include "cache/cache_files.h"
 #include "cutscene/cinematics.h"
@@ -263,7 +264,7 @@ struct object_type_definition unit_data_definition =
 
 struct object_type_definition biped_data_definition =
 {
-	"biped", 'bipd', 0x480, 0x228, 0x234, 0x78,
+	"biped", 'bipd', BIPED_DATUM_SIZE, 0x228, 0x234, 0x78,
 	bipeds_initialize, bipeds_dispose, bipeds_initialize_for_new_map, bipeds_dispose_from_old_map,
 	biped_adjust_placement, biped_new, biped_place, biped_delete, biped_update,
 	biped_export_function_values,
@@ -478,7 +479,7 @@ struct object_type_definition *first_object_type_definition;
 #if !defined(HALO_ANDROID) && !defined(__APPLE__) /* Mach-O section names differ; the default is .bss anyway */
 #pragma bss_seg(".bss")
 #endif
-static word processed_bsp_flags;
+static word processed_bsp_flags; HALO2(static boolean object_types_placing_all;)
 #if !defined(HALO_ANDROID) && !defined(__APPLE__)
 #pragma bss_seg()
 #endif
@@ -649,7 +650,7 @@ void object_types_initialize_for_new_map(
 	void)
 {
 	struct object_type_definition *definition = first_object_type_definition;
-	processed_bsp_flags = 0;
+	processed_bsp_flags = 0; HALO2(scenario_globals->h2_bsps_placed = 0;)
 
 	while (definition)
 	{
@@ -813,6 +814,44 @@ void object_type_export_function_values(
 
 	return;
 }
+
+#ifdef HALO_CONSOLE_FEWER_WALKS
+/* port: the object types with a handler for a deleted object in any of
+their parts (units and projectiles), as type flags. The definitions are
+constant, so the mask is too. objects_fix_for_deleted_object calls the
+handlers of these types only: for any other object the call found no
+handler and did nothing (from Lord BirchWood's Vita port) */
+unsigned long object_types_handling_deleted_objects(
+	void)
+{
+	static unsigned long mask;
+	static boolean known;
+
+	if (!known)
+	{
+		unsigned long types = 0;
+		short type;
+
+		for (type = 0; type < NUMBER_OF_OBJECT_TYPES; type++)
+		{
+			struct object_type_definition *definition = object_type_definitions[type];
+			short i;
+
+			for (i = 0; definition && definition->part_definitions[i]; i++)
+			{
+				if (definition->part_definitions[i]->handle_deleted_object)
+				{
+					types |= FLAG(type);
+				}
+			}
+		}
+		mask = types;
+		known = TRUE;
+	}
+
+	return mask;
+}
+#endif
 
 void object_type_handle_deleted_object(
 	long object_index,
@@ -1056,7 +1095,7 @@ void object_types_place_objects(
 
 		for (object_type = 0; object_type < NUMBER_OF_OBJECT_TYPES; object_type++)
 		{
-			struct object_type_definition *definition;
+			struct object_type_definition *definition; HALO2(if (!TEST_FLAG(_object_mask_remove_on_bsp_switch, object_type) && reconnecting && !object_types_placing_all && !TEST_FLAG(scenario_globals->h2_bsps_placed, global_structure_bsp_index) && object_type_definition_get(object_type)->placement_tag_block_offset!=NONE && object_type_definition_get(object_type)->palette_tag_block_offset!=NONE) { long element_size; struct tag_block *scenario_datums = scenario_get_object_type_scenario_datums( scenario, object_type, &element_size); struct tag_block *scenario_palette = scenario_get_object_type_scenario_palette( scenario, object_type); short scenario_datum_index; for (scenario_datum_index = 0; scenario_datum_index < MIN(scenario_datums->count, SHORT_MAX); scenario_datum_index++) { struct scenario_object_datum *scenario_object = (struct scenario_object_datum *)tag_block_get_element_with_size( scenario_datums, scenario_datum_index, element_size); unsigned short h2_bsps; if (h2_campaign_placement_bsps(scenario_object, &h2_bsps) && TEST_FLAG(h2_bsps, global_structure_bsp_index) && !(h2_bsps & scenario_globals->h2_bsps_placed) && !TEST_FLAG(scenario_object->placement_flags, _scenario_object_placement_not_automatic_bit)) { long made = object_new_from_scenario(scenario_object, scenario_palette, NONE); if (HALO_ENV_ONCE("HALO_H2_DEBUG")) { extern void platform_log(const char *format, ...); platform_log("h2 placements: bsp %d type %d placement %d name %d bsps %x: %s", (int)global_structure_bsp_index, (int)object_type, (int)scenario_datum_index, (int)scenario_object->name_index, (unsigned)h2_bsps, made != NONE ? "made" : scenario_object->name_index != NONE && object_index_from_name_index(scenario_object->name_index) != NONE ? "not made: its name has an object" : "not made"); } objects_garbage_collection(); } else if (HALO_ENV_ONCE("HALO_H2_DEBUG") && h2_campaign_placement_bsps(scenario_object, &h2_bsps) && TEST_FLAG(h2_bsps, global_structure_bsp_index)) { extern void platform_log(const char *format, ...); platform_log("h2 placements: bsp %d type %d placement %d name %d bsps %x: skipped (placed %x, flags %x)", (int)global_structure_bsp_index, (int)object_type, (int)scenario_datum_index, (int)scenario_object->name_index, (unsigned)h2_bsps, (unsigned)scenario_globals->h2_bsps_placed, (unsigned)scenario_object->placement_flags); } } })
 
 			if (!TEST_FLAG(_object_mask_remove_on_bsp_switch, object_type))
 			{
@@ -1119,7 +1158,7 @@ void object_types_place_objects(
 							matrix4x3_transform_point(
 								&matrix,
 								&object_definition->object.bounding_offset,
-								&transformed_bounding_offset);
+								&transformed_bounding_offset); HALO2(if (HALO2_MODE() && object_definition->object.model.index==NONE && object_definition->object.collision_model.index!=NONE && scenario_leaf_index_from_point(&scenario_object->position)==NONE && scenario_leaf_index_from_point(&transformed_bounding_offset)==NONE) { transformed_bounding_offset = scenario_object->position; transformed_bounding_offset.z += object_definition->object.bounding_radius; } if (h2_rules_level() && object_definition->object.model.index==NONE && object_definition->object.collision_model.index!=NONE) { if (h2_campaign_instance_off_bsp(scenario_object, palette_entry->reference.index, global_structure_bsp_index)) scenario_object->on_bsp_flags &= ~FLAG(global_structure_bsp_index); else scenario_object->on_bsp_flags |= FLAG(global_structure_bsp_index); } else if (!strncmp(tag_get_name(palette_entry->reference.index), "h3\\instances\\", 13)) { scenario_object->on_bsp_flags |= FLAG(global_structure_bsp_index); } else)
 
 							if (scenario_leaf_index_from_point(&scenario_object->position)==NONE &&
 								scenario_leaf_index_from_point(&transformed_bounding_offset)==NONE)
@@ -1155,7 +1194,11 @@ void object_types_place_objects(
 							!TEST_FLAG(scenario_object->placement_flags, _scenario_object_placement_not_automatic_bit) &&
 							TEST_FLAG(scenario_object->on_bsp_flags, global_structure_bsp_index))
 						{
-							object_new_from_scenario(scenario_object, scenario_palette);
+							/* port: unnamed scenery gets a new object index on a BSP switch. */
+							short scenery_index = object_type == _object_type_scenery && scenario_object->name_index == NONE ?
+								scenario_datum_index : NONE;
+
+							object_new_from_scenario(scenario_object, scenario_palette, scenery_index);
 							objects_garbage_collection();
 						}
 					}
@@ -1163,7 +1206,7 @@ void object_types_place_objects(
 			}
 		}
 
-		processed_bsp_flags |= FLAG(global_structure_bsp_index);
+		processed_bsp_flags |= FLAG(global_structure_bsp_index); HALO2(if (h2_rules_level()) scenario_globals->h2_bsps_placed |= FLAG(global_structure_bsp_index);)
 	}
 
 	return;
@@ -1171,7 +1214,7 @@ void object_types_place_objects(
 
 void object_types_reconnect_to_structure_bsp(
 	void)
-{
+{ HALO2({ extern void h2_campaign_bsp_switched(short structure_bsp_index); h2_campaign_bsp_switched(global_structure_bsp_index); })
 	if (!cinematic_in_progress() || !cinematic_globals->suppress_bsp_object_creation)
 	{
 		object_types_place_objects(TRUE);
@@ -1224,6 +1267,10 @@ void object_types_place_all(
 							scenario_datum_index,
 							element_size);
 
+					if (object_type == _object_type_vehicle &&
+						!mcc_vehicle_placement_allowed(scenario_object))
+						continue;
+
 					/* port: a Halo PC map's vehicles by their placements' spawn
 					flags (game_engine_ce_vehicles_by_placement), then the
 					gametype's vehicles of each team (game_variant_options: every
@@ -1244,15 +1291,15 @@ void object_types_place_all(
 						!game_engine_bomb_weapon_placement_allowed(scenario_object, scenario_palette))
 					{
 						continue;
-					}
+					} HALO2({ unsigned short h2_bsps; if (h2_campaign_placement_bsps(scenario_object, &h2_bsps) && !TEST_FLAG(h2_bsps, global_structure_bsp_index)) { continue; } })
 #endif
-					object_new_from_scenario(scenario_object, scenario_palette);
+					object_new_from_scenario(scenario_object, scenario_palette, NONE); /* port: no scenery index */
 					objects_garbage_collection();
 				}
 			}
 		}
 
-		object_types_place_objects(TRUE);
+		HALO2(object_types_placing_all = TRUE;) object_types_place_objects(TRUE); HALO2(object_types_placing_all = FALSE;)
 	}
 
 	return;

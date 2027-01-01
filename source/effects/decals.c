@@ -952,6 +952,33 @@ void decals_delete_permanent_from_cluster(
 	return;
 }
 
+/* port: one permanent decal taken away for good (Forge lifting a decal it
+laid): no longer permanent, then its block in the decal vertex cache let go,
+which deletes the decal with it. A bare decal_delete would leave the cache
+holding a block for a decal that is gone */
+void decal_delete_permanent(
+	long decal_index)
+{
+	struct decal_datum *decal= DECAL_GET(decal_index);
+
+	match_assert("c:\\halo\\SOURCE\\effects\\decals.c", 947, decal);
+
+	if (TEST_FLAG(decal->flags, _decal_permanent_bit))
+	{
+		SET_FLAG(decal->flags, _decal_permanent_bit, FALSE);
+		decal_globals->permanent_count -= 1;
+	}
+	if (TEST_FLAG(decal->flags, _decal_locked_bit))
+	{
+		SET_FLAG(decal->flags, _decal_locked_bit, FALSE);
+		decal_globals->locked_count -= 1;
+	}
+
+	rasterizer_decal_vertices_delete(decal_index);
+
+	return;
+}
+
 void decal_delete(
 	long decal_index)
 {
@@ -1825,15 +1852,17 @@ void decal_new_from_collision(
 			sprite_bounds.x1 = sprite_bounds.y1 = 1.0f;
 		}
 
+		/* port: the bitmap asked for, but the decal made whether or not the
+		texture cache has it yet: what the cache holds is the renderer's and
+		the loading thread's, by the clock, and a decal left out moved
+		everything the local seed picks after it (the decal is drawn once its
+		bitmap is in) */
 		if (!permanent)
 		{
-			if (!_texture_cache_bitmap_get_hardware_format(
+			_texture_cache_bitmap_get_hardware_format(
 				TAG_BLOCK_GET_ELEMENT(&bitmap_group->bitmaps, bitmap_index, struct bitmap_data),
 				FALSE,
-				TRUE))
-			{
-				return;
-			}
+				TRUE);
 		}
 
 		{

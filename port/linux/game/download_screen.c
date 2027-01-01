@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
 DOWNLOAD_SCREEN.C
 
@@ -10,7 +11,7 @@ map repositories and archives the Online Games screen offers (map_download.h,
 ChupathingyCE's; its panel is behind it), or from the host's own map sharing
 (map_share.h), whose B leaves the lobby as the menus behind do. The menus behind it go on, so
 that the join waiting for the map follows once it is there
-(menu_functions.c: map_fetch_update, lobby_browser_web_join_update), but
+(the Online Games screen's join, browser_screen.c), but
 they take no presses while it is up: B stops the download, and the join
 with it. maps.download_screen = false leaves the menus up instead (the
 games' list's status line says how the download goes).
@@ -48,13 +49,14 @@ int map_torrents_download_progress(float *fraction, char *name, int size);
 #include "map_share.h"
 int map_torrents_fetching(char *status, int size);
 int config_boolean(char const *name);
-/* menu_functions.c */
-void ui_widget_port_map_fetch_cancel(void);
+void map_torrents_cancel(void);
+void platform_log(char const *format, ...);
 /* ui_widget.c */
 boolean main_menu_is_active(void);
 #ifdef HALO_GAME_BROWSER
 /* browser_screen.c */
 boolean browser_screen_active(void);
+boolean browser_screen_join_light(float *progress);
 #endif
 
 /* ---------- globals */
@@ -65,6 +67,9 @@ static struct
 	boolean shown;
 	/* the share done, as last drawn: the light never goes back */
 	real progress;
+	/* (this fork: the screen drawn is Online Games' join screen's, whose
+	words and B are its own: browser_screen_join_light) */
+	boolean joining;
 } download_screen;
 
 /* ---------- private code */
@@ -165,7 +170,13 @@ boolean download_screen_active(
 	char status[160];
 
 	/* (over Online Games too: its panel, which shows the repositories'
-	downloads, is behind it; browser_screen.c, map_download.c) */
+	downloads, is behind it; browser_screen.c, map_download.c; but not
+	under Online Games' join screen, which shows the download itself, its
+	light drawn by download_screen_render) */
+#ifdef HALO_GAME_BROWSER
+	if (browser_screen_join_light(&fraction))
+		return FALSE;
+#endif
 	return main_menu_is_active() && config_boolean("maps.download_screen") &&
 		download_screen_source(&fraction, name, sizeof(name), status, sizeof(status)) != _download_none;
 }
@@ -194,7 +205,10 @@ void download_screen_process(
 				map_download_cancel();
 			else
 #endif
-				ui_widget_port_map_fetch_cancel();
+			{
+				map_torrents_cancel();
+				platform_log("menus: the map's download is stopped (B)");
+			}
 			break;
 		}
 	}
@@ -219,6 +233,31 @@ void download_screen_render(
 	short index;
 	short source = _download_none;
 
+#ifdef HALO_GAME_BROWSER
+	/* (this fork: Online Games' join screen, connecting or downloading
+	the map, is the loading screen too, its words and progress drawn over
+	it by browser_screen.c. A join's connecting has no share to show: its
+	light sweeps across and starts over, so it goes back, which a download's
+	never does) */
+	if (!config_boolean("debug.null_renderer") && browser_screen_join_light(&fraction))
+	{
+		if (!download_screen.shown || !download_screen.joining)
+		{
+			if (download_screen.shown)
+				progress_bar_download_end();
+			download_screen.shown = TRUE;
+			download_screen.joining = TRUE;
+		}
+		progress_bar_download_display(PIN(fraction, 0.001f, 1.0f));
+		return;
+	}
+	if (download_screen.shown && download_screen.joining)
+	{
+		download_screen.shown = FALSE;
+		download_screen.joining = FALSE;
+		progress_bar_download_end();
+	}
+#endif
 	/* (nothing drawn without a renderer: debug.null_renderer, a server's) */
 	if (!download_screen_active() || config_boolean("debug.null_renderer") ||
 		(source = download_screen_source(&fraction, name, sizeof(name), status, sizeof(status))) == _download_none)

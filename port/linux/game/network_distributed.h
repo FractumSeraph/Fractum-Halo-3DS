@@ -14,6 +14,7 @@ clients, and the clients' hits, reported to the host).
 
 #include "bungie_net/common/message_header.h"
 #include "networking/network_connection.h"
+#include "mcc_network_messages.h" /* port: _distributed_message_mcc_grenades to _game_speed (97 to 100) */
 
 /* ---------- constants */
 
@@ -65,10 +66,63 @@ enum
 	/* every player's ping as the host measures it, every two seconds, for
 	the scoreboard (unreliable) */
 	_distributed_message_pings,
+	/* (Halo 2 mode) where the host's physics props are (a Halo 2 level's
+	crates: drums, tires, fusion coils), as they move and every two seconds
+	(ragdolls_props.c, unreliable; 50 as Project Ark's). Kept whatever the
+	build, as the ones below */
+	_distributed_message_props_states = 50,
+	/* (Halo 2 mode, port/linux/game/halo2) a Halo 2 level's medals and
+	post-game counts, the host's, to its joiners as they change and once a
+	second (h2_medals.c, unreliable; 52 as Project Ark's); each machine's
+	players' Halo 2 emblems, a joiner's to the host and the host's table to
+	every joiner, reliably (h2_emblem_net.c). Only Halo 2 mode's builds send
+	them; a build without them drops them as kinds it does not know. The
+	numbers are kept whatever the build, so no other kind takes them */
+	_distributed_message_h2_medals = 52,
+	_distributed_message_h2_emblems = 53,
+	/* (Halo 2 mode) dual wielding: a client's take of the weapon nearby in
+	its player's left hand, to the host in its next updates, and the host's table of
+	every unit's left weapon, to its clients when it changes and twice a
+	second (h2_dual_wield.c). Kept whatever the build, as the two above.
+	(54 is the lobby's emblems on the connection streams, h2_emblem_net.c,
+	56 a dedicated server's playlist there, h2_lobby_info.c, and 58 the
+	lobby's nameplates there, h2_nameplate.c) */
+	_distributed_message_h2_dual_wield = 55,
+	/* (Halo 2 and Halo 3 modes) the host's build stamp, to a machine when it
+	has loaded, reliably: a joiner of another build leaves and says why
+	(titles/h2_net_stamp.c). Kept whatever the build, as the ones above; a
+	build without it drops it as a kind it does not know */
+	_distributed_message_h2_build_stamp = 57,
+	/* (Halo 2 mode) held for a client's ask that its host boot a betrayer
+	(halo2/h2_betrayal.c; the original's simulation_event_request_player_boot).
+	Nothing sends it yet; a build without it drops it as a kind it does not
+	know. Kept whatever the build, as the ones above */
+	_distributed_message_h2_boot_request = 59,
+	/* (Halo 3 mode) each machine's players' Halo 3 appearances - model,
+	armour, colours -, a joiner's to the host and the host's table to every
+	joiner, reliably (halo3/h3_appearance.c), as Halo 2's emblems are. Kept
+	whatever the build, as the three above. (56 is left free: the Halo 2
+	lobby's server card uses it on the connection streams) */
+	_distributed_message_h3_appearance = 60,
+	/* (Halo 3 mode) a Halo 3 level's equipment as the host has it: what each
+	player carries, each pickup (there or taken) and each deployed object
+	(where, how old, at rest, ended), to its clients, reliably when one
+	changes and a dozen of them unreliably twice a second
+	(halo3/h3_equipment.c, "the network"). A client that hears it follows
+	it; a build without it drops it as a kind it does not know and plays its
+	own equipment, as before. Kept whatever the build, as the ones above */
+	_distributed_message_h3_equipment = 62,
+	/* (Halo 3 mode) host migration (halo3/h3_host_migration.c,
+	network.host_migration, off by default): the host's roster to its
+	clients, reliably, when the machines change and every few seconds - the
+	game's key, and for each machine its index, its address as the host has
+	it and its place in the order the machines would take the game over in -
+	and the host's goodbye as it leaves. A build without it drops it as a
+	kind it does not know, and leaves the game when the host goes, as before */
+	_distributed_message_h3_host_migration = 63,
 	/* the host's actors' units: their control and state (network_actors.c).
-	A number of its own, clear of the kinds upstream adds: a build without
-	it drops the message as a kind it does not know, so the network version
-	stays upstream's and its players join as before */
+	Retain its established number, separate from upstream's base kinds.
+	The shared checkpoint agreement now requires matching session versions. */
 	_distributed_message_actor_states = 64,
 	/* co-op (a campaign map, no game engine): the host's structure BSP,
 	twice a second, for a client to switch to; numbered as actor_states */
@@ -138,15 +192,28 @@ enum
 	to a client when it has loaded and when the host's setting changes
 	(network.block_mouse_aim_assist): 12 bytes, the header and a 16-bit
 	value (1: blocked) and 16 bits of 0. 90 as in OpenCE's network version 32
-	(whose network_aim_assist.c reads the same message: network_distributed.c
+	(whose network_host_policy.c reads the same message: network_distributed.c
 	hands it on) */
 	_distributed_message_aim_assist_policy = 90,
-	/* the host's shield effects (network_shield_effects.c), to every client,
+	/* the host's shield effects (network_host_policy.c), to every client,
 	reliably, when it is ready and when they change: 12 bytes, the header and
 	a 16-bit value (0 stock to 6, 38's "players") and 16 bits of 0. 91 as in OpenCE's network
 	version 36; a host before it sends none, and its clients draw the stock
 	ones */
 	_distributed_message_shield_effects = 91,
+	/* (Halo 3 mode) Forge with more than one machine (forge/game/
+	forge_network.inc, game.forge_hosted): the host's layout, reliably to
+	its clients - each object placed (once let go), moved (where it was let
+	go, once at rest) or deleted, each of the map's own objects deleted,
+	each palette kind's run-time minimum and maximum -, and the whole of it
+	to a machine that has loaded; a client's placing, moving and deleting
+	asked of the host, reliably, which does them and tells everyone. Halo CE
+	and Halo 2 games send and take none of it; a build without it drops it as
+	a kind it does not know. 92 as
+	ChupathingyCE has it, which is _distributed_message_client_build in every
+	other game: network_distributed.c's distributed_forge_edits tells them
+	apart */
+	_distributed_message_h3_forge_edits = 92,
 	/* a client's build, as it tells it: its number, configuration, the
 	GitHub repository it is made from, its label and the mods it plays
 	(reliable, once a game, with its ready: distributed_client_send_build).
@@ -163,6 +230,34 @@ enum
 	stream */
 	_distributed_message_map_vote = 94,
 	_distributed_message_map_vote_choice = 95,
+	/* Ordered host boundary for a new world or restored checkpoint. */
+	_distributed_message_checkpoint = 96,
+
+	/* (97 to 100, MCC's extra grenades, campaign state, object names and
+	game speed: mcc_network_messages.h, ChupathingyCE's and this one's single
+	source of their numbers, included above) */
+
+	/* MCC host-only package transfer; retired fork envelope IDs 101/102 are unused. */
+	_distributed_message_mcc_share_request = 103,
+	_distributed_message_mcc_share_response = 104,
+	/* MCC file validation before player admission, even when sharing is off. */
+	_distributed_message_mcc_admission = 105,
+	/* MCC conversion progress without dispatching incomplete game state. */
+	_distributed_message_mcc_load_progress = 106,
+
+	/* the map's riding choice and the host's riding values (network_host_policy.c), reliably from the host.
+	It must stay dispatched before the MCC-only id filter (network_distributed_handle_message), which drops
+	ids from _distributed_message_mcc_grenades up outside MCC games */
+	_distributed_message_vehicle_riding_map = 107,
+
+	/* (108 to 112 are OpenCE's lobby chat, status and reply:
+	network_rules.h's NETWORK_RULES_LOBBY_FIRST_KIND on) */
+	/* permission to use a local shield look (network_host_policy.c sends it,
+	source/networking/opence_wire_game.c hears it). Older builds ignore it */
+	_distributed_message_shield_look = 113,
+	/* whether the players may have the kill feed (network.kill_feed). Older
+	builds ignore it. */
+	_distributed_message_kill_feed = 114,
 
 	NUMBER_OF_DISTRIBUTED_MESSAGES
 };
@@ -198,16 +293,27 @@ enum
 /* how far part of an error is closed rather than jumped (world units): the
 host's copy of a client's own player's unit or vehicle, and a client's copy
 of the host's units and objects, which it moves half of the way there each
-tick, drawn as it goes; further, it is put there, drawn gliding
-(network_objects_reconcile). Later Halo engines do the same. */
+tick, drawn as it goes (seven eighths of it in 100 ms, the time Quake III
+and Source smooth a prediction's error over); further, it is put there,
+drawn gliding (network_objects_reconcile). A client's copies are only seen:
+each glides the errors it met in our tests but once in 10,000 corrections,
+so that what the network does glides and only a respawn or a teleporter's
+jump does not. The host's copy of a client's player is what every machine
+is told and what hits are checked against, so it glides only what it met 99
+times in 100, and is put where the client says otherwise (its vehicle's
+too, from a scripted drive: debug.network_test_vehicle). A quarter rounded
+up (NETCODE.md, "Corrections"). */
 #define HOST_BLEND_DISTANCE 0.25f
-#define HOST_VEHICLE_BLEND_DISTANCE 0.5f
-#define REMOTE_BLEND_DISTANCE 1.0f
+#define HOST_VEHICLE_BLEND_DISTANCE 0.25f
+#define REMOTE_BLEND_DISTANCE 1.25f
 /* world units: how far a remote unit may be from where the host says
-before it is put there, and how far from the origin a unit can be */
+before it is put there, and how far from the origin a unit can be (the
+world's, as the camera that follows it has it: observer.c's
+valid_world_real) */
 #define REMOTE_CORRECTION_TOLERANCE 0.05f
-#define UNIT_WORLD_BOUND 32768.0f
-#define REMOTE_VEHICLE_BLEND_DISTANCE 2.0f
+#define UNIT_WORLD_BOUND 5000.0f
+/* (... and a vehicle's: REMOTE_BLEND_DISTANCE's rule) */
+#define REMOTE_VEHICLE_BLEND_DISTANCE 0.75f
 
 enum
 {
@@ -226,6 +332,7 @@ struct distributed_message_header
 	byte type;
 	byte count;
 	long game_time;
+	unsigned long checkpoint_epoch;
 };
 
 /* a vector in 16-bit parts: a unit vector's of 1/32767, a velocity's of
@@ -239,10 +346,31 @@ struct distributed_vector
 
 /* (what goes on the wire, as it is on every machine) */
 typedef char distributed_message_header_size_assert[
-	sizeof(struct distributed_message_header) == 8 ? 1 : -1];
+	sizeof(struct distributed_message_header) == 12 ? 1 : -1];
 typedef char distributed_message_header_game_time_offset_assert[
 	offsetof(struct distributed_message_header, game_time) == 4 ? 1 : -1];
+typedef char distributed_message_header_epoch_offset_assert[
+	offsetof(struct distributed_message_header, checkpoint_epoch) == 8 ? 1 : -1];
 typedef char distributed_vector_size_assert[sizeof(struct distributed_vector) == 6 ? 1 : -1];
+
+/* (Halo 2 and Halo 3 modes, titles/h2_tag_map.c) where the kinds' entries
+name tags: each such field goes on the wire as the tag's key, by its name,
+not this machine's index; an animation of a graph goes as its name's 16-bit
+key (its unit's graph, or the graph field before it). Each kind's module
+checks its offset */
+enum
+{
+	H2_TAG_MAP_OBJECT_CHANGE_DEFINITION = 8,
+	H2_TAG_MAP_DAMAGE_EVENT_DEFINITION = 8,
+	H2_TAG_MAP_HIT_REPORT_DEFINITION = 4,
+	H2_TAG_MAP_PICKUP_DEFINITION = 4,
+	H2_TAG_MAP_PROPS_STATE_DEFINITION = 4,
+	H2_TAG_MAP_ACTOR_STATE_SPEECH = 44,
+	H2_TAG_MAP_ACTOR_STATE_GRAPH = 48,
+	H2_TAG_MAP_ACTOR_STATE_ANIMATION = 52,
+	H2_TAG_MAP_DAMAGE_ANIMATION_UNIT = 0,
+	H2_TAG_MAP_DAMAGE_ANIMATION = 4,
+};
 
 /* ---------- macros */
 
@@ -258,6 +386,19 @@ a longer message is split where a batch is full */
 
 /* ---------- prototypes/NETWORK_DISTRIBUTED.C */
 
+/* a line of HALO_NET_TRACE's file, printf's way (nothing when it is off) */
+void distributed_trace_line(char const *format, ...);
+
+/* (a host whose game's layout has a checkpoint epoch: network_rules.h,
+"chupa-43a's facts") a co-op revert: the next epoch, and its boundary to
+every loaded client before anything of it */
+void network_distributed_checkpoint_boundary(void);
+/* the checkpoint epoch: the host's, a client's last taken (0 none) */
+unsigned int network_distributed_epoch(void);
+/* the height of a vehicle's up below which its riders leave it on the
+ground: 0 (upside down) but in a network game whose layout says another */
+real network_distributed_rider_ejection_up(void);
+
 /* sends a message (its header filled in here) where destination says: the
 unreliable ones gathered into one datagram a machine each tick */
 void distributed_send(void *message, byte type, short count, word size, short destination);
@@ -268,6 +409,33 @@ void distributed_client_send_build(void);
 void distributed_send_to_machine(long machine_index, void *message, byte type, short count, word size);
 /* ... reliably to one client (the host) */
 void distributed_send_to_machine_reliably(long machine_index, void *message, byte type, short count, word size);
+/* (port, this fork) a client: whether its host's messages have network
+version 42's header (the checkpoint epoch); and whether the game is played
+by the rules of a version (a client's by its host's) */
+boolean network_distributed_host_epochs(void);
+/* (a client) whether the host told where the player (by absolute index) is
+since this was last asked (a client's own recording, network_recording.c) */
+boolean network_distributed_unit_heard(short player_index);
+boolean network_distributed_rules_at_least(unsigned long version);
+/* The host's ordered world boundary, before a full object snapshot. */
+void distributed_checkpoint_to_machine(long machine_index);
+void network_distributed_reverted(void);
+/* A client has received this epoch's ordered snapshot end (creation may retry). */
+boolean distributed_checkpoint_ready(void);
+/* (the host) a text in one client's console and, on a client that shows
+its host's notices there, its chat (_distributed_message_notice, as OpenCE's
+servers send their server messages): printable ASCII, cut to the notice's
+159 characters */
+void distributed_send_notice_to_machine(long machine_index, char const *text);
+/* (the host) a player's multi-kill as everyone's chat shows it, as the
+announcer names it (game_engine.c): two kills a Double Kill, three a Triple
+Kill, four or more a Killtacular; nothing on a client, or with the host's
+announcer setting off (chat.h's chat_host_announcer) */
+void distributed_announce_multiple_kills(long player_index, short multiple_kills);
+/* (the host) a player's kills in a row among everyone's chat lines, as the
+announcer names them: five a Killing Spree, each five more Running Riot;
+nothing on a client, or with the announcer setting off */
+void distributed_announce_kills_in_a_row(long player_index, short kills_in_a_row);
 /* the player at an absolute index, or NULL */
 struct player_datum *distributed_player(short player_index);
 /* a player's absolute index for a message, NO_PLAYER for none; and back */
@@ -275,21 +443,32 @@ byte distributed_player_to_byte(long player_index);
 long distributed_player_from_byte(byte player_index);
 /* whether the player is one of this machine's */
 boolean distributed_player_is_local(long player_index);
+/* whether this tick's host rider pass will attempt the unit's pending prediction */
+boolean distributed_rider_prediction_pending(short player_index, long unit_index);
 /* the player's living unit, or NONE */
 long distributed_living_unit(struct player_datum const *player);
 /* whether the player is one of that client machine's (the host) */
 boolean distributed_machine_has_player(long machine_index, short player_index);
-void distributed_count_correction(void);
+/* a correction made (this machine moved a unit or vehicle toward the
+host's word): what it moved (net_monitor.h's _net_monitor_*), how far
+(world units) and whether it moved all the way at once (a snap) */
+void distributed_count_correction(int kind, real distance, boolean snap);
 /* (the host) the client machines in the game, but for its own; their count */
 short distributed_client_machines(long *machine_indices, short maximum);
 /* (the host) how long a message takes that client and its answer back, in
 ticks (and its jitter), as its players' input messages tell */
 real distributed_machine_round_trip_ticks(long machine_index);
+/* (the host) that client's round trip, in ticks, smoothed, and its jitter
+apart (the default's, and half of it, before it is measured) */
+void distributed_machine_round_trip(long machine_index, real *average, real *deviation);
 /* (a client) the host's latest tick it has had a message of, NONE for none */
 long distributed_latest_host_time(void);
 /* (a client) how long the host takes to have this machine's players and
 tell it back, in ticks (0 before it is measured) */
 real distributed_own_round_trip_ticks(void);
+/* (a client) milliseconds since the host's last message this game was
+taken, NONE before the first */
+long distributed_host_silent_milliseconds(void);
 /* a player's ping (the round trip of its machine's messages to the host and
 back, as the host measures it) in milliseconds: 0 for the host's own
 players, NONE before it is known */
@@ -304,6 +483,7 @@ long distributed_own_ping(void);
 (its own players' 0), a client its own players'; NONE for another's, or
 before it is known */
 long distributed_player_measured_ping(short player_index);
+long distributed_machine_measured_ping(long machine_index);
 /* (the host) its slowest client's, NONE for none */
 long distributed_slowest_client_ping(void);
 /* (a client) the host has sent nothing for two seconds */
@@ -311,6 +491,9 @@ boolean distributed_connection_problem(void);
 /* (a client) the host has its players (or its vehicle) at that tick of this
 machine's, as told now: its own round trip timed */
 void distributed_note_own_round_trip(long time);
+/* (the host) a client machine's round trip in milliseconds as it measures it,
+NONE before it is known */
+long distributed_machine_ping_milliseconds(long machine_index);
 /* (the host, in its tick) the client machine a player is on, NONE for none
 (the host's own players') */
 long distributed_player_machine(short player_index);
@@ -349,6 +532,8 @@ real distributed_vitality_unpack(word value);
 (machine_index; NONE: the host's own) */
 void distributed_send_notice(char const *text);
 void distributed_send_notice_to_machine(long machine_index, char const *text);
+/* a client may lack the actor that killed the player */
+boolean network_distributed_player_killed_by_biped(long dead_player_index);
 /* (the host: a dedicated server's ban command) the next ban's reason and end
 (seconds since 1970; 0: for ever), written in its bans.txt line */
 void network_distributed_ban_details(char const *reason, unsigned long until);
@@ -409,6 +594,9 @@ later one: a client by its host's advertised version (one not known plays
 by the older rules, until its game settings record shows it is of 35 or
 later), a host by the number it announces (delta_legacy_announce) */
 boolean network_rules_of_version(unsigned int version);
+/* a client: the host's shield effects (0 stock to 6, message 91), stock
+until it says; this build draws stock whatever they are */
+short network_shield_effects(void);
 
 /* ---------- prototypes/NETWORK_CHAT.C */
 
@@ -423,14 +611,28 @@ word network_chat_line_entry_size(void);
 void network_chat_handle_config(void const *entries, boolean from_stream);
 word network_chat_config_entry_size(void);
 
+/* the host's shield look permission (OpenCE's message 113): a dedicated
+server's allow_shield_look, set; a player's host's network.allow_shield_look;
+always in online co-op */
+void network_distributed_set_shield_look_allowed(boolean allowed);
+boolean network_distributed_host_allows_shield_look(void);
+/* the host's kill feed policy (OpenCE's message 114): a dedicated server's
+kill_feed, set; a player's host's network.kill_feed (both on unless set) */
+void network_distributed_set_kill_feed_allowed(boolean allowed);
+boolean network_distributed_host_allows_kill_feed(void);
+
 /* ---------- prototypes/NETWORK_ACTORS.C */
 
 void network_actors_new_game(void);
 /* (the host, after each tick) the units its actors drove this tick, to
 each client */
 void network_actors_host_tick(void);
-/* (a client) the host's word on its actors' units */
-void network_actors_handle_states(void const *entries, short count);
+/* (a client) the host's word on its actors' units, sent at the host's game
+time host_time */
+void network_actors_handle_states(void const *entries, short count, long host_time);
+/* (a client) the host's game time of the latest control it sent for an AI
+unit, and this machine's game time when it came; FALSE for none */
+boolean network_actors_control_time(long unit_index, long *host_time, long *received_time);
 word network_actors_entry_size(void);
 /* (a client, in its tick where the host runs its actors) each actor's unit
 given the control the host last sent for it */
@@ -475,6 +677,8 @@ void network_coop_note_sound(short kind, long definition_index, long object_inde
 /* ---------- prototypes/NETWORK_OBJECTS.C */
 
 void network_objects_new_game(void);
+void network_objects_reverted(void);
+void network_objects_discard_client_effects(void);
 /* after each tick */
 void network_objects_host_tick(void);
 word network_objects_damage_animation_entry_size(void);
@@ -483,11 +687,22 @@ void network_objects_client_tick(void);
 /* (the host) a client has loaded the game and asks for the host's objects:
 again, having failed to make one of them */
 void network_objects_client_asked(long machine_index, boolean again);
+void network_objects_host_reverted(void);
 void network_objects_handle_changes(void const *entries, short count);
 void network_objects_handle_synchronized(void);
+/* (a client) whether it has the host's objects, and their reset at a newer
+checkpoint epoch (FALSE) or at its snapshot's end (TRUE) */
+boolean network_objects_client_synchronized(void);
+void network_objects_checkpoint_reset(boolean synchronized_again);
+/* (Halo 3 mode's host migration: this machine, a client until now, is the host) */
+void network_objects_take_over(void);
 /* (host_time: the message's, the host's tick its states are of) */
 void network_objects_handle_states(void const *entries, short count, long host_time);
 void network_objects_handle_inventories(void const *entries, short count);
+/* a client: how many grenades of a type its copy of another player's unit is
+to have, as the host says it carries count; one fewer than before that the
+copy did not throw is thrown now */
+short network_objects_client_grenade_count(long unit_index, short grenade_type, short count, boolean may_have_thrown);
 /* (a client) its own player picked up the weapon, to ready once its unit has it */
 void network_objects_client_picked_up_weapon(short local_player_index, long unit_index, long definition_index);
 void network_objects_handle_vehicle_prediction(long machine_index, void const *entries, short count);
@@ -496,23 +711,60 @@ void network_objects_apply_vehicle_predictions(void);
 word network_objects_entry_size(byte type);
 /* whether this client has the host's object at this index */
 boolean network_objects_client_has(long object_index);
-/* moves the object where the host has it, drawn gliding from where it was */
-void network_objects_correct(long object_index, real_point3d const *position, real_vector3d const *forward,
-	real_vector3d const *up, real_vector3d const *velocity, real_vector3d const *angular_velocity);
+/* Host says alive: recover a dead client copy after a co-op restore. */
+void network_objects_expect_live_unit(long object_index);
 /* ... or, within blend_distance of it, half of the way there (drawn as it
 moves); TRUE when it was put there */
 boolean network_objects_reconcile(long object_index, real_point3d const *position, real_vector3d const *forward,
 	real_vector3d const *up, real_vector3d const *velocity, real_vector3d const *angular_velocity,
-	real blend_distance);
+	real blend_distance, short kind);
+/* object_set_position, and the object's children moved with it at once */
+void network_objects_set_position(long object_index, real_point3d const *position, real_vector3d const *forward,
+	real_vector3d const *up);
+/* a vehicle's pose the netcode wrote (from before), not its own motion:
+every such write calls it */
+enum network_vehicle_write
+{
+	_network_vehicle_write_state,
+	_network_vehicle_write_change,
+	_network_vehicle_write_carry,
+	_network_vehicle_write_prediction,
+	_network_vehicle_write_own,
+	_network_vehicle_write_coop,
+};
+void network_objects_vehicle_written(long object_index, real_point3d const *before_position,
+	real_vector3d const *before_forward, real_vector3d const *before_up, short kind);
+#if defined(HALO_GAME_BROWSER) && defined(HALO_CUSTOM_EDITION) && !defined(HALO_CONSOLE) && !defined(HALO_SWITCH_CONSOLE)
+/* a Custom Edition server's objects (port/linux/game/ce_objects.c): one
+made as the host's (NONE: it couldn't be), one deleted on its word, and each
+tick the others of the server's kinds removed */
+struct object_placement_data;
+long network_objects_foreign_new(struct object_placement_data *placement);
+void network_objects_foreign_delete(long object_index);
+void network_objects_foreign_tick(void);
+/* the unit's weapon slot holds this weapon (NONE: none), as the server says */
+void network_objects_foreign_set_weapon(long unit_index, short weapon_slot, long weapon_index);
+#endif
 /* a unit in the vehicle's seat as the host has it (NONE: in none) */
 void network_objects_set_seat(long unit_index, long vehicle_index, short seat_index);
+/* (the host) a vehicle's own looping effect pushes it this tick */
+void network_objects_note_own_push(long vehicle_index);
 /* (the host) the ticks between sends to a machine of a unit at position, by
 how near that machine's players are (network_actors.c) */
 short network_objects_send_period(long machine_index, real_point3d const *position);
 
 /* ---------- prototypes/NETWORK_DAMAGE.C */
 
+struct damage_data;
+boolean network_damage_vehicle_effect(long object_index, long owner_object_index, long definition_index);
+void network_damage_from_effect(struct damage_data *damage, long attached_object_index);
+
 void network_damage_new_game(void);
+/* the host's tables (history, trails, rates): allocated while this machine
+hosts (network_game_server_create), FALSE with no memory for them; freed
+when it stops (network_game_server_dispose) */
+boolean network_damage_host_tables_allocate(void);
+void network_damage_host_tables_free(void);
 /* the host: a grenade a player's unit threw (units.c), whose damage that
 player's machine reports */
 void network_damage_note_grenade(long unit_index, short grenade_type);
@@ -577,7 +829,16 @@ byte *distributed_wire_put(byte *cursor, void const *data, short size, short par
 boolean distributed_wire_take(byte const **cursor, byte const *end, void *data, short size, short part);
 #endif
 
-#if defined(HALO_BIG_ENDIAN) || defined(HALO_NETWORK_WIRE_CAPTURE)
+/* the wire's samples are in a little-endian build made to capture them
+(HALO_NETWORK_WIRE_CAPTURE) and in a big-endian one with its developer tools
+(HALO_CONSOLE_DEBUG_TOOLS, configure.py --console-debug-tools), whose
+network_wire_self_test compares them; a big-endian build without them has
+the self-test alone, which says so */
+#if defined(HALO_NETWORK_WIRE_CAPTURE) || (defined(HALO_BIG_ENDIAN) && defined(HALO_CONSOLE_DEBUG_TOOLS))
+#define HALO_NETWORK_WIRE_SAMPLES
+#endif
+
+#ifdef HALO_NETWORK_WIRE_SAMPLES
 /* ---------- the wire's samples (network_distributed.c's
 network_wire_self_test)
 
@@ -626,5 +887,19 @@ little-endian machine */
 #define distributed_put_parts(cursor, data, size, part) distributed_put(cursor, data, size)
 #define distributed_take_parts(cursor, end, data, size, part) distributed_take(cursor, end, data, size)
 #endif
+
+/* port: OpenCE's lobby kinds (network_rules.h's NETWORK_RULES_LOBBY_*):
+one entry (body_size bytes) sent reliably to the machine, or the host (NONE),
+under a header of no tick and no checkpoint, as the game's layout has it (the
+size sent, 0 for none); and a message heard (from the machine, or the host,
+NONE): TRUE when it is one of the lobby kinds, handled (the chat bridge's,
+opence_wire_lobby.c's) or dropped (in a round, or not over the sender's
+stream) */
+int network_distributed_lobby_send(long machine_index, byte type, void const *body, int body_size);
+/* ... whether this machine is between a network game's rounds, in its lobby
+(the main menu's scene runs behind it as a game) or loading the next: no
+round is played */
+boolean network_distributed_between_rounds(void);
+boolean network_distributed_lobby_message(long machine_index, void const *message, word size, boolean from_stream);
 
 #endif // __NETWORK_DISTRIBUTED_H

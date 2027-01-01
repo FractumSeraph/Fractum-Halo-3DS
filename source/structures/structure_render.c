@@ -148,25 +148,25 @@ typedef char verify_structure_render_globals_size[
 
 /* ---------- prototypes */
 
-static boolean compare_surface_indices(
-	long surface_index1,
-	long surface_index2);
+static void structure_render_sort_surface_indices(
+	long *surface_indices,
+	long count);
 static void structure_render_dynamic_triangles_from_bitvector(
-	long surface_count,
+	rendered_surface_count surface_count,
 	long *surface_indices,
 	unsigned long *surface_flags,
 	short *triangles);
 static void structure_render_dynamic_triangles_from_indices(
-	long surface_count,
+	rendered_surface_count surface_count,
 	long *surface_indices,
 	short *triangles);
 static long structure_render_build_dynamic_triangles(
 	long *surface_indices,
-	long surface_count,
+	rendered_surface_count surface_count,
 	unsigned long *surface_flags);
 static void structure_render_pass(
 	long *surface_indices,
-	long surface_count,
+	rendered_surface_count surface_count,
 	long dynamic_triangles_index,
 	void (*begin_lightmap)(struct bitmap_data const *lightmap_bitmap),
 	void (*draw_triangles)(
@@ -246,162 +246,243 @@ void structure_render_set_fog_offset(
 
 /* ---------- private code */
 
-static boolean compare_surface_indices(
-	long surface_index1,
-	long surface_index2)
+/* port: the surface indices into ascending order, as qsort_4byte with
+compare_surface_indices put them, without a call through a pointer for
+each comparison. Ascending integers have one order whatever sorts them, so
+the triangles come out the same and in the same order. The dynamic lights'
+and shadows' lists run to thousands of surfaces on a10. A list of 64 or
+more is checked first (one already ascending is left as it is) and sorted
+by its digits, 11 bits a pass, as many passes as its largest index needs;
+a shorter one by a quicksort with the comparison inline. */
+static void structure_render_radix_sort_surface_indices(
+	long *surface_indices,
+	long count,
+	unsigned long largest)
 {
-	if (surface_index1 < surface_index2)
+	static long scratch[MAXIMUM_LOCALLY_RENDERED_SURFACES];
+	long *from = surface_indices;
+	long *to = scratch;
+	unsigned long shift;
+
+	for (shift = 0; shift < LONG_BITS && (largest >> shift); shift += 11)
 	{
-		return FALSE;
+		unsigned long counts[2048];
+		unsigned long total = 0;
+		unsigned long digit;
+		long index;
+		long *swap;
+
+		csmemset(counts, 0, sizeof(counts));
+		for (index = 0; index < count; index++)
+			counts[((unsigned long)from[index] >> shift) & 2047]++;
+		for (digit = 0; digit < 2048; digit++)
+		{
+			unsigned long here = counts[digit];
+
+			counts[digit] = total;
+			total += here;
+		}
+		for (index = 0; index < count; index++)
+			to[counts[((unsigned long)from[index] >> shift) & 2047]++] = from[index];
+		swap = from;
+		from = to;
+		to = swap;
+	}
+	if (from != surface_indices)
+		csmemcpy(surface_indices, from, count * sizeof(surface_indices[0]));
+
+	return;
+}
+
+static void structure_render_sort_surface_indices(
+	long *surface_indices,
+	long count)
+{
+	long *lo_stack[64];
+	long *hi_stack[64];
+	long depth = 0;
+	long *lo = surface_indices;
+	long *hi = surface_indices + count - 1;
+
+	if (count < 2)
+		return;
+
+	if (count >= 64 && count <= MAXIMUM_LOCALLY_RENDERED_SURFACES)
+	{
+		unsigned long largest = 0;
+		boolean ascending = TRUE;
+		boolean negative = FALSE;
+		long index;
+
+		for (index = 0; index < count; index++)
+		{
+			if (surface_indices[index] < 0)
+				negative = TRUE;
+			if ((unsigned long)surface_indices[index] > largest)
+				largest = (unsigned long)surface_indices[index];
+			if (index && surface_indices[index] < surface_indices[index - 1])
+				ascending = FALSE;
+		}
+		if (ascending)
+			return;
+		if (!negative)
+		{
+			structure_render_radix_sort_surface_indices(surface_indices, count, largest);
+			return;
+		}
 	}
 
-	if (surface_index2 < surface_index1)
+	for (;;)
 	{
-		return TRUE;
+		if (hi - lo < 16)
+		{
+			long *scan;
+
+			for (scan = lo + 1; scan <= hi; scan++)
+			{
+				long value = *scan;
+				long *place = scan;
+
+				while (place > lo && place[-1] > value)
+				{
+					*place = place[-1];
+					place--;
+				}
+				*place = value;
+			}
+		}
+		else
+		{
+			long *middle = lo + ((hi - lo) >> 1);
+			long *i = lo;
+			long *j = hi;
+			long pivot;
+			long temporary;
+
+			/* (the median of three for the pivot) */
+			if (*middle < *lo)
+			{
+				temporary = *middle;
+				*middle = *lo;
+				*lo = temporary;
+			}
+			if (*hi < *lo)
+			{
+				temporary = *hi;
+				*hi = *lo;
+				*lo = temporary;
+			}
+			if (*hi < *middle)
+			{
+				temporary = *hi;
+				*hi = *middle;
+				*middle = temporary;
+			}
+			pivot = *middle;
+			while (i <= j)
+			{
+				while (*i < pivot)
+					i++;
+				while (*j > pivot)
+					j--;
+				if (i <= j)
+				{
+					temporary = *i;
+					*i = *j;
+					*j = temporary;
+					i++;
+					j--;
+				}
+			}
+			/* (the larger part waits on the stack, the smaller goes on) */
+			if (j - lo > hi - i)
+			{
+				if (lo < j)
+				{
+					lo_stack[depth] = lo;
+					hi_stack[depth++] = j;
+				}
+				lo = i;
+			}
+			else
+			{
+				if (i < hi)
+				{
+					lo_stack[depth] = i;
+					hi_stack[depth++] = hi;
+				}
+				hi = j;
+			}
+			if (lo < hi)
+				continue;
+		}
+		if (--depth < 0)
+			break;
+		lo = lo_stack[depth];
+		hi = hi_stack[depth];
 	}
 
-	return FALSE;
+	return;
 }
 
 static void structure_render_dynamic_triangles_from_bitvector(
-	long surface_count,
+	rendered_surface_count surface_count,
 	long *surface_indices,
 	unsigned long *surface_flags,
 	short *triangles)
 {
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
-	long surface_index_index = 0;
-	long surface_index = 0;
+	rendered_surface_count surface_index_index = 0;
+	long word_count = (structure_bsp->surfaces.count + LONG_BITS - 1) / LONG_BITS;
+	long word_index;
 
-	if (structure_bsp->surfaces.count > 0)
+	/* port: the set bits taken lowest first, by counting the zeros below
+	them, rather than testing all 32 bits of every word that has one (the
+	visible structure is a bit vector of all of the structure's surfaces,
+	walked for it and for each light and shadow every frame). The last
+	word is masked to the surfaces the structure has, where the old walk
+	stopped: the same surfaces in the same order. */
+	for (word_index = 0; word_index < word_count; word_index++)
 	{
-		do
+		unsigned long bits = surface_flags[word_index];
+
+		if (word_index == word_count - 1 && (structure_bsp->surfaces.count % LONG_BITS))
+			bits &= ((unsigned long)1 << (structure_bsp->surfaces.count % LONG_BITS)) - 1;
+		while (bits)
 		{
-			if (*surface_flags)
-			{
-				short bit_index;
+			long surface_index = word_index * LONG_BITS + __builtin_ctz((unsigned int)bits);
+			struct structure_surface *surface = TAG_BLOCK_GET_ELEMENT(
+				&structure_bsp->surfaces,
+				surface_index,
+				struct structure_surface);
 
-				for (bit_index = 0;
-					bit_index < LONG_BITS;
-					bit_index++, surface_index++)
-				{
-					if (surface_index >= structure_bsp->surfaces.count)
-					{
-						break;
-					}
+			bits &= bits - 1;
+			match_assert(
+				"c:\\halo\\SOURCE\\structures\\structure_render.c",
+				421,
+				surface_index_index>=0 && surface_index_index<surface_count);
 
-					if (TEST_FLAG(*surface_flags, bit_index))
-					{
-						struct structure_surface *surface = TAG_BLOCK_GET_ELEMENT(
-							&structure_bsp->surfaces,
-							surface_index,
-							struct structure_surface);
-
-						match_assert(
-							"c:\\halo\\SOURCE\\structures\\structure_render.c",
-							421,
-							surface_index_index>=0 && surface_index_index<surface_count);
-
-						*surface_indices++ = surface_index;
-						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 0] =
-							surface->vertex_indices[0];
-						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 1] =
-							surface->vertex_indices[1];
-						triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 2] =
-							surface->vertex_indices[2];
-						surface_index_index++;
-					}
-				}
-			}
-			else
-			{
-				surface_index += LONG_BITS;
-			}
-
-			surface_flags++;
+			*surface_indices++ = surface_index;
+			triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 0] =
+				surface->vertex_indices[0];
+			triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 1] =
+				surface->vertex_indices[1];
+			triangles[surface_index_index * NUMBER_OF_VERTICES_PER_TRIANGLE + 2] =
+				surface->vertex_indices[2];
+			surface_index_index++;
 		}
-		while (surface_index < structure_bsp->surfaces.count);
 	}
-
-	return;
-}
-
-/* port: the surface indices in ascending order, as qsort_4byte with
-compare_surface_indices puts them, sorted by their bytes (a radix sort)
-instead of by comparisons through a function: the sort took a twentieth of
-the web build's frame */
-static void structure_render_sort_surface_indices(
-	long *surface_indices,
-	long surface_count)
-{
-	static long *scratch = NULL;
-	static long scratch_count = 0;
-	unsigned long counts[256];
-	unsigned long maximum = 0;
-	long *source = surface_indices;
-	long *destination;
-	long index;
-	short shift;
-
-	for (index = 0; index < surface_count; index++)
-	{
-		if (surface_indices[index] < 0)
-			break;
-		if ((unsigned long)surface_indices[index] > maximum)
-			maximum = (unsigned long)surface_indices[index];
-	}
-	if (index < surface_count || surface_count <= 32)
-	{
-		qsort_4byte(surface_indices, surface_count, compare_surface_indices);
-		return;
-	}
-	if (scratch_count < surface_count)
-	{
-		long *grown = (long *)realloc(scratch, surface_count * sizeof(long));
-
-		if (!grown)
-		{
-			qsort_4byte(surface_indices, surface_count, compare_surface_indices);
-			return;
-		}
-		scratch = grown;
-		scratch_count = surface_count;
-	}
-	destination = scratch;
-	for (shift = 0; shift < 32 && (maximum >> shift); shift += 8)
-	{
-		unsigned long total = 0;
-		long *swap;
-
-		memset(counts, 0, sizeof(counts));
-		for (index = 0; index < surface_count; index++)
-			counts[((unsigned long)source[index] >> shift) & 0xff]++;
-		for (index = 0; index < 256; index++)
-		{
-			unsigned long bucket = counts[index];
-
-			counts[index] = total;
-			total += bucket;
-		}
-		for (index = 0; index < surface_count; index++)
-			destination[counts[((unsigned long)source[index] >> shift) & 0xff]++] = source[index];
-		swap = source;
-		source = destination;
-		destination = swap;
-	}
-	if (source != surface_indices)
-		memcpy(surface_indices, source, surface_count * sizeof(long));
 
 	return;
 }
 
 static void structure_render_dynamic_triangles_from_indices(
-	long surface_count,
+	rendered_surface_count surface_count,
 	long *surface_indices,
 	short *triangles)
 {
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
-	long surface_index_index;
+	rendered_surface_count surface_index_index;
 
 	structure_render_sort_surface_indices(surface_indices, surface_count); /* port: (not qsort_4byte) */
 
@@ -427,7 +508,7 @@ static void structure_render_dynamic_triangles_from_indices(
 
 static long structure_render_build_dynamic_triangles(
 	long *surface_indices,
-	long surface_count,
+	rendered_surface_count surface_count,
 	unsigned long *surface_flags)
 {
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
@@ -476,7 +557,7 @@ static long structure_render_build_dynamic_triangles(
 
 static void structure_render_pass(
 	long *surface_indices,
-	long surface_count,
+	rendered_surface_count surface_count,
 	long dynamic_triangles_index,
 	void (*begin_lightmap)(struct bitmap_data const *lightmap_bitmap),
 	void (*draw_triangles)(
@@ -504,7 +585,6 @@ static void structure_render_pass(
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
 	long *surface_index_cursor = surface_indices;
 	long *surface_index_end = surface_indices + surface_count;
-	long first_triangle_index = 0;
 	short lightmap_index;
 
 	for (lightmap_index = 0;
@@ -525,12 +605,16 @@ static void structure_render_pass(
 			&structure_bsp->lightmaps,
 			lightmap_index,
 			struct structure_lightmap);
+		if (!lightmap->materials.count) /* port: an empty lightmap owns no surfaces */
+			continue;
 		last_material = TAG_BLOCK_GET_ELEMENT(
 			&lightmap->materials,
 			lightmap->materials.count - 1,
 			struct structure_material);
 
-		if (*surface_index_cursor >= last_material->first_surface_index + last_material->surface_count)
+		/* port: validation can empty the last range without preserving its start. */
+		if (last_material->surface_count > 0 &&
+			*surface_index_cursor >= last_material->first_surface_index + last_material->surface_count)
 		{
 			continue;
 		}
@@ -558,7 +642,8 @@ static void structure_render_pass(
 			struct structure_material *material;
 			struct shader *shader;
 			long *chunk_start;
-			long chunk_count;
+			rendered_surface_count chunk_count;
+			long first_triangle_index; /* port: offset in the original visible triangle list */
 
 			if (surface_index_cursor >= surface_index_end)
 			{
@@ -570,12 +655,20 @@ static void structure_render_pass(
 				material_index,
 				struct structure_material);
 
-			if (*surface_index_cursor >= material->first_surface_index + material->surface_count)
+			if (!material->surface_count) /* port: never draw gaps with an empty material */
+				continue;
+			/* port: visible surfaces in a gap have no vertex buffer. Skip them
+			while retaining their positions in the dynamic triangle buffer. */
+			while (surface_index_cursor < surface_index_end && *surface_index_cursor < material->first_surface_index)
+				surface_index_cursor++;
+			if (surface_index_cursor == surface_index_end ||
+				*surface_index_cursor >= material->first_surface_index + material->surface_count)
 			{
 				continue;
 			}
 
 			chunk_start = surface_index_cursor;
+			first_triangle_index = chunk_start - surface_indices; /* port: includes skipped triangles */
 			shader = shader_definition_get(material->shader.index);
 
 			do
@@ -585,7 +678,7 @@ static void structure_render_pass(
 			while (surface_index_cursor < surface_index_end
 				&& *surface_index_cursor < material->first_surface_index + material->surface_count);
 
-			chunk_count = surface_index_cursor - chunk_start;
+			chunk_count = (rendered_surface_count)(surface_index_cursor - chunk_start);
 
 			if (breakable_surface_extant(material->breakable_surface_index))
 			{
@@ -623,8 +716,6 @@ static void structure_render_pass(
 						0);
 				}
 			}
-
-			first_triangle_index += chunk_count;
 		}
 
 		if (end_lightmap)
@@ -633,12 +724,7 @@ static void structure_render_pass(
 		}
 	}
 
-	match_vassert(
-		"c:\\halo\\SOURCE\\structures\\structure_render.c",
-		599,
-		surface_index_cursor >= surface_index_end,
-		"there are more surfaces than materials that reference them, stupid.");
-
+	/* port: any remaining visible surfaces follow the last owned range. */
 	return;
 }
 
@@ -749,7 +835,7 @@ void structure_render_diffuse_texture(
 			NULL,
 			NULL);
 
-		rasterizer_environment_diffuse_textures_end();
+		rasterizer_environment_diffuse_textures_end(); HALO2_HOOK_ENVIRONMENT_GLOW();
 	}
 
 	profile_exit(render_structure_diffuse_textures_section);

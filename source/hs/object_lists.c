@@ -60,6 +60,7 @@ symbols in this file:
 #include "errors.h"
 #include "data.h"
 #include "reference_lists.h"
+#include "objects/objects.h" /* port: object_try_and_get, for deleted objects */
 
 /* ---------- constants */
 
@@ -79,6 +80,9 @@ enum
 /* ---------- structures */
 
 /* ---------- prototypes */
+
+/* port: lists step over objects deleted since they were made */
+static long object_list_skip_deleted(long object_index, long *reference_index);
 
 /* ---------- globals */
 
@@ -192,7 +196,10 @@ long object_list_get_next(
 	long object_list_index,
 	long *reference_index)
 {
-	return reference_list_get_next_datum_index(object_list_data, reference_index);
+	/* port: (object_list_skip_deleted) */
+	return object_list_skip_deleted(
+		reference_list_get_next_datum_index(object_list_data, reference_index),
+		reference_index);
 }
 
 void object_list_add_reference(
@@ -272,14 +279,30 @@ long object_list_get_first(
 	long object_list_index,
 	long *reference_index)
 {
-	long index = NONE;
+	long index = NONE; HALO2(if (object_list_index != NONE && !datum_try_and_get(object_list_header_data, object_list_index)) { boolean h2_scripts_level(void); void platform_log(const char *format, ...); char const *hs_runtime_get_executing_thread_name(void); static int logged; if (h2_scripts_level()) { if (logged++ < 8) platform_log("object lists: %08lx is no list (script %s): taken as empty", (unsigned long)object_list_index, hs_runtime_get_executing_thread_name()); *reference_index = NONE; return NONE; } })
 
 	if (object_list_index != NONE)
 	{
 		object_list_get_first_internal(object_list_index, reference_index, index);
+		/* port: (object_list_skip_deleted) */
+		index = object_list_skip_deleted(index, reference_index);
 	}
 
 	return index;
 }
 
 /* ---------- private code */
+
+/* port: a list in a script's global outlives the objects it holds, and its
+entry for a deleted object still has that object's index. Whoever walks the list
+gets the objects that still exist (hs_value_still_exists says why). list_count
+still counts the entries, as it always has. */
+static long object_list_skip_deleted(
+	long object_index,
+	long *reference_index)
+{
+	while (object_index!=NONE && !object_try_and_get(object_index))
+		object_index = reference_list_get_next_datum_index(object_list_data, reference_index);
+
+	return object_index;
+}

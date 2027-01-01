@@ -28,7 +28,14 @@ enum
 	_game_variant_always_invisible_bit,
 	/* (the starting equipment: generic, else the map's) */
 	_game_variant_generic_starting_equipment_bit,
+	/* port: players standing on a vehicle are carried by it (the gametype's VEHICLE RIDING: vehicle_riding.c) */
+	_game_variant_vehicle_riding_bit,
+	/* port: OpenCE's enemy vehicle entry (45; source/networking/
+	opence_wire.h): a local game plays it as the gametype says; a network
+	game by its host's round decision (cooperative_flags bit 4) alone */
+	_game_variant_enemy_vehicle_entry_bit,
 };
+typedef char game_variant_enemy_vehicle_entry_bit_assert[_game_variant_enemy_vehicle_entry_bit == 7 ? 1 : -1];
 
 enum game_engine_type
 {
@@ -43,6 +50,10 @@ enum game_engine_type
 	Delta Peer's bomb capability (docs/bomb.md) */
 	game_engine_bomb,
 	game_engine_stub,
+	/* port: the Shadowrun prototype's game type (game_engine_shadowrun.c),
+	in Shadowrun mode only; its own build has it in slot 6, Bomb's here, so
+	its maps' game type 6 is read as this one (match_game_type) */
+	game_engine_shadowrun,
 	number_of_game_engines,
 	first_usable_game_engine_index = game_engine_ctf,
 	last_usable_game_engine_index = game_engine_race,
@@ -113,9 +124,8 @@ struct slayer_variant
 struct king_variant
 {
 	boolean moving_hill;
-	/* port: Multi-Hill: this many hills in play at once (2 to 5), else one
-	(game_engine_king.c). Zero in January's gametypes, whose union keeps it */
-	byte multi_hill;
+	/* (port, this fork: OpenCE's Multi-Hill byte, its hills at once, follows;
+	this fork plays one hill, ChupathingyCE's King, and leaves it unread) */
 };
 
 /* the balls of an oddball game */
@@ -266,13 +276,15 @@ enum
 };
 
 /* port: OpenCE's gametypes (port/linux/game/game_modes.c): a mode's rules
-over its game engine's (Slayer's), and Hardcore's over any */
+over its game engine's (Slayer's; Headhunter's King's), and Hardcore's over
+any */
 enum
 {
 	_game_mode_none = 0,
 	_game_mode_swat,
 	_game_mode_infection,
 	_game_mode_gun_game,
+	_game_mode_headhunter,
 	NUMBER_OF_GAME_MODES
 };
 
@@ -284,6 +296,16 @@ enum
 	_gun_game_order_weakest_first,
 	_gun_game_order_random,
 	NUMBER_OF_GUN_GAME_ORDERS
+};
+
+/* port: a gametype's starting grenades of a kind (game_variant_options):
+the game's own, else one more than the count, so that the zero an older
+build leaves in that byte is the game's own */
+enum
+{
+	_starting_grenades_game = 0,
+	MAXIMUM_STARTING_GRENADES = 4,
+	NUMBER_OF_STARTING_GRENADES_VALUES = MAXIMUM_STARTING_GRENADES + 2
 };
 
 /* (the starting equipment, generic or the map's, is the variant's own:
@@ -333,7 +355,14 @@ struct game_variant_options
 	of their own team (game_engine_get_starting_location_rating). Taken from
 	reserved, which older builds zero and ignore: the host alone picks spawns */
 	boolean force_team_spawns;
-	byte reserved[5];
+	/* port: Item Options' FRAG GRENADES and PLASMA GRENADES: what each player
+	spawns with (_starting_grenades_game, or the count plus one), over the
+	player count's, the weapon set's and the map's. Taken from reserved, which
+	older builds zero and ignore: the host alone spawns players and sends
+	their grenades */
+	byte starting_fragmentation_grenades;
+	byte starting_plasma_grenades;
+	byte reserved[3];
 };
 
 typedef char verify_game_variant_options_size[sizeof(struct game_variant_options) == 0x2C ? 1 : -1];
@@ -413,10 +442,17 @@ struct game_engine
 		long value);
 	long (*did_player_win)(
 		long player_index);
+	/* port: past Halo's: whether a player due to spawn
+	(game_engine_should_spawn_player's answer, should_spawn) may: a
+	round-based game type's lives (the Shadowrun prototype's engine has it,
+	at 0x8C of its longer struct); NULL: Halo's answer */
+	boolean (*player_may_spawn)(
+		long player_index,
+		boolean should_spawn);
 };
 #ifndef HALO_64BIT
 
-typedef char verify_game_engine_size[sizeof(struct game_engine) == 0x88 ? 1 : -1];
+typedef char verify_game_engine_size[sizeof(struct game_engine) == 0x8C ? 1 : -1];
 typedef char verify_game_engine_player_update_each_tick_offset[
 	offsetof(struct game_engine, player_update_each_tick) == 0x34 ? 1 : -1];
 typedef char verify_game_engine_objective_weapon_update_offset[
@@ -518,6 +554,9 @@ void game_engine_bomb_host_traits(struct game_variant const *variant);
 if the map has one players can use */
 boolean game_engine_bomb_melee_only(void);
 void game_engine_bomb_give_sword(long unit_index);
+/* a custom loadout's weapon's definition on this map (_loadout_weapon_*;
+NONE for one the map lacks) */
+long game_engine_loadout_weapon_definition(byte weapon);
 /* whether a weapon is a melee-only game's unseen fists (the pistol, given
 where the map has no sword): not drawn, no HUD of its own, can't shoot */
 boolean game_engine_bomb_hides_weapon(long definition_index);
@@ -644,6 +683,15 @@ void game_engine_state_message(
 void game_engine_player_depower_active_camo(
 	long player_index);
 
+/* port: a change of team from the pause menu resets the player's gametype score */
+void game_engine_player_reset_score(long player_index);
+
+/* port: each gametype owns its team scores. */
+long ctf_get_team_score(long team_index);
+long slayer_get_team_score(long team_index);
+long oddball_get_team_score(long team_index);
+long king_get_team_score(long team_index);
+long race_get_team_score(long team_index);
 long game_engine_get_team_score(
 	long team_index);
 
@@ -676,6 +724,10 @@ boolean game_engine_running(
 boolean game_engine_showing_postgame(
 	void);
 boolean game_engine_in_play(
+	void);
+/* port: 0 while the game plays, then 1 to 3 as it ends (game_engine.c's
+game_engine_mode) */
+long game_engine_postgame_mode(
 	void);
 /* port: the carnage report's prompt as last drawn, in the menus'
 coordinates: its line's top and bottom, its ends, and where its second part
@@ -766,9 +818,16 @@ boolean game_engine_can_score(
 real game_engine_get_starting_location_rating(
 	long player_index,
 	struct player_starting_location const *starting_location);
+/* port: a round-based game type's next round: a living unit back at a
+starting location, standing still and whole (game_engine.c) */
+void game_engine_unit_to_starting_location(
+	long unit_index,
+	struct player_starting_location const *location);
 boolean game_engine_should_spawn_player(
 	long player_index);
 void game_engine_client_respawn_countdown(
+	long player_index);
+void game_engine_client_respawned(
 	long player_index);
 void game_engine_postspawn_player_update(
 	long player_index);
@@ -886,6 +945,21 @@ void game_engine_objective_weapon_deleted(
 long get_flag_definition_index(
 	void);
 
+/* port: game_engine_ctf.c's, shared with the Shadowrun prototype's game type
+(its artifact is CTF's flag: game_engine_shadowrun.c) */
+struct scenario_netgame_flag;
+long ctf_create_flag_object(
+	struct scenario_netgame_flag *flag);
+long ctf_find_flag_carrier(
+	long weapon_index);
+boolean ctf_format_message_with_scores(
+	long const *scores,
+	long player_index,
+	long message,
+	long parameter2,
+	wchar_t *buffer,
+	long buffer_size);
+
 long get_ball_definition_index(
 	void);
 
@@ -903,6 +977,25 @@ void game_engine_load_stage(
 
 void game_engine_end_game(
 	void);
+
+/* port: the longest name game_engine_player_shown_name gives, with its
+terminator */
+#define GAME_ENGINE_SHOWN_NAME_LENGTH 22
+
+/* port: a player's name as the scoreboard shows it: a verified player's
+Delta name, an impersonation masked, else the game name (in buffer, or the
+player's own) */
+wchar_t const *game_engine_player_shown_name(
+	long player_index,
+	wchar_t *buffer,
+	long size);
+
+/* port (#2974): that name with its Quake color codes (the HUD's nameplates
+draw them in their colors) */
+wchar_t const *game_engine_player_shown_name_with_codes(
+	long player_index,
+	wchar_t *buffer,
+	long size);
 
 void ticks_to_unicode_time_string(
 	long ticks,
@@ -929,6 +1022,8 @@ boolean game_engine_force_autopickup(
 
 void game_engine_play_multiplayer_sound(
 	long sound_index);
+/* port: the hit tone (audio.hit_sounds), where the map's globals have it */
+void game_engine_play_hit_sound(void);
 #ifdef HALO_GAME_BROWSER
 boolean game_engine_multiplayer_sound_exists(
 	long sound_index);
@@ -960,6 +1055,12 @@ long game_engine_remap_weapon(long weapon_definition_index);
 
 boolean game_engine_allow_integrated_lights(
 	long object_index);
+#ifdef HALO_CONSOLE_MATCH_LIGHT_LIMITS
+/* port: the match's flashlight beams left undrawn (a drawing choice only:
+game_engine_build_lighting, object_lights.c) */
+boolean game_engine_flashlight_beams_hidden(
+	void);
+#endif
 
 void game_engine_player_killed(
 	long killing_player_index,
@@ -1006,6 +1107,39 @@ void game_engine_oddball_network_state_byte_swap(byte *buffer, long size);
 void game_engine_king_network_state_byte_swap(byte *buffer, long size);
 void game_engine_race_network_state_byte_swap(byte *buffer, long size);
 void game_engine_bomb_network_state_byte_swap(byte *buffer, long size);
+#endif
+
+#ifdef HALO_PORT_CONSOLE_LIMITS
+/* port: the console's limits (halo_port_limits.h): a PC host's game type
+state has its per-player arrays at the network's 128 slots, folded into
+this build's (port/linux/game/network_game_layout.c); the players past them
+were refused with the game settings, so what is dropped is empty. A state's
+fields in order, with no padding between them: element_size bytes, one
+element a player slot (per_slot) or one alone, an element empty while each
+byte is blank, and its numbers swap_size bytes each (0: bytes) */
+struct game_engine_network_state_field
+{
+	unsigned short element_size;
+	unsigned char per_slot;
+	unsigned char blank;
+	unsigned char swap_size;
+};
+/* the host's state of size bytes into state (state_size bytes, this
+build's): TRUE when it was a PC host's and is folded, FALSE when it was
+and is not, NONE when it is not a PC host's (the caller reads it as its
+own) */
+long game_engine_network_state_fold(byte const *buffer, long size, void *state, long state_size,
+	struct game_engine_network_state_field const *fields, long field_count, char const *name);
+/* the size of a PC host's state by its fields (at the network's 128 slots),
+NONE for fields the fold does not take */
+long game_engine_network_state_fields_size(struct game_engine_network_state_field const *fields, long field_count);
+#ifdef HALO_BIG_ENDIAN
+/* a PC host's state (size bytes, not this build's state_size) between the
+wire's byte order and this machine's, by its fields; FALSE for another
+size, left as it is */
+boolean game_engine_network_state_fields_byte_swap(byte *buffer, long size, long state_size,
+	struct game_engine_network_state_field const *fields, long field_count);
+#endif
 #endif
 
 #endif // __GAME_ENGINE_H

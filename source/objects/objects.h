@@ -93,6 +93,11 @@ enum
 	_object_has_collision_model_bit,
 	_object_force_baseline_update_bit,
 	_object_has_been_updated_from_network_bit,
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* (the port) a Forge PHASED object: shots pass it too
+	(port/common/modes/forge/game/forge_physics.inc) */
+	_object_forge_phased_bit,
+#endif
 	NUMBER_OF_OBJECT_DATA_FLAGS,
 };
 
@@ -370,10 +375,24 @@ long cluster_get_first_noncollideable_object(long *reference_index, short cluste
 long cluster_get_next_noncollideable_object(long *reference_index);
 long cluster_get_first_collideable_object(long *reference_index, short cluster_index);
 long cluster_get_next_collideable_object(long *reference_index);
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+/* port: the cluster's collideable objects, in the order the two above walk
+them, put in object_indices; NONE (walk them so) for more than maximum
+(cluster_partition_get_cluster_datums) */
+long cluster_get_collideable_objects(short cluster_index, long *object_indices, long maximum);
+#endif
+#ifdef HALO_PORT_CLUSTER_OBJECT_LISTS
+/* port: the changes to the cluster's list of collideable objects so far
+(object_bounds_cache.c) */
+unsigned long cluster_port_collideable_object_changes(short cluster_index);
+#endif
 short object_get_next_cluster(struct object_cluster_iterator *iterator, long object_index);
 void *object_try_and_get_and_verify_type(long object_index, unsigned long valid_type_flags);
 void *object_get_and_verify_type(long object_index, unsigned long valid_type_flags);
 void object_iterator_new(struct object_iterator *iterator, unsigned long type_flags, byte flags);
+/* port: the object's region permutations and the regions they cover (its
+own eight, or Stubbs mode's sixteen: port/common/modes/stubbs/game/stubbs_regions.c) */
+byte *object_get_region_permutations(long object_index, short *region_count);
 void *object_iterator_next(struct object_iterator *iterator);
 long object_get_ultimate_parent(long object_index);
 void object_add_scenario_permutation(long object_index, struct scenario_object_permutation *permutation);
@@ -385,6 +404,7 @@ void objects_information_get(struct objects_information *information);
 void object_pvs_set_object(long object_index);
 void object_pvs_set_camera_point(short camera_point_index);
 void object_pvs_clear(void);
+void objects_clear_activating_cluster(void); /* port: scenario_switch_structure_bsp */
 short objects_get_activating_cluster_index(void);
 /* port: makes a cluster active as object_pvs_activate would (NONE: back to
 the players' own), for a network co-op client following the host's
@@ -425,6 +445,8 @@ boolean object_has_node(long object_index, short node_index);
 void object_set_automatic_deactivation(long object_index, boolean automatic_deactivation);
 void object_set_visibility(long object_index, boolean visible_flag);
 void object_get_velocities(long object_index, real_vector3d *translational_velocity, real_vector3d *angular_velocity);
+/* port: for the sounds' Doppler effect (game_sound.c, sound_manager.c) */
+void object_get_point_velocity(long object_index, real_point3d const *point, real_vector3d *velocity);
 struct location *object_get_location(long object_index, struct location *location);
 void object_start_interpolation(long object_index, short frame_count);
 void object_offset_interpolation(long object_index, real_vector3d *offset);
@@ -439,6 +461,7 @@ void object_function_values_for_render(long object_index, real values[NUMBER_OF_
 /* port: forgets the inputs kept for the objects' pictures (objects.c's
 object_function_inputs), when a load puts the objects back or a map starts */
 void object_function_inputs_forget(void);
+real_rgb_color *object_get_change_colors(long object_index);
 short objects_in_clusters_by_indices(unsigned long class_flags, short cluster_count, short const *cluster_indices, short maximum_object_count, long *object_indices);
 long object_index_from_name_index(short name_index);
 /* port: this object takes a scenario name nobody holds, the way a placed
@@ -471,14 +494,20 @@ void object_translate(long object_index, real_point3d const *new_position, struc
 long object_new(struct object_placement_data *data);
 void object_attach_to_node(long parent_object_index, long child_object_index, short parent_node_index);
 boolean object_force_inside_bsp(long object_index, real_point3d const *known_good_point);
+/* port: exclude the shooter when validating a muzzle-origin projectile. */
+boolean object_force_inside_bsp_ignoring(long object_index, real_point3d const *known_good_point, long ignore_object_index);
 void object_compute_node_matrices_recursive(long object_index);
-long object_new_from_scenario(struct scenario_object_datum *scenario_object, struct tag_block *palette);
+/* port: scenery_index identifies an automatic placement across BSP switches. */
+long object_new_from_scenario(struct scenario_object_datum *scenario_object, struct tag_block *palette, short scenery_index);
 void object_attach_to_marker(long parent_object_index, char const *parent_marker_name, long child_object_index, char const *child_marker_name);
 long object_new_by_name(short name_index);
 void objects_scripting_attach(long parent_object_index, char const *parent_marker_name, long child_object_index, char const *child_marker_name);
 void object_delete_immediately(long object_index);
 void objects_garbage_collection(void);
 void objects_update(void);
+/* port: an object's update count (vehicle_riding.c) */
+void object_count_update(long object_index);
+long object_update_count(long object_index);
 void objects_memory_compact(void);
 
 
@@ -501,6 +530,26 @@ extern struct cluster_partition collideable_object_cluster_partition;
 extern boolean debug_object_garbage_collection;
 
 extern struct data_array *object_header_data;
+
+#ifdef HALO_CONSOLE_INLINE_ACCESSORS
+/* port: a console's busiest units' object_get_and_verify_type
+(halo_port_features.h): the object without the call when its header is in
+use (datum_get's checks, data.h) and it is of one of the types asked for.
+Anything else is the function's, which asserts as always */
+static __inline__ void *object_get_and_verify_type_fast(
+	long object_index,
+	unsigned long valid_type_flags)
+{
+	struct object_header_datum *header = (struct object_header_datum *)datum_get_checked(object_header_data, object_index);
+
+	if (header && TEST_FLAG(valid_type_flags, header->datum->object.type))
+		return header->datum;
+
+	return (object_get_and_verify_type)(object_index, valid_type_flags);
+}
+#define object_get_and_verify_type(object_index, valid_type_flags) \
+	object_get_and_verify_type_fast((object_index), (valid_type_flags))
+#endif
 
 extern boolean debug_objects_position_velocity;
 extern boolean debug_objects_bounding_spheres;

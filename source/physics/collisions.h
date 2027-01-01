@@ -54,6 +54,11 @@ enum
 	/* port: no players' bipeds (a player's own movement in a co-op game
 	without player collisions: network_coop_player_collisions) */
 	_collision_test_skip_player_bipeds_bit,
+#ifndef HALO_CONSOLE_NO_FORGE
+	/* port: Forge's PHASED objects met too (shots and every other line pass
+	them: the monitor's crosshair must not; forge_physics.inc) */
+	_collision_test_forge_phased_objects_bit,
+#endif
 
 	NUMBER_OF_COLLISION_TEST_FLAGS,
 
@@ -138,12 +143,39 @@ boolean collision_test_pill_new(
 	real radius,
 	long ignore_object_index,
 	struct collision_result *collision);
+/* port: whether anything is in the vector's way, from a test that ends at
+its first hit (collisions.c) */
+boolean collision_port_test_vector_blocked(
+	unsigned long flags,
+	real_point3d const *point,
+	real_vector3d const *vector,
+	long ignore_object_index,
+	struct collision_result *collision);
+
 boolean collision_test_vector(
 	unsigned long flags,
 	real_point3d const *point,
 	real_vector3d const *vector,
 	long ignore_object_index,
 	struct collision_result *collision);
+#ifdef HALO_CONSOLE_COLLISION_CACHES
+/* port: the point physics' test, its particle or contrail point named by the
+key (point_leaf_cache.c; NONE: none) */
+boolean collision_test_vector_keyed(
+	unsigned long flags,
+	real_point3d const *point,
+	real_vector3d const *vector,
+	long ignore_object_index,
+	struct collision_result *collision,
+	long key);
+/* port: whether collision_test_vector would hit anything (the sound
+obstruction rays), answered as soon as that is known (collisions.c) */
+boolean collision_test_vector_obstructed(
+	unsigned long flags,
+	real_point3d const *point,
+	real_vector3d const *vector,
+	long ignore_object_index);
+#endif
 boolean collision_fix_pill(
 	unsigned long flags,
 	real_point3d const *old_position,
@@ -163,6 +195,9 @@ short collision_move_pill(
 	real_vector3d *clipped_velocity,
 	short maximum_collision_count,
 	struct collision_plane *collisions);
+/* port: (vehicle_riding.c) */
+void collision_move_pill_carry(unsigned long flags, real_point3d const *position, real_vector3d const *displacement,
+	real height, real radius, long biped_index, long vehicle_index, real_point3d *carried_position);
 short collision_move_sphere(
 	unsigned long flags,
 	real_point3d const *position,

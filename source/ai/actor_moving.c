@@ -233,6 +233,9 @@ symbols in this file:
 #include "objects/object_types.h"
 #include "objects/objects.h"
 #include "physics/collision_model_definitions.h"
+#ifndef HALO_CONSOLE_NO_FORGE
+#include "forge.h" /* port: port/common/modes/forge/game/forge_ai_move.inc */
+#endif
 #undef PATH_EXTERNAL_FLEE_ROUTINES
 
 /* ---------- constants */
@@ -628,7 +631,7 @@ boolean actor_aim_jump(
 				actor->state.action_data.charge.goal == _charge_goal_melee_leaping)
 			{
 				leap = TRUE;
-			}
+			} HALO2({ extern boolean h2_ai_route_launch(long actor_index); if (h2_ai_route_launch(actor_index)) leap = TRUE; })
 
 			set_real_vector3d(
 				jump_velocity,
@@ -2054,6 +2057,11 @@ boolean actor_path_refresh(
 						&input,
 						&path_state,
 						ai_debug_get_path_storage(actor_index));
+#ifndef HALO_CONSOLE_NO_FORGE
+					/* port: a Forge character searches the AI navigation's copy of the
+					walkable surfaces (port/common/modes/forge/game/forge_ai_move.inc) */
+					forge_ai_move_path_structure(actor_index, &path_state);
+#endif
 					path_state_destination(
 						&path_state,
 						&actor->control.path.destination.point,
@@ -3157,7 +3165,7 @@ void actor_move_update(
 	}
 	actor->output.movement_type = movement_type;
 
-	override_facing = actor->orders.move.override_movement_facing;
+	override_facing = actor->orders.move.override_movement_facing; HALO2({ extern boolean h2_ai_danger_crouch(long actor_index); extern boolean h2_ai_loaded; if (h2_ai_loaded && h2_ai_danger_crouch(actor_index)) { actor->orders.move.stationary_crouch = TRUE; actor->orders.move.moving_crouch = TRUE; } })
 	if (actor_path_has_path(actor_index) &&
 		actor->control.path.destination_original_distance >=
 			definition->moving.stationary_moving_distance)
@@ -3422,7 +3430,7 @@ void actor_move_update(
 			_actor_definition_cannot_move_crouching_bit))
 	{
 		crouch = FALSE;
-	}
+	} HALO2({ extern boolean h2_ai_crouch_disallowed(long actor_index); if (crouch && h2_ai_crouch_disallowed(actor_index)) crouch = FALSE; })
 
 	if (game_connection() == _game_connection_local && ai_debug.force_crouch)
 		crouch = TRUE;

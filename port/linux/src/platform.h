@@ -41,6 +41,14 @@ in the web build, the page offers it to be opened (a page may open a tab only
 when it is clicked) */
 void platform_open_url(const char *url);
 
+/* nonzero: each line platform_log writes is on the disk before it returns,
+until 0 (xbox_kernel.c) */
+void platform_log_durable(int on);
+
+/* from now on platform_log writes standard error alone, no log file (the
+dedicated server's --version, cmd and token: server_platform.c) */
+void platform_log_stderr_only(void);
+
 /* reports an SDK entry point the Linux port does not implement, once per
 name; the caller then behaves as a failing or empty call */
 void platform_unimplemented(const char *name);
@@ -127,6 +135,18 @@ host path below the data root. Components are matched case-insensitively
 against what exists on disk, as the Xbox file system is case-insensitive. */
 void platform_translate_path(const char *xbox_path, char *host_path, unsigned long host_path_size);
 const char *platform_data_root(void);
+/* the platform layer's files by Xbox path, for the port's own code (the
+Win32 calls the game makes, CreateDirectoryA and FindFirstFileA, are these):
+a folder made, 0, else -1 with errno; whether a file (not a folder) is
+there; a folder's entries whose names match a pattern (the path's last
+part, '*' and '?' as Win32's), the next one's name into name, 0 at the end.
+(A file by its host path, one platform_translate_path gave, is opened with
+platform_host_fopen, xbox_files.c) */
+int platform_make_folder(const char *xbox_path);
+int platform_file_exists(const char *xbox_path);
+void *platform_find_open(const char *xbox_pattern);
+int platform_find_next(void *find, char *name, unsigned long size);
+void platform_find_close(void *find);
 /* on the desktop, when the data root has no maps folder: offers to copy it
 out of an Xbox disc image into destination (sdl_platform.c; the launcher's
 Welcome, launcher.c), and quits if the player declines; nonzero once
@@ -150,7 +170,13 @@ struct platform_maps_folder
 	int state;
 	/* the data root, whole */
 	char root[1024];
+	/* its folder of the Xbox maps, whole, where it is: assets_halo/maps, or
+	maps where that stayed (game_assets.h) */
+	char maps_folder[1100];
+	/* its ui.map's version as its header has it (0: none), and its family
+	(content_map_header.h's content_map_family) */
 	long ui_version;
+	int ui_family;
 	/* Halo PC maps in maps/ itself (not named <name>@ce.map, <name>@md.map
 	or <name>@pc.map): how many, and the first PLATFORM_MAPS_FOLDER_NAMED's
 	names */
@@ -161,6 +187,14 @@ struct platform_maps_folder
 	long pc_maps_beside;
 };
 void platform_maps_folder_check(struct platform_maps_folder *maps);
+/* a folder of a data root (root) by the name the game's paths give it
+(maps, maps_ce, maps_<pack>: port/linux/game/game_assets.h): its path, in
+its game's folder (assets_halo/ce), else in its old place when only that is
+there (a console's: root/<name>), into path; 1 if it is there. The game's
+paths (d:\maps_ce\...) find it so themselves (platform_translate_path) */
+int platform_assets_folder(const char *root, const char *name, char *path, unsigned long size);
+/* ... made, with its game's folder, when it isn't there: 1 if it is now */
+int platform_assets_folder_make(const char *root, const char *name, char *path, unsigned long size);
 /* the older folders of Halo PC maps that can be moved into their new ones
 beside maps (maps/ce to maps_ce, md_maps to maps_md: halo_map_families.h),
 each one's move described on a line of description (size bytes): how many.
@@ -176,7 +210,8 @@ int platform_old_map_folders_move(void);
 runs as an application (ChupathingyCE.app): ~/Library/Application
 Support/ChupathingyCE, made if need be, into path; on Linux, when the game
 runs as an AppImage or a packaged install (or from a folder it cannot write
-that has no maps/ or config.toml of its own), the save root's usual place
+that has no maps/ of its own; config.toml is placed the same way by its own
+presence, port_config.c), the save root's usual place
 (HALO_SAVE_ROOT, else $XDG_DATA_HOME/chupathingyce or
 ~/.local/share/chupathingyce); 0 otherwise
 (and on other systems). An application's own files are not written: it is
@@ -199,6 +234,26 @@ places): a Halo Custom Edition install's maps folder, when it names an
 install, else the folder itself; "" for none. (OpenCE's setting, which
 names an install) */
 const char *platform_custom_edition_root(void);
+/* the folder of the save root the Xbox drives (all but d:\) are in from now
+on: "stubbs" puts u:\, z:\ and the others in <save root>/stubbs/, so a
+mode's profiles and saved games stay apart from Halo's (Stubbs mode:
+port/linux/game/stubbs_campaign.c). Empty or NULL (the start): the save root
+itself. Set before the game opens a file on those drives */
+void platform_save_drive_folder(const char *folder);
+
+/* the games whose content is in a folder of their own in the data root,
+assets_<game> (one folder per game, its maps in assets_<game>/maps), by
+the map pack id the game reads them as (maps_<pack>, still read where
+assets_<game>/maps is not): the game's name for the index'th, NULL past
+the last. xbox_files.c keeps the list, so every game's move shares it */
+const char *platform_game_assets_game(int index, const char **pack);
+
+/* whether the data root has assets_<game>/maps for a pack id (the game's
+name in game, its size game_size), else FALSE */
+int platform_game_assets_present(const char *pack, char *game, unsigned long game_size);
+/* whether Stubbs the Zombie's maps folder holds its PC release's maps,
+which the game can't play, rather than the Xbox's (xbox_files.c) */
+int platform_stubbs_pc_maps(void);
 /* one of the game's own folders (port_folders.h: data/ and logs/ in the
 data root, cache/ and private/ in the save root, or paths.logs and
 paths.cache), made if need be */
@@ -207,10 +262,29 @@ const char *platform_folder(enum port_folder folder);
 without asking the player anything (Windows' halo.log and crash reporter
 start before the game does), made if need be; 0 when there is none */
 int platform_logs_folder_early(char *path, unsigned long size);
+/* whether the logs follow a named save root (port_folders.h): the desktops
+only. Android and iOS (their apps name both roots), the consoles and the
+dedicated server (Docker's HALO_SAVE_ROOT, start-server.bat's) keep logs/
+beside maps/. */
+#if defined(HALO_ANDROID) || defined(HALO_SERVER) || defined(HALO_CONSOLE) || defined(HALO_XBOX_CONSOLE) || \
+	defined(HALO_XBOX360_CONSOLE) || defined(HALO_WIIU_CONSOLE) || defined(HALO_SWITCH_CONSOLE) || \
+	defined(HALO_CONSOLE_GL_LAYER) || defined(HALO_CONSOLE_CONFIG_IN_DATA_ROOT)
+#define PLATFORM_LOGS_FOLLOW_SAVES 0
+#else
+#define PLATFORM_LOGS_FOLLOW_SAVES 1
+#endif
 #ifdef HALO_GAME_BROWSER
 /* a web page opened in the web browser (from any thread: the main thread
 opens it) */
 void platform_open_url(const char *url);
+/* text input from the system's keyboard on (secret 0: a name, 1: a
+password, hidden and never learned, 2: a code, in capitals; -1 off), and
+the text typed since
+(UTF-8), wiped once taken: its length */
+void platform_text_input(int secret);
+int platform_text_take(char *out, int size);
+/* the system's on-screen keyboard is up (a phone's, a handheld's): 1 */
+int platform_text_keyboard_shown(void);
 #endif
 
 /* ---------- contiguous ("physical") memory
@@ -256,7 +330,14 @@ extra going to the texture cache (halo_port_capacity.h) */
 #define PLATFORM_CONTIGUOUS_MAXIMUM 0x20000000UL
 #endif
 #else
-#if ((defined(HALO_ARM64_GUEST) || defined(HALO_WEB)) && !defined(HALO_64BIT)) || defined(HALO_WINDOW_TRANSLATED)
+#if defined(HALO_BROWSER)
+/* (port, this fork: the browser build's: twice a development kit's, up to
+the end of the WebAssembly memory it starts with (tools/browser_build.py's
+INITIAL_MEMORY, 0x90000000). Halo 3's mode has 96 MB of tags at its start;
+what a page doesn't touch costs it nothing) */
+#define PLATFORM_CONTIGUOUS_SIZE 0x10000000U
+#define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
+#elif ((defined(HALO_ARM64_GUEST) || defined(HALO_WEB)) && !defined(HALO_64BIT)) || defined(HALO_WINDOW_TRANSLATED)
 /* a 128 MB development kit's: Android's guest image (HALO_ARM64_GUEST, which
 every HALO_ANDROID guest build, this fork's browser build too, defines) is
 linked just above it (port/android/include/halo_android_abi.h), and OpenCE's
@@ -267,10 +348,22 @@ console's own memory (cseries/xbox_address.h) */
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #else
 /* the desktop builds' (Linux, macOS, Windows) and the native 64-bit
-Android build's: four times a 128 MB
-development kit's, for their larger texture cache (halo_port_capacity.h);
-port/windows/src/win32_memory_watch.c has the same */
+Android build's: four times a 128 MB development kit's, for their larger
+texture cache (halo_port_capacity.h), and eight times in the 64-bit builds,
+whose window is in their own Xbox address space and backed only where it is
+written (xbox_memory.c): the 64-bit desktop clients and Android's, not
+iOS and tvOS (their memory limits) or a console port; the same test as
+halo_port_capacity.h's texture cache but for the dedicated server, and
+port/windows/src/win32_memory_watch.c has the same. The 64-bit dedicated
+server has it in a build with the modes, where its Halo 3 tag cache is the
+clients' (halo_port_capacity.h, a Halo 3 level's room: 256 MB, which with
+its 256 MB texture cache does not fit 512 MB), and 512 MB otherwise */
+#if defined(HALO_64BIT) && (!defined(HALO_SERVER) || defined(HALO_HALO2)) && !defined(HALO_CONSOLE) && \
+	!defined(HALO_XBOX_CONSOLE) && !defined(HALO_CONSOLE_GL_LAYER) && !defined(HALO_IOS) && !defined(HALO_TVOS)
+#define PLATFORM_CONTIGUOUS_SIZE 0x40000000U
+#else
 #define PLATFORM_CONTIGUOUS_SIZE 0x20000000U
+#endif
 #define PLATFORM_CONTIGUOUS_MAXIMUM PLATFORM_CONTIGUOUS_SIZE
 #endif
 #endif
@@ -321,6 +414,17 @@ extern char platform_ce_tag_cache_error[160];
 extern unsigned int platform_ce_conversion_room;
 #endif
 
+#ifdef HALO_BROWSER
+/* (port, this fork: the browser build) MCC maps' tag windows: a map asks for
+64 MiB at the address it was linked to, anywhere from 0x42000000 to
+0x70000000 (mcc_memory.c). WebAssembly has no mmap, so xbox_memory.c keeps
+the whole range, right above the Custom Edition tag cache and its conversion
+room, out of the C heap at start-up; nonzero once it has */
+#define PLATFORM_MCC_WINDOWS_BASE 0x42000000U
+#define PLATFORM_MCC_WINDOWS_END 0x74000000U
+extern int platform_mcc_windows_ready;
+#endif
+
 /* the host's page size, which protection works in (4 KB or more) */
 extern unsigned int platform_host_page_size;
 
@@ -336,6 +440,9 @@ unsigned long platform_contiguous_block_size(const void *address);
 #endif
 /* write guest memory like DMA does, ignoring its page protection */
 void platform_contiguous_write(void *destination, const void *source, size_t size);
+/* whether a physical address is in a vertex buffer the game made as dynamic
+(D3DUSAGE_DYNAMIC: rewritten each frame; d3d8_resources.c) */
+BOOL d3d8_dynamic_vertex_data(unsigned long address);
 #ifdef HALO_WINDOW_REBASE
 /* A physical address is an offset into the window, but the game also hands
 these the window's addresses, as the data was linked or as they are where
@@ -363,7 +470,12 @@ leaves one already moved. */
 void *xbox_heap_allocate(size_t size, BOOL zero);
 void xbox_heap_free(void *pointer);
 size_t xbox_heap_capacity(void *pointer);
-BOOL xbox_heap_contains(const void *pointer);
+
+/* debug.fixed_step (xbox_kernel.c): whether the performance counter moves a
+thirtieth of a second at each frame presented, and the present that moves
+it (d3d8_gl.c) */
+int platform_fixed_step(void);
+void platform_fixed_step_frame(void);
 
 /* ---------- guest memory write tracking (memory_watch.c)
 
@@ -390,6 +502,13 @@ once a frame, so it sees a write in the next frame, not at once */
 void memory_watch_begin_frame(void);
 
 /* ---------- time */
+
+/* the platform layer's own, for the port's code (the Win32 calls the game
+makes, Sleep and QueryPerformanceCounter, are its imitation of the Xbox's):
+the calling thread waits milliseconds; a monotonic clock in microseconds,
+which debug.fixed_step doesn't hold (xbox_kernel.c) */
+void platform_sleep_ms(unsigned long milliseconds);
+unsigned long long platform_microseconds(void);
 
 /* sleep until a CLOCK_MONOTONIC deadline (clock_nanosleep with
 TIMER_ABSTIME, which macOS lacks) */

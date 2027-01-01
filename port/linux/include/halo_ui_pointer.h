@@ -4,7 +4,7 @@ HALO_UI_POINTER.H
 The mouse in the menus of the desktop builds, and the touchscreen in those
 of the Android build. While a menu is up, the mouse is released and its
 pointer shows (port/linux/src/sdl_platform.c), or taps and drags go to the
-menus (port/linux/src/touch_input.c); each frame the menus
+menus (port/common/input/host/touch_input.c); each frame the menus
 (source/interface/ui_widget.c) ask where the pointer is, in their own 640x480
 coordinates (port/linux/src/d3d8_gl.c undoes the letterbox, the scale and the
 widescreen centering), and what it did since.
@@ -30,6 +30,8 @@ struct halo_ui_pointer
 	the touchscreen reports them (debug.touch_targets shows them) */
 	unsigned char downs;
 	short down_x, down_y;
+	/* the mouse's left button held now (a scroll bar's thumb dragged) */
+	unsigned char left_down;
 };
 
 /* gives the menus the pointer; frees the mouse for the menus while

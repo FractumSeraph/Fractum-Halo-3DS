@@ -383,10 +383,17 @@ symbols in this file:
 #include "main/main.h"
 #include "memory/data.h"
 #include "networking/network_client_manager.h"
+#include "network_lobby.h" /* port: port/linux/game/network_lobby.c */
+#include "network_map_vote.h" /* port: port/linux/game/network_map_vote.c */
+#include "mcc_load_network.h" /* port: bounded MCC conversion wait */
+#include "../../port/linux/game/network_rules.h" /* port: network_rules_guest_name */
 #include "networking/network_client_message_handler.h"
 #include "networking/network_connection.h"
 #include "networking/network_game_globals.h"
 #include "networking/network_game_manager.h"
+void network_game_client_reset_settings_staging(void); /* port: discard partial settings across connections */
+#include "mcc_cache.h" /* port: MCC-only origin-change admission guard */
+#include "mcc_identity.h" /* port: MCC content admission and local package resolution */
 #include "networking/network_game_protocol.h"
 #include "networking/network_messages.h"
 #include "networking/network_server_manager.h"
@@ -395,6 +402,38 @@ symbols in this file:
 #include "map_share.h" /* port: port/linux/game/map_share.c */
 #include "halo_join_reasons.h" /* port: why a game can't be joined, as the game lists say it */
 #include "delta.h" /* port: the Delta tag in an advertisement */
+#ifdef HALO_GUIDE
+/* port: whether this game is a Delta match's (port/common/ui/game/guide.c) */
+boolean guide_match_in_game(void);
+#endif
+/* port: the game left was a match's, its server's close after the game its end
+(network_game_client_match_end_take) */
+static boolean network_game_client_match_ended;
+
+boolean network_game_client_match_end_take(
+	void)
+{
+	boolean ended = network_game_client_match_ended;
+
+	network_game_client_match_ended = FALSE;
+	return ended;
+}
+#include "stubbs_multiplayer.h" /* port: port/linux/game/stubbs_multiplayer.c */
+#ifdef HALO_HALO2
+#include "halo2_mode.h" /* port: port/linux/game/halo2_mode.c */
+#endif
+#ifdef HALO_GAME_BROWSER
+#include "net_monitor.h" /* port: the server monitor (port/linux/game/net_monitor.c) */
+#endif
+#include "coop_progress.h" /* port: port/linux/game/coop_progress.c */
+#include "opence_wire.h" /* port: the OpenCE compatibility wire */
+#include "shadowrun_network.h" /* port: the Shadowrun console link (port/common/modes/shadowrun/game/shadowrun_network.c) */
+#include "titles.h" /* port: port/linux/game/titles.c */
+
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_DELTA_PROFILE)
+/* port: port/linux/game/profile_names.c's */
+boolean profile_names_local_game_name(long local_player, wchar_t *name, long size);
+#endif
 
 /* ---------- constants */
 
@@ -456,7 +495,10 @@ enum
 {
 	_game_advertisement_open_bit = 1,
 	_game_advertisement_has_teams_bit,
-	_game_advertisement_oddball_variant_bit
+	_game_advertisement_oddball_variant_bit,
+	/* port: a Shadowrun game's kind (network_server_message_handler.c) */
+	_game_advertisement_shadowrun_assault_bit,
+	_game_advertisement_shadowrun_reversed_bit
 };
 
 enum network_game_platform
@@ -624,6 +666,7 @@ struct message_client_join_game_request
 	zero for none (port/linux/src/player_link.c) */
 	byte link_pass[170];
 	byte link_proof[64];
+	word network_version; /* port: shared agreement before host admission */
 };
 
 struct message_client_map_is_precached_pregame
@@ -758,7 +801,7 @@ typedef char message_client_ping_size_assert[
 	sizeof(struct message_client_ping) == 8 ? 1 : -1];
 /* (port: and a Discord account's pass and proof after the Xbox's 0x70) */
 typedef char message_client_join_game_request_size_assert[
-	sizeof(struct message_client_join_game_request) == 0x70 + 170 + 64 ? 1 : -1];
+	sizeof(struct message_client_join_game_request) == 0x70 + 170 + 64 + 2 ? 1 : -1];
 #ifndef HALO_64BIT
 typedef char network_game_client_seconds_to_game_start_offset_assert[
 	offsetof(struct network_game_client, seconds_to_game_start) == NETWORK_GAME_CLIENT_TAIL_OFFSET + 0x10 ? 1 : -1];
@@ -775,6 +818,8 @@ static boolean check_networking_and_generate_error(
 static void network_game_client_set_error(
 	struct network_game_client *client,
 	word error);
+boolean shadowrun_mode_active(void); /* port: port/common/modes/shadowrun/game/shadowrun_mode.c */
+
 static boolean add_advertised_game(
 	struct network_advertised_game *available_games,
 	struct message_server_game_advertise *advertisement);
@@ -826,12 +871,21 @@ ask go at once, so that a quick join again is not taken for a repeat. */
 static unsigned long network_game_client_add_player_request_times[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 static boolean network_game_client_add_player_requested[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 
+/* port: since when this machine has been listening to its host in a game
+without a break (network_game_client_listened_milliseconds) */
+static struct
+{
+	boolean listening;
+	boolean stalled;
+	unsigned long since;
+	unsigned long last_frame;
+} network_game_client_listening;
+
 /* since when the network has been down in a game (while
 network_game_client_link_down is set): network_game_client_network_lost */
 static unsigned long network_game_client_link_down_time;
 static unsigned long network_game_client_link_checked_time;
 static boolean network_game_client_link_down;
-
 /* each advertised game's host's network version and netcode, and the game's
 kind (game_modes_kind), by its place in the client's available_games
 (HALO_PORT_NETWORK_VERSION) */
@@ -848,15 +902,68 @@ static struct
 	is too: set here only for a host without a Delta wire, whose flags then
 	keep no Delta bit) */
 	boolean dedicated;
+	/* a console's build: the host takes players, but on more machines than
+	this build has room for (add_advertised_game) */
+	boolean over_console_limit;
+#if defined(HALO_GAME_BROWSER) || defined(HALO_HALO2)
+	/* the address the advertisement came from (first byte highest; 0: not
+	known), which a host behind a router is reached at rather than its
+	XNADDR's own (network_game_client_join_address) */
+	unsigned long source_address;
+#endif
 } network_game_client_advertised_versions[MAXIMUM_NETWORK_ADVERTISED_GAMES];
+
+#ifdef HALO_GAME_BROWSER
+/* port: the source of the advertisement being taken
+(network_game_client_note_advertisement_source, then add_advertised_game) */
+static unsigned long network_game_client_advertisement_source;
+/* port: a host searched for at its address as well as by the broadcast
+(network_game_client_search_address: Direct IP, port/linux/game/
+direct_join.c): first byte highest, 0 for none */
+static unsigned long network_game_client_search_target;
+static word network_game_client_search_target_port;
+/* port: the join under way is Direct IP's (network_game_client_join_address),
+which has no password to give: a password refusal says to use the invite
+(network_game_client_rejected_by_game) */
+static boolean network_game_client_joining_by_address;
+#endif
 
 /* the joined game's host's network version, as it advertised it (0xFFFF: not
 known, the host's own game); a client has the host's policies of the versions
 that have them (network_distributed.c's aim assist policy, version 32) */
 static unsigned int network_game_client_joined_version = 0xFFFF;
+/* port: (whether the game being joined is this machine's own, joined at home
+with no advertisement: its number is read again as the request goes out,
+since the host may change it as its game starts, for an MCC map) */
+static boolean network_game_client_joined_home = FALSE;
+/* port: the joined game's advertised flags (HALO_PORT_ADVERTISED_FLAGS_OFFSET),
+and whether they are known (an advertised game, or this machine's own): a
+host with the flag 0x08 reads the features its join word offers (the OpenCE
+compatibility wire, opence_wire.h) */
+static byte network_game_client_joined_flags;
+static boolean network_game_client_joined_flags_known = FALSE;
+#ifdef HALO_GAME_BROWSER
+/* port: the last refusal of a join, for the map bot's fetch: 1 full, 2 any other */
+static short network_game_client_fetch_rejection;
+#endif
 /* port/linux/game/network_rules.c's: the zero bytes a join request to a host
 of the version carries after the Xbox's and the hardware id */
 int network_rules_join_request_extra(unsigned version);
+/* ... and its bytes: zeros, and a version word where the host's layout has
+one (a table's chupa-43a facts) */
+int network_rules_join_request_tail(unsigned version, unsigned char *tail, int room);
+/* ... and the tail create_network_game_message_with_tail gives this build's
+request to it: the whole request to a host whose version is not known
+(network_rules.h) */
+int network_rules_join_request_tail_size(unsigned version, int native);
+int network_rules_join_request_tail_word(unsigned version, unsigned word, unsigned char *tail, int room);
+unsigned network_rules_join_retry_version(unsigned joined, int hosting, unsigned long waited);
+/* port: when the join request went, and whether it went again (to a host
+whose number this client was not told: network_rules_join_retry_version) */
+static unsigned long network_game_client_join_sent_time;
+static boolean network_game_client_join_retried;
+#define network_game_client_join_retry_version(joined, hosting, waited) \
+	network_rules_join_retry_version((joined), (hosting), (unsigned long)(waited))
 
 unsigned int network_game_client_host_network_version(
 	void)
@@ -871,7 +978,9 @@ version stays as it was advertised */
 void network_game_client_note_host_network_version(
 	unsigned int version)
 {
-	if (network_game_client_joined_version == 0xFFFF)
+	/* (never on the host's own machine, whose record is of the number it
+	announces) */
+	if (network_game_client_joined_version == 0xFFFF && !global_network_game_server_get())
 	{
 		network_event("the host's network version is at least %u, by its game settings", version);
 		network_game_client_joined_version = version;
@@ -883,19 +992,52 @@ void network_game_client_note_host_network_version(
 /* port/linux/src/delta_peer_game.c's */
 int delta_peer_advertised_host_wire(unsigned char const *reserved, int size);
 #endif
+
+/* port: an advertised game's title (titles.c) by its reserved bytes: the
+title its host says, else what it says of itself; a closed game of a host
+of our own code that says none (0.9.3's Halo 2 and Halo 3 hosts) by its
+map, in the builds that play those titles alone */
+static int network_game_client_advertised_title(
+	long engine,
+	byte const *reserved,
+	char const *map_name)
+{
+	int ours = 0;
+
+#if defined(HALO_HALO2) && (defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA))
+	ours = delta_peer_advertised_host_wire(reserved, TITLES_ADVERTISED_RESERVED_SIZE) != 0;
+#endif
+	return title_of_advertised_game((int)engine, reserved, TITLES_ADVERTISED_RESERVED_SIZE, ours, map_name);
+}
+
 #if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
 int delta_peer_advertised_speaks_delta(unsigned char const *reserved, int size);
 /* port: whether the joined game's advertisement says its host speaks Delta
 Peer (its Delta tag, or the old layout's flag), for Delta Peer
 (network_game_client_delta_frame); 0 for the host's own game */
 static byte network_game_client_joined_delta;
+/* (port/linux/game/team_change.c's: an OpenCE host's team changes) */
+boolean network_game_client_host_speaks_delta(void);
+boolean network_game_client_host_speaks_delta(void)
+{
+	return network_game_client_joined_delta != 0;
+}
 /* port/linux/src/delta_compat.c's: the join mark, which tells a Delta host
 this machine will say HELLO */
 int delta_compat_join_mark(unsigned short *name, int count);
 /* port: the joined game's host's identifier (its XNADDR's abEnet) */
 static byte network_game_client_joined_host[6];
+#ifdef HALO_GAME_BROWSER
+/* port: the address and port the game being joined was joined at (IPv4,
+first byte highest; 0 for none): a host joined without an invite is named
+by them in its players' reports (network_game_client_joined_host_address) */
+static unsigned long network_game_client_joined_address;
+static word network_game_client_joined_port;
+#endif
 static void network_game_client_delta_frame(struct network_game_client *client);
 void delta_peer_game_stop(int host);
+unsigned delta_peer_game_host_number(void);
+unsigned network_rules_layout_newest(void);
 #endif
 
 struct network_game_client network_game_client_dont_use_directly;
@@ -1001,6 +1143,22 @@ static boolean check_networking_and_generate_error(
 	return connected;
 }
 
+/* port: how long the client's connection may hear nothing from the host
+before the game is left: none on the host. Its client's host is its own
+server, which runs in the same frame on the same thread: a frame that
+takes long (a hitch of the renderer or of the VR runtime) silences the
+server for as long, so when it ends the client had heard nothing for that
+long, the server's word of it not sent yet. It would leave its own game
+(the game host went down), though nothing went down. The server for its
+part times out none of its own machine's connections
+(network_game_server_client_machine_timed_out); a connection that has
+failed is still noticed by its read. */
+static long network_game_client_connection_timeout(
+	long timeout)
+{
+	return global_network_game_server_get() ? 0 : timeout;
+}
+
 void network_game_client_dispose(
 	struct network_game_client *client)
 {
@@ -1016,6 +1174,11 @@ void network_game_client_dispose(
 #ifdef HALO_CUSTOM_EDITION
 		map_family_aliases_forget();
 #endif
+		network_game_client_reset_settings_staging(); /* port: discard partial old-host settings */
+		/* port: another host may start at the same vote round */
+		network_map_vote_reset();
+		network_lobby_reset();
+		mcc_identity_disconnect(); /* port: discard the MCC session's local binding */
 		if (client->connection)
 			network_connection_delete(client->connection);
 
@@ -1057,6 +1220,17 @@ long unstrip_player_index(
 	}
 
 	return result;
+}
+
+/* port: whether this machine's join offered version 46's lobby bit (bit 13)
+and is in the joined game's lobby: OpenCE's network_map_vote.c then reads
+the ballot's level names (port, this fork: the word ChupathingyCE's
+opence_wire_join_word chose, opence_wire_client_lobby_offered) */
+boolean network_game_client_lobby_status_enabled(void)
+{
+	struct network_game_client *client = global_network_game_client_get();
+
+	return client && client->state == _network_game_client_state_pregame && opence_wire_client_lobby_offered();
 }
 
 short network_game_client_get_state(
@@ -1133,6 +1307,7 @@ boolean network_game_client_switch_to_pregame(
 		network_game_reset_for_next_round(&client->game, TRUE);
 		network_connection_keep_alive(client->connection);
 		client->next_update_number = 0;
+		network_game_client_reset_settings_staging(); /* port: discard the previous host's partial record */
 		client->join_in_progress = TRUE;
 		client->connection_silent = FALSE;
 		client->state = _network_game_client_state_pregame;
@@ -1141,6 +1316,9 @@ boolean network_game_client_switch_to_pregame(
 		/* port: a start put off is not this game's */
 		network_game_client_start_pending = FALSE;
 		network_event("switching to pregame");
+		/* port: a network co-op round over: the lobby's map says whether it
+		was won (coop_progress.c) */
+		coop_progress_client_round_ended();
 		network_game_reset_to_pregame_ui();
 		network_connection_keep_alive(client->connection);
 	}
@@ -1338,6 +1516,23 @@ boolean network_game_client_idle(
 		0xC6,
 		client);
 
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE)
+	/* port: a Delta host with mcc_maps that changed the number its game is
+	played at in the lobby (an MCC map's game at the MCC number: HOST_NUMBER): this
+	machine plays the host's next record and messages at it, staying */
+	if (client->state != _network_game_client_state_searching && !global_network_game_server_get())
+	{
+		unsigned int number = delta_peer_game_host_number();
+
+		if (number && number != network_game_client_joined_version && network_game_client_joined_version != 0xFFFF &&
+			number >= HALO_PORT_NETWORK_VERSION_MINIMUM && number <= (unsigned int)network_rules_layout_newest())
+		{
+			network_event("the host's game is now played at network version %u (was %u)", number,
+				network_game_client_joined_version);
+			network_game_client_joined_version = number;
+		}
+	}
+#endif
 	switch (client->state)
 	{
 	case _network_game_client_state_searching:
@@ -1380,6 +1575,30 @@ boolean network_game_client_idle(
 	return success;
 }
 
+/* port: the names in a settings record the host sends (the game's, its
+machines' and its players') come as the host sends them, and need not be
+text that draws: control characters and the game's own '|' marks. They are
+kept to what draws as one line of text (player_name_clean), as the host
+keeps the names joiners send it (network_server_message_handler.c). A name
+already clean stays as it is */
+static void network_game_client_clean_record_names(
+	struct network_game *game)
+{
+	short index;
+
+	player_name_clean(game->name, NUMBEROF(game->name));
+	for (index = 0; index < NUMBEROF(game->machines); index++)
+	{
+		player_name_clean(game->machines[index].name, NUMBEROF(game->machines[index].name));
+	}
+	for (index = 0; index < NUMBEROF(game->players); index++)
+	{
+		player_name_clean(game->players[index].name, NUMBEROF(game->players[index].name));
+	}
+
+	return;
+}
+
 boolean network_game_client_game_settings_updated(
 	struct network_game_client *client,
 	struct network_game *message_packet)
@@ -1410,19 +1629,78 @@ boolean network_game_client_game_settings_updated(
 			network_event("invalid message_server_game_settings_update message received: its players");
 			return FALSE;
 		}
+		network_game_client_clean_record_names(message_packet);
+#ifdef HALO_GAME_BROWSER
+		/* port: a map fetch's machine (port/linux/game/map_share_client.c)
+		reads the record's map as the wire names it, and never looks for it
+		or loads it: the record kept, nothing precached */
+		if (map_share_fetching())
+		{
+			struct network_game_local_data local_data;
+
+			map_share_fetch_game_record(message_packet->map.name, (unsigned long)message_packet->map.version,
+				message_packet->player_count);
+			csmemcpy(&local_data, &client->game.local_data, sizeof(local_data));
+			csmemcpy(&client->game, message_packet, sizeof(client->game));
+			csmemcpy(&client->game.local_data, &local_data, sizeof(local_data));
+			return TRUE;
+		}
+#endif
 		/* port: a Halo PC map named as the game's protocol names it
 		(custom_maps\\<name>) as this port names it (<name>@ce:
 		halo_map_families.h), for everything that reads it from here */
 		{
 			char map_name[sizeof(message_packet->map.name)];
 
+#ifdef HALO_HALO2
+			/* port: a Halo 2 or Halo 3 custom map's identity after the
+			name kept for the join's check (halo2_mode_map_name_identity) */
+			if (halo2_mode_active())
+				csmemcpy(map_name, message_packet->map.name, sizeof(map_name));
+#endif
 			map_family_from_wire_name(message_packet->map.name, map_name, sizeof(map_name));
 			csmemcpy(message_packet->map.name, map_name, sizeof(map_name));
 		}
+		/* port: the lobby after a network co-op round: its map, the
+		campaign's next level, says the round was won (coop_progress.c) */
+		if (client->state == _network_game_client_state_pregame)
+			coop_progress_client_lobby_map(message_packet->map.name);
 		if (csstrcmp(message_packet->map.name, client->game.map.name) ||
-			message_packet->map.version != client->game.map.version)
+			/* port: MCC validation also belongs to the advertised origin in the name tail. */
+			(mcc_level_name(message_packet->map.name) &&
+			 memcmp(message_packet->map.name, client->game.map.name, sizeof(message_packet->map.name))) ||
+			message_packet->map.version != client->game.map.version ||
+			/* port: the host's MCC content may change without changing its stored checksum */
+			memcmp(message_packet->mcc_content_sha256, client->game.mcc_content_sha256, 32) ||
+			/* port: a changed MCC campaign manifest also requires admission. */
+			memcmp(message_packet->mcc_metadata_sha256, client->game.mcc_metadata_sha256, 32))
 		{
 			char build[0x20];
+
+			/* port: resolve MCC locally before native presence checks, retaining the host's wire name */
+			if (!mcc_identity_accept(message_packet)) return FALSE;
+
+			/* port: Stubbs mode's games and Halo's kept apart, said in a
+			message (port/linux/game/stubbs_multiplayer.c); a host's own
+			client is the host */
+			if (!network_game_is_splitscreen_local() && !global_network_game_server_get() &&
+				stubbs_multiplayer_join_refused(message_packet->map.name))
+			{
+				display_error_when_main_menu_loaded(_error_network_failed_to_join_game);
+				return FALSE;
+			}
+#ifdef HALO_HALO2
+			/* port: Halo 2 mode's joins: a map of the player's own Halo 2
+			files, the host's files (the game record's map version,
+			halo2_mode_map_identity) (port/linux/game/halo2_mode.c) */
+			if (!network_game_is_splitscreen_local() && !global_network_game_server_get() &&
+				halo2_mode_join_refused(message_packet->map.name,
+				(unsigned long)message_packet->map.version, client))
+			{
+				display_error_when_main_menu_loaded(_error_network_failed_to_join_game);
+				return FALSE;
+			}
+#endif
 
 			/* port: a map this machine has not (a Custom Edition map not in
 			its folder, or another version of it than the host's, say): the
@@ -1636,7 +1914,7 @@ boolean network_game_client_add_player(
 		client && (local_player_index>=0) && (local_player_index<MAXIMUM_NUMBER_OF_LOCAL_PLAYERS));
 
 #ifdef HALO_GAME_BROWSER
-	/* the dedicated server plays no one on its own machine (server/src/dedicated.c):
+	/* the dedicated server plays no one on its own machine (port/common/server/host/dedicated.c):
 	its pregame screen's players stay out */
 	{ boolean dedicated_server_active(void);
 	  if (dedicated_server_active())
@@ -1665,12 +1943,42 @@ boolean network_game_client_add_player(
 		network_game_client_add_player_request_times[local_player_index] = now;
 	}
 
-	player_ui_get_active_player_profile(local_player_index, &profile);
+	player_ui_get_active_player_profile(local_player_index, &profile); HALO2_HOOK_JOIN_PROFILE(local_player_index, &profile);
 
 	player.controller_index = (char)local_player_index;
 	player.machine_index = (char)client->machine_index;
 	ustrncpy(player.name, profile.player_name, NETWORK_PLAYER_NAME_LENGTH - 1);
 	player.name[NETWORK_PLAYER_NAME_LENGTH - 1] = 0;
+#if defined(HALO_GAME_BROWSER) && !defined(HALO_CONSOLE_NO_DELTA_PROFILE)
+	/* port: a player whose Halo profile is linked to a Delta profile plays
+	under its verified handle, whatever the Halo profile is named (other
+	players see it as a plain game name) */
+	profile_names_local_game_name(local_player_index, player.name, NETWORK_PLAYER_NAME_LENGTH);
+#endif
+	/* port: a split screen guest, on the Halo profile of a player before it
+	on this machine (lobby_screen.c's local_join, with no profile of its
+	own free), named after them as Xbox Live's guests were: "Name [1]",
+	"Name [2]" */
+	{
+		long profile_index = player_ui_get_active_player_profile_index(local_player_index);
+		short other;
+		int guest = 0;
+
+		for (other = 0; profile_index != NONE && other < local_player_index; other++)
+		{
+			if (player_ui_local_player_wants_to_play_multiplayer(other) &&
+				player_ui_get_active_player_profile_index(other) == profile_index)
+			{
+				guest++;
+			}
+		}
+		if (guest)
+			network_rules_guest_name((uint16_t *)player.name, NETWORK_PLAYER_NAME_LENGTH, guest);
+	}
+#ifdef HALO_GAME_BROWSER
+	/* port: the server monitor plays under its own name (debug.monitor_name) */
+	net_monitor_player_name(player.name, NETWORK_PLAYER_NAME_LENGTH);
+#endif
 	player.primary_color_index = profile.primary_color_index;
 	player.icon_index = NONE;
 	player.team_index = NONE;
@@ -1751,6 +2059,42 @@ boolean network_game_client_add_player(
 	return success;
 }
 
+boolean network_game_client_add_named_player(
+	struct network_game_client *client,
+	short local_player_index,
+	wchar_t const *name,
+	short primary_color_index)
+{
+	struct network_player player;
+	struct message_client_add_player_request add_player_request;
+	message_header *message;
+	short type;
+
+	if (!client || local_player_index < 0 || local_player_index >= MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+		return FALSE;
+	if (client->state == _network_game_client_state_pregame)
+		type = _message_client_add_player_request_pregame;
+	else if (client->state == _network_game_client_state_ingame)
+		type = _message_client_add_player_request_ingame;
+	else
+		return FALSE;
+	csmemset(&player, 0, sizeof(player));
+	player.controller_index = (char)local_player_index;
+	player.machine_index = (char)client->machine_index;
+	ustrncpy(player.name, name, NETWORK_PLAYER_NAME_LENGTH - 1);
+	player.name[NETWORK_PLAYER_NAME_LENGTH - 1] = 0;
+	player.primary_color_index = primary_color_index;
+	player.icon_index = NONE;
+	player.team_index = NONE;
+	player.player_list_index = NONE;
+	network_event("requesting a named player addition (controller index #%d)", player.controller_index);
+	csmemcpy(&add_player_request, &player, sizeof(add_player_request));
+	message = create_network_game_message(type, &add_player_request, sizeof(add_player_request));
+	if (!message)
+		return FALSE;
+	return network_game_client_write(client->connection, message, GET_MESSAGE_SIZE(*message), NULL, 1);
+}
+
 boolean network_game_client_handle_game_update(
 	struct network_game_client *client,
 	struct message_server_game_update *message_packet)
@@ -1789,14 +2133,20 @@ boolean network_game_client_handle_game_update(
 	behind the host for the rest of the game. The host's time is when it
 	sent the update, before this machine's by the way there, so a clock in
 	step is never moved; one behind is, at the next update (once a second at
-	least) */
-	else if (message_packet->game_time > game_time_get() + TICKS_PER_SECOND)
+	least). Once the spiral guard has left ticks unrun on a machine that
+	can't keep up (game_time_update), a few ticks ahead is enough */
+	else if (message_packet->game_time > game_time_get() + game_time_client_catch_up_ticks())
 	{
 		network_event(
 			"the host's clock is %ld ticks ahead of this machine's; taking its game tick #%ld",
 			message_packet->game_time - game_time_get(),
 			message_packet->game_time);
 		game_time_set_distributed(message_packet->game_time);
+	}
+	else
+	{
+		/* port: smaller deficits need simulation ticks too, bounded per frame. */
+		game_time_synchronize_distributed(message_packet->game_time);
 	}
 
 	return TRUE;
@@ -1879,6 +2229,7 @@ boolean network_game_client_game_has_started(
 					client->state = _network_game_client_state_ingame;
 					client->next_update_number = 0;
 					client->connection_silent = FALSE;
+					network_game_client_listening.listening = FALSE;
 
 					ui_widgets_close_all();
 					game_time_start();
@@ -1919,6 +2270,20 @@ boolean network_game_client_game_has_started(
 	}
 
 	return client->state == _network_game_client_state_ingame;
+}
+
+long network_game_client_silent_milliseconds(
+	void)
+{
+	struct network_game_client *client = global_network_game_client_get();
+
+	if (!client || !client->connection || client->state != _network_game_client_state_ingame ||
+		global_network_game_server_get())
+	{
+		return NONE;
+	}
+	/* (at most an hour: it fits a long anywhere) */
+	return (long)MIN(network_connection_silent_milliseconds(client->connection), 3600000UL);
 }
 
 boolean network_game_client_remove_player(
@@ -1985,9 +2350,29 @@ boolean network_game_client_remove_player(
 				}
 			}
 
+			/* port: a local player who leaves while another remains no longer has
+			its slot: its entry in the local players is cleared here, as the datum
+			stays until a joiner takes the slot (network_game_spawn_player), which
+			then deletes it and makes another with a new identifier, and the entry
+			would name a player that no longer exists (player_get halts on it). The
+			last to leave ends the game, whose sounds and views still name it until
+			then, so its entry stays */
+			if (network_player_index != MAXIMUM_NUMBER_OF_PLAYERS &&
+				player->machine_index == client->machine_index &&
+				player->controller_index >= 0 && player->controller_index < MAXIMUM_LOCAL_PLAYERS &&
+				local_player_get_player_index(player->controller_index) == player_index)
+			{
+				local_player_set_player_index(player->controller_index, NONE);
+				/* (and its control, which names its unit: the datum no longer has a
+				local player index, so the host deleting the unit does not reset it
+				(network_player_detach_unit), and player_control_update would get a
+				unit that is gone) */
+				player_control_new_unit(player->controller_index, NONE);
+			}
+
 #ifdef HALO_GAME_BROWSER
 			/* the dedicated server never had a player of its own
-			(server/src/dedicated.c): a player leaving is not its cue to go */
+			(port/common/server/host/dedicated.c): a player leaving is not its cue to go */
 			{ boolean dedicated_server_active(void);
 			  if (dedicated_server_active())
 				network_player_index = 0; }
@@ -2236,6 +2621,11 @@ boolean network_game_client_initiate_join_game(
 	/* port (this fork): the host's network version as it advertised it, in
 	every build (network_rules_of_version: the rules of 33 to 36 a client
 	plays by it; a Delta host of an older wire is taken as not known, below) */
+	/* (port, this fork: a Discord pass's retry, network_game_client_joining_with_link,
+	joins the same host again through a temporary game with no advertisement:
+	the first join's version, features, Delta and host kept, as OpenCE's keeps
+	its join version) */
+	if (!network_game_client_joining_with_link)
 	{
 		long advertised_index = game - client->available_games;
 
@@ -2243,14 +2633,27 @@ boolean network_game_client_initiate_join_game(
 			advertised_index < MAXIMUM_NETWORK_ADVERTISED_GAMES ?
 			network_game_client_advertised_versions[advertised_index].version : 0xFFFF;
 	}
+#ifdef HALO_GAME_BROWSER
+	/* (network_game_client_join_address sets it again for its own; a Discord
+	pass's retry keeps the first join's, for its password prompt) */
+	if (!network_game_client_joining_with_link)
+		network_game_client_joining_by_address = FALSE;
+#endif
 	/* port (this fork): the browser build's too (its Delta Peer,
 	port/web/src/web_delta_peer.c) */
 #if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA) || defined(HALO_BROWSER)
+	if (!network_game_client_joining_with_link)
+	{
 	{
 		long advertised_index = game - client->available_games;
 
 		network_game_client_joined_version = advertised_index >= 0 && advertised_index < MAXIMUM_NETWORK_ADVERTISED_GAMES ?
 			network_game_client_advertised_versions[advertised_index].version : 0xFFFF;
+		network_game_client_joined_home = FALSE;
+		network_game_client_joined_flags_known = advertised_index >= 0 &&
+			advertised_index < MAXIMUM_NETWORK_ADVERTISED_GAMES;
+		network_game_client_joined_flags = network_game_client_joined_flags_known ?
+			network_game_client_advertised_versions[advertised_index].flags : 0;
 #if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
 		/* (a host of a wire before the policies of version 32 cannot speak
 		them, whatever number it announces) */
@@ -2261,6 +2664,17 @@ boolean network_game_client_initiate_join_game(
 
 			if (wire && wire < 32)
 				network_game_client_joined_version = 0xFFFF;
+		}
+		/* (the host's own game, joined at home with no advertisement: of the
+		number this machine announces, its request made for it, whose word a
+		host of a version that needs one checks) */
+		else if (global_network_game_server_get())
+		{
+			network_game_client_joined_version = (unsigned int)delta_legacy_announce();
+			network_game_client_joined_home = TRUE;
+			/* (this host's own flags: the features it reads) */
+			network_game_client_joined_flags_known = TRUE;
+			network_game_client_joined_flags = (byte)opence_wire_advertised_flags(opence_wire_host_reads_features(), 0);
 		}
 #endif
 	}
@@ -2277,9 +2691,17 @@ boolean network_game_client_initiate_join_game(
 	once a map it needs is downloaded, browser_screen.c) */
 	csmemcpy(network_game_client_joined_host, game->xnaddr.data + 2, sizeof(network_game_client_joined_host));
 #ifdef HALO_GAME_BROWSER
-	/* (the invite's report: the desktop builds' game list, p2p.c) */
+	/* (where it is joined: an IPv4 address, or none) */
+	network_game_client_joined_address = address && address->address_length == IPV4_ADDRESS_LENGTH ?
+		(unsigned long)address->address.long_words[0] : 0;
+	network_game_client_joined_port = address ? address->port : 0;
+#endif
+#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_GAME_REPORTS)
+	/* (the invite's report: the desktop builds' game list, a console's
+	reports, p2p.c) */
 	p2p_joining_host(network_game_client_joined_host);
 #endif
+	}
 #endif
 	/* port: a new join shows no Discord pass until its host asks for one */
 	if (!network_game_client_joining_with_link)
@@ -2289,7 +2711,6 @@ boolean network_game_client_initiate_join_game(
 		&client->join_parameters,
 		join_parameters,
 		sizeof(*join_parameters));
-
 	success = network_connection_connect(client->connection, address, 0);
 
 	if (success == TRUE)
@@ -2488,6 +2909,9 @@ void network_game_client_reset(
 #ifdef HALO_XBOX_CONSOLE
 /* (network_game_client_direct_join) */
 static boolean network_game_client_direct_join_tried;
+/* port: a join it started, whose lobby the menus have yet to open
+(network_game_client_direct_join_lobby_take) */
+static boolean network_game_client_direct_join_lobby_due;
 #endif
 
 struct network_game_client *network_game_client_create(
@@ -2503,6 +2927,7 @@ struct network_game_client *network_game_client_create(
 	network_game_client_dont_use_directly_in_use = TRUE;
 #ifdef HALO_XBOX_CONSOLE
 	network_game_client_direct_join_tried = FALSE;
+	network_game_client_direct_join_lobby_due = FALSE;
 #endif
 
 	csmemset(
@@ -2576,6 +3001,10 @@ void network_game_client_rejected_by_game(
 		client && source_address);
 
 	client->state = _network_game_client_state_searching;
+#ifdef HALO_GAME_BROWSER
+	/* port: the map bot's fetch reads why (network_game_client_map_fetch_rejection) */
+	network_game_client_fetch_rejection = rejection_code == _rejection_code_game_is_full ? 1 : 2;
+#endif
 
 	switch (rejection_code)
 	{
@@ -2679,22 +3108,47 @@ void network_game_client_rejected_by_game(
 		/* (too old: this machine's, as the host says it, network_game_server_delta_refusals) */
 		rejection_code == _rejection_code_version_too_old ? JOIN_REASON_NEEDS_UPDATE :
 		rejection_code == _rejection_code_version_too_new ? JOIN_REASON_HOST_OLDER : "");
+#ifdef HALO_GAME_BROWSER
+	/* port: a game with a password refuses a join by its address from the
+	internet (network_rules_join_password_refused), and Direct IP has no
+	password to give: the invite is the way in */
+	if (rejection_code == _rejection_code_bad_password && network_game_client_joining_by_address)
+		csprintf(network_game_client_refusal_text, "%s", JOIN_REASON_PASSWORD_INVITE);
+#endif
 	/* port: an OpenCE server's own refusal, in plain words, and said at once
 	(the menu's message after it is the stock "closed") */
 	if (network_game_client_opence_refusal(rejection_code))
 	{
 		csprintf(network_game_client_refusal_text, "%s", network_game_client_opence_refusal(rejection_code));
+		HALO2(if (!(HALO2_MODE() && halo2_mode_join_message(network_game_client_refusal_text)))) /* port (Halo 3 mode with its front end: said in the front end's own dialog, port/linux/game/halo2_mode.c) */
 		platform_show_message(JOIN_FAILED_TITLE, network_game_client_refusal_text);
 	}
 	/* port: the join went to the pregame screen at once (and a machine
 	refused a game in progress, network_game_server_refuse_late_joiner, is in
 	it): with no game behind it, it is left for the main menu, which says
 	why, rather than sitting in a lobby that will never start */
+#ifdef HALO_GAME_BROWSER
+	/* (Direct IP's refused for the password: said in its own words) */
+	if (rejection_code == _rejection_code_bad_password && network_game_client_joining_by_address)
+	{
+		wchar_t text[NUMBEROF(network_game_client_refusal_text)];
+		short index;
+
+		for (index = 0; index < NUMBEROF(text) - 1 && network_game_client_refusal_text[index]; index++)
+			text[index] = (wchar_t)(unsigned char)network_game_client_refusal_text[index];
+		text[index] = 0;
+		display_error_text_when_main_menu_loaded(text);
+	}
+	else
+#endif
 	display_error_when_main_menu_loaded(
 		rejection_code == _rejection_code_game_is_full || rejection_code == _rejection_code_game_is_closed ||
 			network_game_client_opence_refusal(rejection_code) ?
 			_error_network_join_game_closed :
 			_error_network_failed_to_join_game);
+#ifdef HALO_GAME_BROWSER
+	network_game_client_joining_by_address = FALSE;
+#endif
 	/* port: the game being played is left for the menus at once, while its
 	settings are still there to say whether objects are loaded: the reset
 	below clears them, and network_game_client_start_frame would then leave
@@ -2715,7 +3169,7 @@ void network_game_client_rejected_by_game(
 
 /* a map name from the host ends within its field and names a map in the maps
 folder: it goes into the map's path (cache_files_windows.c). Public: the
-dedicated server checks its playlist's maps by it (server/src/dedicated.c) */
+dedicated server checks its playlist's maps by it (port/common/server/host/dedicated.c) */
 boolean network_game_client_map_name_is_valid(
 	char const *map_name,
 	long size)
@@ -2883,6 +3337,14 @@ static boolean add_advertised_game(
 			network_game_client_advertised_versions[game_index].version = (word)(
 				advertisement->__unknown5A[HALO_PORT_ADVERTISED_VERSION_OFFSET] |
 				(advertisement->__unknown5A[HALO_PORT_ADVERTISED_VERSION_OFFSET + 1] << 8));
+			/* (port: its own title's host's number without the closed bit it
+			sets for the other titles, and another title's closed:
+			titles.h) */
+			network_game_client_advertised_versions[game_index].version = (word)titles_version_for(
+				network_game_client_advertised_versions[game_index].version,
+				network_game_client_advertised_title((long)advertisement->engine_type, advertisement->__unknown5A,
+					advertisement->map.name),
+				title_current());
 			network_game_client_advertised_versions[game_index].flags =
 				advertisement->__unknown5A[HALO_PORT_ADVERTISED_FLAGS_OFFSET];
 			csmemcpy(network_game_client_advertised_versions[game_index].reserved,
@@ -2914,6 +3376,16 @@ static boolean add_advertised_game(
 					(tagged || !old_slot);
 				network_game_client_advertised_versions[game_index].flags &= (byte)~HALO_PORT_ADVERTISED_DEDICATED_FLAG;
 			}
+#ifdef HALO_GAME_BROWSER
+			network_game_client_advertised_versions[game_index].source_address =
+				network_game_client_advertisement_source;
+#endif
+#ifdef HALO_PORT_CONSOLE_LIMITS
+			/* (kept closed, as a full game is, but said so when it is joined) */
+			network_game_client_advertised_versions[game_index].over_console_limit =
+				TEST_FLAG(advertisement->flags, _game_advertisement_open_bit) &&
+				advertisement->machine_count >= MAXIMUM_NETWORK_MACHINE_COUNT;
+#endif
 		}
 
 		if (advertisement->game_name[0] != L'\0')
@@ -2960,9 +3432,28 @@ static boolean add_advertised_game(
 		advertised_game->oddball_variant =
 			advertised_game->engine_type == game_engine_oddball &&
 			TEST_FLAG(advertisement->flags, _game_advertisement_oddball_variant_bit);
+		/* port: a Shadowrun game's kind in the same byte, which only an
+		oddball game reads as its variant: 1 Assault, 2 the reversed
+		Shadowrun, 0 ShadowRun 2004 */
+		if (advertised_game->engine_type == game_engine_shadowrun)
+		{
+			advertised_game->oddball_variant =
+				TEST_FLAG(advertisement->flags, _game_advertisement_shadowrun_assault_bit) ? 1 :
+				TEST_FLAG(advertisement->flags, _game_advertisement_shadowrun_reversed_bit) ? 2 : 0;
+		}
 
 		success = TRUE;
 
+		/* port: (Shadowrun) the listing's game type, score limit and teams
+		as the host advertised them, beside the players (Punny's v0.2 test
+		report: its browser's fields against the host's) */
+		if (shadowrun_mode_active())
+		{
+			network_event("listed: %s on %s, game type %d, score limit %d, %s, %d of %d players",
+				advertised_game->open ? "open" : "closed", advertised_game->map.name, (int)advertised_game->engine_type,
+				(int)advertisement->unknown100, advertised_game->has_teams ? "teams" : "free for all",
+				(int)advertised_game->player_count, (int)advertised_game->maximum_player_count);
+		}
 		network_event(
 			"there is %s %s net game with %d players and %d machines",
 			advertised_game->open ? "an open" : "a closed",
@@ -3112,7 +3603,24 @@ static boolean network_game_client_direct_join(
 	csmemset(&join_parameters, 0, sizeof(join_parameters));
 	network_game_generate_join_game_token(join_parameters.join_token);
 	network_event("cross-play: joining the host in console.join directly");
-	return network_game_client_initiate_join_game(client, &direct_game, &join_parameters, &server_address);
+	if (!network_game_client_initiate_join_game(client, &direct_game, &join_parameters, &server_address))
+		return FALSE;
+	network_game_client_direct_join_lobby_due = TRUE;
+	return TRUE;
+}
+
+/* port: whether a join console.join started wants its lobby opened (once):
+the menus open it as A on a game in System Link's list does (ui_widget.c).
+Left on the list, the console never added its player, and the host dropped
+it as a machine with no player 15 seconds after it joined: "The System Link
+game has closed down" (warthog-xbox #210) */
+boolean network_game_client_direct_join_lobby_take(
+	void)
+{
+	boolean due = network_game_client_direct_join_lobby_due;
+
+	network_game_client_direct_join_lobby_due = FALSE;
+	return due && global_network_game_client_get() != NULL;
 }
 #endif
 
@@ -3135,7 +3643,10 @@ static boolean network_game_client_idle_searching(
 			struct transport_address server_address;
 
 			server_address.address.long_words[0] = IPV4_LOOPBACK_ADDRESS;
-			server_address.port = NETWORK_GAME_SERVER_PORT;
+			/* port: the port this machine's server got (another for a
+			split-screen game when another copy of the game holds the game's
+			own: network_game_server_create) */
+			server_address.port = network_game_server_local_port();
 			server_address.address_length = IPV4_ADDRESS_LENGTH;
 			local_game.platform = network_game_get_local_platform();
 
@@ -3211,6 +3722,35 @@ static boolean network_game_client_idle_searching(
 					{
 						network_event("network_game_client_write() failed while sending a message_client_broadcast_game_search message");
 					}
+#ifdef HALO_GAME_BROWSER
+					/* port: and to a host's address (Direct IP): a host on
+					another network, which no broadcast reaches, answers it
+					there (network_game_server_handle_message_client_
+					broadcast_game_search). The same search: an older host,
+					or OpenCE's or the Xbox's, answers it as it answers any */
+					if (success == TRUE && network_game_client_search_target)
+					{
+						struct transport_address target_address = { { { 0 } } };
+
+						target_address.address_length = IPV4_ADDRESS_LENGTH;
+						target_address.address.long_words[0] = network_game_client_search_target;
+						target_address.port = network_game_client_search_target_port ?
+							network_game_client_search_target_port : NETWORK_GAME_SERVER_PORT;
+						message = create_network_game_message(
+							_message_client_broadcast_game_search,
+							&broadcast_game_search,
+							sizeof(broadcast_game_search));
+						if (!message || !network_game_client_write(
+							client->connection,
+							message,
+							GET_MESSAGE_SIZE(*message),
+							&target_address,
+							0))
+						{
+							network_event("could not send the game search to the address being joined");
+						}
+					}
+#endif
 				}
 				else
 				{
@@ -3256,6 +3796,142 @@ static boolean network_game_client_idle_searching(
 	return success;
 }
 
+/* port: the join request, its bytes past 0x70 those of a host of the
+version (network_rules_join_request_tail) */
+static void network_game_client_send_join_request(
+	struct network_game_client *client,
+	unsigned int version)
+{
+	struct message_client_join_game_request join_game_request;
+	message_header *message;
+
+	csmemset(&join_game_request, 0, sizeof(join_game_request));
+	/* port: explicit shared agreement: the host's version when it is an
+	older one this build plays with (OpenCE's range: a host of a build from
+	before it takes only its own), else this build's */
+	join_game_request.network_version = version >= HALO_PORT_NETWORK_VERSION_OLDEST &&
+		version < HALO_PORT_NETWORK_VERSION ? (word)version : HALO_PORT_NETWORK_VERSION;
+	/* (port, this fork: and to a host of 43 to 45 that reads them, its
+	advertisement's flag 0x08 (this machine's own game: its own flags), 45
+	with the features of OpenCE's this build plays, UTF-8 chat and enemy
+	vehicle entry: ChupathingyCE's opence_wire.h word, in the request's own
+	version field, where OpenCE's hosts read it; a host without the flag
+	gets the number above alone. A Discord retry asks again with the
+	version of the first request, and the same flags) */
+	if (join_game_request.network_version >= OPENCE_WIRE_FEATURES_OLDEST_HOST)
+	{
+		word plain = join_game_request.network_version;
+
+		join_game_request.network_version = (word)opence_wire_join_word(plain,
+			network_game_client_joined_flags_known, network_game_client_joined_flags,
+			(unsigned int)delta_legacy_maximum());
+		if (join_game_request.network_version != plain)
+			network_event("the host reads OpenCE's join features: the version word offers them (0x%04X)",
+				join_game_request.network_version);
+	}
+	network_game_generate_local_machine_name(join_game_request.machine_name);
+	csmemcpy(
+		join_game_request.join_token,
+		client->join_parameters.join_token,
+		sizeof(join_game_request.join_token));
+	/* (port: and its hardware id, which a host logs and may have
+	banned: all 32 digits, unended) */
+	{
+		char hardware_id[sizeof(join_game_request.hardware_id) + 1];
+
+		p2p_hardware_id(hardware_id, sizeof(hardware_id));
+		csmemcpy(join_game_request.hardware_id, hardware_id, csstrlen(hardware_id));
+	}
+#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
+	/* (port: and, to a host that speaks Delta, the join mark past
+	the name's end, so that it waits for this machine's HELLO
+	alone and starts OpenCE's machines at once; the 16-bit wchar_t
+	the message's size assert holds) */
+	if (network_game_client_joined_delta)
+	{
+		delta_compat_join_mark((unsigned short *)join_game_request.machine_name,
+			MAXIMUM_MACHINE_NAME_LENGTH);
+	}
+#endif
+
+	/* (port: and a Discord account's pass, when the host asked
+	for one: bound to this connection, the internet play tunnel's
+	with the host's stand-in in 100.64.0.0/10, in network byte
+	order) */
+	{
+		struct transport_address host_address;
+		unsigned long host;
+
+		csmemset(&host_address, 0, sizeof(host_address));
+		network_connection_get_address(client->connection, &host_address, NULL);
+		host = host_address.address.long_words[0];
+		player_link_join_fill((host & 0xFFC00000) == 0x64400000 ?
+			(host >> 24) | ((host >> 8) & 0xFF00) | ((host << 8) & 0xFF0000) | (host << 24) : 0,
+			join_game_request.link_pass, join_game_request.link_proof);
+	}
+
+	/* (port: to an OpenCE host of 40 or later, the 234 bytes
+	after the hardware id, which such a host needs to read the
+	request: the Discord pass and proof above, OpenCE's, zeros
+	when the host asked for none. A host of an older version
+	takes the request as the Xbox's was, 0x70 bytes: the
+	encoded message's tail cut off, ChupathingyCE's chupa-41a way,
+	network_rules_join_request_extra; a legacy table's longer one
+	padded with zeros) */
+	{
+		int native = (int)sizeof(join_game_request) - 0x70;
+		/* (port, this fork: a host of a version not known, the
+		player's own game through 127.0.0.1 or one joined by an
+		invitation, takes the whole request: since network 42 its
+		version is in the part cut off, which a host of 42 or later
+		reads as 0 and refuses as too old. This build's request has
+		the version word natively (network_version), so
+		ChupathingyCE's network_rules_join_request_tail, which writes it
+		into the bytes past 0x70 for its shorter request, is not used:
+		the fork's built-in 42 and 43 layouts say no further bytes) */
+		short tail = (short)network_rules_join_request_tail_size(version, native);
+		int extra = native + tail;
+
+		/* (port: whether it offered OpenCE's lobby status, version 46:
+		this fork's word is the request's own version field) */
+		opence_wire_client_joined(join_game_request.network_version);
+
+		if (extra)
+		{
+			network_event("joining a host of network version %u: the join request carries %d more bytes",
+				version, extra);
+		}
+		message = create_network_game_message_with_tail(
+			_message_client_join_game_request,
+			&join_game_request,
+			sizeof(join_game_request),
+			tail);
+	}
+	if (message)
+	{
+		if (network_game_client_write(
+			client->connection,
+			message,
+			GET_MESSAGE_SIZE(*message),
+			NULL,
+			1))
+		{
+			SET_FLAG(
+				client->flags,
+				_network_game_client_join_request_sent_bit,
+				TRUE);
+		}
+		else
+		{
+			network_event("network_game_client_write() failed to send a message_client_join_game_request message");
+		}
+	}
+	else
+	{
+		network_event("failed to create a message_client_join_game_request message");
+	}
+}
+
 static boolean network_game_client_idle_joining(
 	struct network_game_client *client)
 {
@@ -3267,96 +3943,41 @@ static boolean network_game_client_idle_joining(
 		{
 			if (!TEST_FLAG(client->flags, _network_game_client_join_request_sent_bit))
 			{
-				struct message_client_join_game_request join_game_request;
-				message_header *message;
-
-				csmemset(&join_game_request, 0, sizeof(join_game_request));
-				network_game_generate_local_machine_name(join_game_request.machine_name);
-				csmemcpy(
-					join_game_request.join_token,
-					client->join_parameters.join_token,
-					sizeof(join_game_request.join_token));
-				/* (port: and its hardware id, which a host logs and may have
-				banned: all 32 digits, unended) */
-				{
-					char hardware_id[sizeof(join_game_request.hardware_id) + 1];
-
-					p2p_hardware_id(hardware_id, sizeof(hardware_id));
-					csmemcpy(join_game_request.hardware_id, hardware_id, csstrlen(hardware_id));
-				}
 #if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
-				/* (port: and, to a host that speaks Delta, the join mark past
-				the name's end, so that it waits for this machine's HELLO
-				alone and starts OpenCE's machines at once; the 16-bit wchar_t
-				the message's size assert holds) */
-				if (network_game_client_joined_delta)
+				/* (port: this machine's own game: the number its host announces now,
+				which an MCC map changes as the game starts, after the join began) */
+				if (network_game_client_joined_home && global_network_game_server_get())
 				{
-					delta_compat_join_mark((unsigned short *)join_game_request.machine_name,
-						MAXIMUM_MACHINE_NAME_LENGTH);
+					unsigned int now = (unsigned int)delta_legacy_announce();
+
+					if (now != network_game_client_joined_version)
+					{
+						network_event("joining this machine's own game at network version %u (was %u)", now,
+							network_game_client_joined_version);
+						network_game_client_joined_version = now;
+					}
 				}
 #endif
-				/* (port: and a Discord account's pass, when the host asked
-				for one: bound to this connection, the internet play tunnel's
-				with the host's stand-in in 100.64.0.0/10, in network byte
-				order) */
-				{
-					struct transport_address host_address;
-					unsigned long host;
+				network_game_client_send_join_request(client, network_game_client_joined_version);
+				network_game_client_join_sent_time = system_milliseconds();
+				network_game_client_join_retried = FALSE;
+			}
+			/* (port: a host whose number this client was not told, silent for
+			a while: the request once more, as to a host of the newest number
+			whose layout has a version word, which drops a request without it
+			unanswered; one that took the first answers before this) */
+			else if (!network_game_client_join_retried &&
+				network_game_client_join_retry_version(network_game_client_joined_version,
+					global_network_game_server_get() != NULL,
+					system_milliseconds() - network_game_client_join_sent_time))
+			{
+				unsigned int retry = network_game_client_join_retry_version(network_game_client_joined_version,
+					global_network_game_server_get() != NULL, system_milliseconds() - network_game_client_join_sent_time);
 
-					csmemset(&host_address, 0, sizeof(host_address));
-					network_connection_get_address(client->connection, &host_address, NULL);
-					host = host_address.address.long_words[0];
-					player_link_join_fill((host & 0xFFC00000) == 0x64400000 ?
-						(host >> 24) | ((host >> 8) & 0xFF00) | ((host << 8) & 0xFF0000) | (host << 24) : 0,
-						join_game_request.link_pass, join_game_request.link_proof);
-				}
-
-				/* (port: to an OpenCE host of 40 or later, the 234 bytes
-				after the hardware id, which such a host needs to read the
-				request: the Discord pass and proof above, OpenCE's, zeros
-				when the host asked for none. A host of an older or unknown
-				version takes the request as the Xbox's was, 0x70 bytes: the
-				encoded message's tail cut off, ChupathingyCE's chupa-41a way,
-				network_rules_join_request_extra; a legacy table's longer one
-				padded with zeros) */
-				{
-					int extra = network_rules_join_request_extra(network_game_client_joined_version);
-					int native = (int)sizeof(join_game_request) - 0x70;
-
-					if (extra)
-					{
-						network_event("joining a host of network version %u: the join request carries %d more bytes",
-							network_game_client_joined_version, extra);
-					}
-					message = create_network_game_message_with_tail(
-						_message_client_join_game_request,
-						&join_game_request,
-						sizeof(join_game_request),
-						(short)(extra - native));
-				}
-				if (message)
-				{
-					if (network_game_client_write(
-						client->connection,
-						message,
-						GET_MESSAGE_SIZE(*message),
-						NULL,
-						1))
-					{
-						SET_FLAG(
-							client->flags,
-							_network_game_client_join_request_sent_bit,
-							TRUE);
-					}
-					else
-					{
-						network_event("network_game_client_write() failed to send a message_client_join_game_request message");
-					}
-				}
-				else
-				{
-					network_event("failed to create a message_client_join_game_request message");
-				}
+				network_game_client_join_retried = TRUE;
+				network_event("the host did not answer a join request of no version: once more as to a host of %u",
+					retry);
+				network_game_client_send_join_request(client, retry);
 			}
 
 			client->connect_process = 0;
@@ -3408,9 +4029,14 @@ static boolean network_game_client_idle_pregame(
 		if (network_connection_active(client->connection) &&
 			(boolean)network_connection_connected(client->connection))
 		{
+#ifdef HALO_GAME_BROWSER
+			/* (a map fetch's machine precaches nothing) */
+			if (!map_share_fetching())
+#endif
 			network_game_client_update_precache_status(client);
 
-			if (!(success = network_connection_idle(client->connection, 15000, NULL)))
+			/* (port: no timeout on the host, network_game_client_connection_timeout) */
+			if (!(success = network_connection_idle(client->connection, network_game_client_connection_timeout(15000), NULL)))
 			{
 				network_event("network_connection_idle() failed in network_game_client_idle_pregame()");
 				if (network_game_client_process_last_messages(client))
@@ -3465,6 +4091,33 @@ static boolean network_game_client_idle_pregame(
 	return success;
 }
 
+/* port: a frame of this machine's own this long (a level or BSP loading,
+a hitch) is not listening to its host (network_game_client_listened_milliseconds) */
+#define NETWORK_GAME_CLIENT_STALL_MILLISECONDS 500
+
+/* port: (each frame in a game) how long this machine has been listening to
+its host without a break: since its first frame in the game, or its first
+after a frame of its own that took longer than
+NETWORK_GAME_CLIENT_STALL_MILLISECONDS. What the host sent during such a
+frame waits to be read, so the host's silence counts toward the network
+trouble box only from then (network_game_client_idle_ingame), as the ping
+meter counts it (latency_meter.c). Only the first such frame in a row starts
+it over, so a machine slow all the time still sees a host gone quiet */
+static unsigned long network_game_client_listened_milliseconds(
+	void)
+{
+	unsigned long now = system_milliseconds();
+	boolean stalled = network_game_client_listening.listening &&
+		now - network_game_client_listening.last_frame > NETWORK_GAME_CLIENT_STALL_MILLISECONDS;
+
+	if (!network_game_client_listening.listening || (stalled && !network_game_client_listening.stalled))
+		network_game_client_listening.since = now;
+	network_game_client_listening.stalled = stalled;
+	network_game_client_listening.listening = TRUE;
+	network_game_client_listening.last_frame = now;
+	return now - network_game_client_listening.since;
+}
+
 static boolean network_game_client_idle_ingame(
 	struct network_game_client *client)
 {
@@ -3481,10 +4134,14 @@ static boolean network_game_client_idle_ingame(
 		error(_error_silent, "new idle in game abort hit");
 		display_error_when_main_menu_loaded(_error_network_server_shut_down);
 		success = FALSE;
-	}
+	} HALO2(else if (__extension__ ({ boolean h2_net_stamp_refused(boolean started); h2_net_stamp_refused(started); })) { display_error_when_main_menu_loaded(_error_network_failed_to_join_game); network_event("the host runs another build: leaving its game"); success = FALSE; }) /* port (Halo 2 and Halo 3 modes: port/linux/game/titles/h2_net_stamp.c) */
 	else if (!network_game_is_splitscreen_local())
 	{
-		boolean connection_stale = network_connection_going_stale(client->connection);
+		/* (port: and silent all the while this machine has listened, timed
+		every frame: network_game_client_listened_milliseconds) */
+		unsigned long listened = network_game_client_listened_milliseconds();
+		boolean connection_stale = network_connection_going_stale(client->connection) &&
+			listened > MILLISECONDS_PER_SECOND * 5;
 
 		/* (port: not at once, network_game_client_network_lost) */
 		if (network_game_client_network_lost())
@@ -3514,9 +4171,19 @@ static boolean network_game_client_idle_ingame(
 		client->connection_silent = connection_stale;
 	}
 
+	/* port: progressing MCC conversion has an absolute limit too, even when
+	 * the host keeps writing while its synchronous map conversion runs. */
+	if (success && mcc_load_network_client_expired())
+	{
+		network_event("MCC loading exceeded its bounded conversion window");
+		display_error_when_main_menu_loaded(_error_network_connection_lost);
+		success = FALSE;
+	}
 	if (success == TRUE)
 	{
-		success = network_connection_idle(client->connection, started ? 15000 : 75000, NULL);
+		/* (port: no timeout on the host, network_game_client_connection_timeout) */
+		success = network_connection_idle(client->connection,
+			network_game_client_connection_timeout(started ? 15000 : 75000), NULL);
 
 		if (success)
 		{
@@ -3558,7 +4225,8 @@ static boolean network_game_client_idle_postgame(
 	}
 	else
 	{
-		if (!(success = network_connection_idle(client->connection, 15000, NULL)))
+		/* (port: no timeout on the host, network_game_client_connection_timeout) */
+		if (!(success = network_connection_idle(client->connection, network_game_client_connection_timeout(15000), NULL)))
 		{
 			network_event("network_connection_idle() failed in network_game_client_idle_postgame()");
 			if (network_game_client_process_last_messages(client))
@@ -3576,6 +4244,16 @@ static boolean network_game_client_idle_postgame(
 	{
 		if (!network_connection_active(client->connection))
 		{
+#ifdef HALO_GUIDE
+			/* port: a match's server closes its game after the carnage report, as it goes back to waiting for the
+			next match: the end of that game, not "The System Link game has closed down" */
+			if (guide_match_in_game())
+			{
+				network_event("the match's server closed its game after the game");
+				network_game_client_match_ended = TRUE;
+				return FALSE;
+			}
+#endif
 			display_error_when_main_menu_loaded(4);
 
 			return FALSE;
@@ -3614,11 +4292,12 @@ void platform_show_message(char const *title, char const *message);
 its OpenCE number: the desktop's, and the consoles' with Delta Peer or the
 Online Games screen (every console's Delta Peer client code is built in,
 port/linux/src/delta_peer_game.c) */
-#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA) || defined(HALO_CONSOLE_ONLINE_GAMES)
+#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA) || (defined(HALO_CONSOLE_ONLINE_GAMES) && !defined(HALO_BROWSER))
 #define HALO_PORT_DELTA_WIRE_JOIN 1
 #include "delta.h"
 /* port/linux/src/delta_peer_game.c's */
 int delta_peer_advertised_wire_matches(unsigned char const *reserved, int size, char *theirs, int theirs_size);
+int delta_peer_game_under_floor(int *oldest);
 #include "../../port/linux/src/delta_compat.h"
 #endif
 
@@ -3648,6 +4327,32 @@ static void network_game_client_refuse(
 	if (tell)
 	{
 		csprintf(message, "%s\n\n%s%s%s", JOIN_REASON_TEXT(reason), hint, details[0] ? "\n\n" : "", details);
+		HALO2(if (!(HALO2_MODE() && halo2_mode_join_message(message)))) /* port (Halo 3 mode with its front end: said in the front end's own dialog, port/linux/game/halo2_mode.c) */
+		platform_show_message(JOIN_FAILED_TITLE, message);
+	}
+}
+
+/* port/linux/game/network_rules.c's: another project's hosts on an OpenCE
+number (network_rules.h, "other projects' hosts") */
+int network_rules_fork_advertised(unsigned char const *reserved, int size, unsigned *base_version);
+char const *network_rules_fork_name(int fork);
+char const *network_rules_fork_refusal(int fork, long engine, int modded, unsigned flags, int option_value,
+	char *text, int size);
+
+/* port: a refusal of a reason in its own words (reason, one sentence),
+kept, and when tell said with what the player can do (hint) */
+static void network_game_client_refuse_text(
+	char const *reason,
+	char const *hint,
+	boolean tell)
+{
+	char message[400];
+
+	csprintf(network_game_client_refusal_text, "%s", reason);
+	if (tell)
+	{
+		csprintf(message, "%s\n\n%s", reason, hint);
+		HALO2(if (!(HALO2_MODE() && halo2_mode_join_message(message)))) /* port (Halo 3 mode with its front end: said in the front end's own dialog, port/linux/game/halo2_mode.c) */
 		platform_show_message(JOIN_FAILED_TITLE, message);
 	}
 }
@@ -3676,6 +4381,73 @@ boolean network_game_client_advertised_game_compatible(
 	theirs = network_game_client_advertised_versions[game_index].version;
 	distributed = (network_game_client_advertised_versions[game_index].flags &
 		HALO_PORT_ADVERTISED_DISTRIBUTED_FLAG) != 0;
+	/* port: another project's modded game, by its own mark in the version's
+	place (network_rules.h, "other projects' hosts"): refused before joining
+	for what it plays, its other bytes never read as a Delta tag or as
+	anything of ours */
+	{
+		unsigned int base = 0;
+		int fork = network_rules_fork_advertised(network_game_client_advertised_versions[game_index].reserved,
+			(int)sizeof(network_game_client_advertised_versions[game_index].reserved), &base);
+
+		if (fork >= 0)
+		{
+			char reason[96];
+
+			network_rules_fork_refusal(fork, game->engine_type, TRUE,
+				network_game_client_advertised_versions[game_index].flags, -1, reason, (int)sizeof(reason));
+			if (tell)
+			{
+				network_event("not joining a %s modded game (its mark 0x%04X, network version %u, engine %d): %s",
+					network_rules_fork_name(fork), theirs, base, (int)game->engine_type, reason);
+			}
+			network_game_client_refuse_text(reason, JOIN_HINT_FORK_PLAIN, tell);
+			return FALSE;
+		}
+	}
+	/* port: a game of another title (the Shadowrun prototype's, from
+	Halo): refused before joining, whatever its wire, since its maps and
+	game type are another game's (port/linux/include/titles.h) */
+	{
+		long title_index = client ? game - client->available_games : NONE;
+		/* (by its advertisement as it came: the title its host says, the
+		version with its closed bit) */
+		int title = title_index >= 0 && title_index < MAXIMUM_NETWORK_ADVERTISED_GAMES ?
+			network_game_client_advertised_title((long)game->engine_type,
+				network_game_client_advertised_versions[title_index].reserved, game->map.name) :
+			titles_of_listing(TITLE_UNKNOWN, (int)game->engine_type, 0);
+
+		if (title != title_current())
+		{
+			char reason[96];
+
+#ifdef HALO_HALO2
+			/* (port: one this copy can play, joined by its address: the
+			game starts again in that title's mode, which joins it,
+			halo2_mode.c) */
+			if (tell && halo2_mode_title_playable(title))
+			{
+				byte const *ina = game->xnaddr.data + 8;
+				unsigned long address = title_index >= 0 && title_index < MAXIMUM_NETWORK_ADVERTISED_GAMES &&
+					network_game_client_advertised_versions[title_index].source_address ?
+					(unsigned long)network_game_client_advertised_versions[title_index].source_address :
+					((unsigned long)ina[0] << 24) | ((unsigned long)ina[1] << 16) | ((unsigned long)ina[2] << 8) |
+					(unsigned long)ina[3];
+
+				network_event("a game of another title (%s) this copy plays: starting again in its mode to join it",
+					titles_key(title));
+				if (halo2_mode_switch_to_title(title, NULL, address))
+					return FALSE;
+			}
+#endif
+			csprintf(reason, "This is a %s game.", titles_name(title));
+			if (tell)
+				network_event("not joining a game of another title (%s; this copy plays %s)", titles_key(title),
+					titles_key(title_current()));
+			network_game_client_refuse_text(reason, JOIN_HINT_OTHER_TITLE, tell);
+			return FALSE;
+		}
+	}
 #ifdef HALO_PORT_DELTA_WIRE_JOIN
 	{
 		char message[400];
@@ -3683,6 +4455,20 @@ boolean network_game_client_advertised_game_compatible(
 		int matches = delta_peer_advertised_wire_matches(network_game_client_advertised_versions[game_index].reserved,
 			(int)sizeof(network_game_client_advertised_versions[game_index].reserved), wire, (int)sizeof(wire));
 
+		/* (a Delta host drops a machine under its platform's floor in the
+		legacy table in use: said here, before joining, docs/delta/
+		versioning.md, "Platform floors") */
+		int oldest = 0;
+
+		if (matches > 0 && distributed && delta_peer_game_under_floor(&oldest))
+		{
+			csprintf(details, "Delta hosts now play this platform from network version %d. This build is on %u.",
+				oldest, network_rules_layout_newest());
+			if (tell)
+				network_event("not joining a Delta host: this build is under its platform's floor (%d)", oldest);
+			network_game_client_refuse(_join_reason_needs_update, JOIN_HINT_UPDATE, details, tell);
+			return FALSE;
+		}
 		if (matches > 0 && distributed)
 		{
 			network_event("joining a Delta host of this machine's wire (network version %u; this machine's is %u)",
@@ -3712,6 +4498,23 @@ boolean network_game_client_advertised_game_compatible(
 #endif
 	if (theirs >= (unsigned int)delta_legacy_minimum() && theirs <= (unsigned int)delta_legacy_maximum() && distributed)
 	{
+#ifdef HALO_PORT_DELTA_WIRE_JOIN
+		/* (a host of another project's code, by its tag's layout 2: Delta
+		Peer, no wire, so its number decides, docs/delta/peer.md, "The tag") */
+		int major, project, project_version;
+
+		if (delta_compat_read_project(network_game_client_advertised_versions[game_index].reserved,
+			(int)sizeof(network_game_client_advertised_versions[game_index].reserved), &major, &project,
+			&project_version))
+		{
+			char const *name = delta_compat_project_name(project);
+
+			network_event("joining a Delta host of another project, %s (project %d, version %d), by network "
+				"version %u (this machine's is %u)", name ? name : "not in this build's registry", project,
+				project_version, theirs, ours);
+			return TRUE;
+		}
+#endif
 		if (theirs > (unsigned int)ours)
 		{
 			network_event("joining a host of network version %u, presumed additive (this machine's is %u)", theirs, ours);
@@ -3827,39 +4630,25 @@ boolean network_game_client_port_advertised_game_summary(
 	summary->dedicated = network_game_client_advertised_game_dedicated(client, game);
 	summary->version = network_game_client_advertised_versions[index].version;
 	summary->kind = network_game_client_advertised_versions[index].kind;
+	csmemcpy(summary->machine_identifier, game->xnaddr.data + 2, sizeof(summary->machine_identifier));
 	return TRUE;
 }
 
-/* port: the advertised game's kind (an OpenCE gametype's mode, and Hardcore:
-port/linux/game/game_modes.h), for the server browser's name of it */
-byte network_game_client_advertised_game_kind(
+/* port: whether the advertised game is of this copy's own title (titles.h:
+Halo 1's, Halo 2's, ...), by the title its host says, else its engine
+(network_game_client_advertised_title): each title's System Link list shows its own games alone, as
+its game lists do */
+boolean network_game_client_advertised_game_own_title(
 	struct network_game_client *client,
 	struct network_advertised_game const *game)
 {
 	long game_index = client ? game - client->available_games : NONE;
 
-	return game_index >= 0 && game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES ?
-		network_game_client_advertised_versions[game_index].kind : 0;
+	if (game_index < 0 || game_index >= MAXIMUM_NETWORK_ADVERTISED_GAMES)
+		return FALSE;
+	return network_game_client_advertised_title((long)game->engine_type,
+		network_game_client_advertised_versions[game_index].reserved, game->map.name) == title_current();
 }
-
-#if defined(HALO_GAME_BROWSER) || defined(HALO_CONSOLE_DELTA)
-/* port/linux/src/delta_compat.c's */
-int delta_compat_opence_server(unsigned char const *reserved, int size);
-
-/* port: whether the advertised game is an OpenCE dedicated server's (the
-dedicated flag of its version 39 and later, and no Delta): only a neutral
-label in the lists */
-boolean network_game_client_advertised_game_opence_server(
-	struct network_game_client *client,
-	struct network_advertised_game const *game)
-{
-	long game_index = client ? game - client->available_games : NONE;
-
-	return game_index >= 0 && game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES &&
-		delta_compat_opence_server(network_game_client_advertised_versions[game_index].reserved,
-			(int)sizeof(network_game_client_advertised_versions[game_index].reserved));
-}
-#endif
 
 boolean network_game_client_join_first_available_game(
 	void)
@@ -3876,6 +4665,23 @@ boolean network_game_client_join_first_available_game(
 	{
 		struct network_advertised_game *game = &client->available_games[game_index];
 
+		/* port: an automated test's server by its name alone
+		(HALO_NETWORK_TEST_JOIN_NAME), where other tests host on the same
+		machine */
+		{
+			char const *wanted = getenv("HALO_NETWORK_TEST_JOIN_NAME");
+
+			if (wanted && wanted[0])
+			{
+				long index;
+
+				for (index = 0; wanted[index] && index < NETWORK_GAME_NAME_LENGTH &&
+					game->game_name[index] == (wchar_t)(unsigned char)wanted[index]; index++)
+					;
+				if (wanted[index] || (index < NETWORK_GAME_NAME_LENGTH && game->game_name[index]))
+					continue;
+			}
+		}
 		if (network_game_client_advertised_game_is_valid(game) &&
 			game->platform == network_game_get_local_platform() && game->open)
 		{
@@ -3896,6 +4702,14 @@ boolean network_game_client_join_first_available_game(
 			if (!address.address.long_words[0] || !address.port)
 				return FALSE;
 			network_game_generate_join_game_token(join_parameters.join_token);
+			/* port: what the automated test joins, as the list has it */
+			{
+				extern void platform_log(char const *format, ...);
+
+				platform_log("network test: the game: engine %d (kind %d), score limit %d, %d of %d players",
+					(int)game->engine_type, (int)game->oddball_variant, (int)game->unknown100, (int)game->player_count,
+					(int)game->maximum_player_count);
+			}
 			return network_game_client_initiate_join_game(client, game, &join_parameters, &address);
 		}
 	}
@@ -3935,6 +4749,161 @@ boolean network_game_client_has_local_player(
 }
 
 #endif
+#ifdef HALO_GAME_BROWSER
+/* port: the map bot's fetch (port/linux/game/map_share_client.c) */
+
+/* the client's state: 0 searching, 1 joining, 2 in the lobby, 3 in the game,
+4 after it; -1 with no client */
+long network_game_client_map_fetch_state(
+	void)
+{
+	struct network_game_client *client = global_network_game_client_get();
+
+	return client ? (long)client->state : -1;
+}
+
+/* why the last join was refused, once: 1 the game was full, 2 any other
+reason, 0 none */
+short network_game_client_map_fetch_rejection(
+	void)
+{
+	short rejection = network_game_client_fetch_rejection;
+
+	network_game_client_fetch_rejection = 0;
+	return rejection;
+}
+
+/* joins the game of the host at address (IPv4, first byte highest): the one
+it advertises, once heard (as picking it in the system link list does), or
+with direct, the host at that address and port without its advertisement
+(as the Xbox's console.join does). TRUE once the join is under way */
+boolean network_game_client_join_address(
+	unsigned long address,
+	word port,
+	boolean direct)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	struct network_join_parameters join_parameters;
+	long game_index;
+
+	/* (a refusal said is this join's: network_game_client_refusal) */
+	network_game_client_refusal_text[0] = 0;
+	if (!client || client->state != _network_game_client_state_searching || client->join_in_progress ||
+		!client->connection || network_connection_connected(client->connection))
+	{
+		return FALSE;
+	}
+	for (game_index = 0; game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES; game_index++)
+	{
+		struct network_advertised_game *game = &client->available_games[game_index];
+		struct transport_address game_address = { { { 0 } } };
+		byte const *ina;
+		boolean by_source;
+
+		if (!network_game_client_advertised_game_is_valid(game) || game->platform != network_game_get_local_platform())
+			continue;
+		/* (the XNADDR's ina, after its size, flags and abEnet: the host's
+		system link address, first byte first; or the address its
+		advertisement came from: a host behind a router, whose own address
+		is its home network's) */
+		ina = game->xnaddr.data + 8;
+		by_source = FALSE;
+		if ((((unsigned long)ina[0] << 24) | ((unsigned long)ina[1] << 16) | ((unsigned long)ina[2] << 8) |
+				(unsigned long)ina[3]) != address)
+		{
+			if (network_game_client_advertised_versions[game_index].source_address != address)
+				continue;
+			by_source = TRUE;
+		}
+		if (!network_game_client_advertised_game_compatible(client, game, TRUE))
+			return FALSE;
+		csmemset(&join_parameters, 0, sizeof(join_parameters));
+		transport_client_start((XNADDR const *)&game->xnaddr, (XNKEY const *)&game->key,
+			(XNKID const *)&game->key_id, port ? port : NETWORK_GAME_SERVER_PORT, &game_address);
+		/* (where it was heard from, not the address it says it has) */
+		if (by_source)
+		{
+			game_address.address.long_words[0] = address;
+			game_address.port = port ? port : NETWORK_GAME_SERVER_PORT;
+			game_address.address_length = IPV4_ADDRESS_LENGTH;
+		}
+		if (!game_address.address.long_words[0] || !game_address.port)
+			return FALSE;
+		network_game_generate_join_game_token(join_parameters.join_token);
+		if (!network_game_client_initiate_join_game(client, game, &join_parameters, &game_address))
+			return FALSE;
+		network_game_client_joining_by_address = TRUE;
+		return TRUE;
+	}
+	if (direct)
+	{
+		static struct network_advertised_game direct_game;
+		struct transport_address server_address = { { { 0 } } };
+
+		csmemset(&direct_game, 0, sizeof(direct_game));
+		server_address.address.long_words[0] = address;
+		server_address.port = port ? port : NETWORK_GAME_SERVER_PORT;
+		server_address.address_length = IPV4_ADDRESS_LENGTH;
+		direct_game.platform = network_game_get_local_platform();
+		transport_get_nonce(direct_game.nonce, sizeof(direct_game.nonce));
+		csmemset(&join_parameters, 0, sizeof(join_parameters));
+		network_game_generate_join_game_token(join_parameters.join_token);
+		network_event("joining the host at the address directly");
+		if (!network_game_client_initiate_join_game(client, &direct_game, &join_parameters, &server_address))
+			return FALSE;
+		network_game_client_joining_by_address = TRUE;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* whether the host at address (first byte highest) advertises a game this
+client heard: by its XNADDR, or by where the advertisement came from */
+boolean network_game_client_address_advertised(
+	unsigned long address)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	long game_index;
+
+	if (!client)
+		return FALSE;
+	for (game_index = 0; game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES; game_index++)
+	{
+		struct network_advertised_game *game = &client->available_games[game_index];
+		byte const *ina = game->xnaddr.data + 8;
+
+		if (!network_game_client_advertised_game_is_valid(game))
+			continue;
+		if ((((unsigned long)ina[0] << 24) | ((unsigned long)ina[1] << 16) | ((unsigned long)ina[2] << 8) |
+				(unsigned long)ina[3]) == address ||
+			network_game_client_advertised_versions[game_index].source_address == address)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* the system link search also sent to this address and port (Direct IP:
+first byte highest, port 0 for the game's), or to none (address 0) */
+void network_game_client_search_address(
+	unsigned long address,
+	word port)
+{
+	network_game_client_search_target = address;
+	network_game_client_search_target_port = port;
+}
+
+/* the address the next advertisement taken came from
+(network_client_message_handler.c, just before it hands it over) */
+void network_game_client_note_advertisement_source(
+	struct transport_address const *source_address)
+{
+	network_game_client_advertisement_source = source_address &&
+		source_address->address_length == IPV4_ADDRESS_LENGTH ? source_address->address.long_words[0] : 0;
+}
+#endif
+
 /* ... and puts this machine's players on a team (a team game needs both
 teams), as the pregame screen's team choice does; NONE: the other team from
 another machine's player */
@@ -4164,9 +5133,29 @@ long network_game_client_join_invite_host(
 		struct network_join_parameters join_parameters;
 
 		/* (the XNADDR: its size and flags, then abEnet) */
-		if (!network_game_client_advertised_game_is_valid(game) || !game->open ||
+		if (!network_game_client_advertised_game_is_valid(game) ||
 			csmemcmp(game->xnaddr.data + 2, identifier, sizeof(identifier)))
 		{
+			continue;
+		}
+		if (!game->open)
+		{
+#ifdef HALO_PORT_CONSOLE_LIMITS
+			/* port: a console's build cannot take a game on more machines than
+			it has room for; it would never open, and the wait would end only
+			with the browser's "the host did not answer" */
+			if (network_game_client_advertised_versions[game_index].over_console_limit)
+			{
+				char details[96];
+
+				csprintf(details, "This console takes %d players. The game has %d machines.",
+					(int)MAXIMUM_NUMBER_OF_PLAYERS, (int)game->machine_count);
+				network_event("not joining a host's game on %d machines (this build takes %d)", (int)game->machine_count,
+					(int)MAXIMUM_NETWORK_MACHINE_COUNT);
+				network_game_client_refuse(_join_reason_console_full, details, "", TRUE);
+				return -1;
+			}
+#endif
 			continue;
 		}
 		if (!network_game_client_advertised_game_compatible(client, game, TRUE))
@@ -4201,6 +5190,14 @@ void network_game_client_joined_host_identifier(
 		return;
 	for (index = 0; index < 6; index++)
 		snprintf(text + index * 2, 3, "%02x", network_game_client_joined_host[index]);
+}
+
+void network_game_client_joined_host_address(
+	unsigned long *address,
+	unsigned short *port)
+{
+	*address = network_game_client_joined_address;
+	*port = network_game_client_joined_port;
 }
 
 long network_game_client_invite_host_advertisement(
@@ -4242,6 +5239,85 @@ long network_game_client_invite_host_advertisement(
 		return 1;
 	}
 	return 0;
+}
+
+/* port: the roster preview of an advertised game under way (the client's
+game at game_index), from its host, when it says it answers OpenCE's
+previews (0x08, 0x10 and in progress: an OpenCE host of 46, or one of ours):
+kept up to date while asked for each frame, written to roster; FALSE while
+none is known, or it says none (opence_wire.h) */
+static boolean network_game_client_game_preview(
+	struct network_game_client *client,
+	long game_index,
+	struct opence_wire_preview_roster *roster)
+{
+	struct network_advertised_game *game = &client->available_games[game_index];
+	struct opence_wire_preview_target target;
+	byte const *ina = game->xnaddr.data + 8;
+
+	if (!opence_wire_advertises_previews(network_game_client_advertised_versions[game_index].flags) ||
+		game->engine_type < 0 || game->engine_type > game_engine_race)
+	{
+		opence_wire_preview_update(NULL, NULL, NULL);
+		return FALSE;
+	}
+	csmemset(&target, 0, sizeof(target));
+	/* (where it was heard from: the tunnel's address of the host, as the
+	game's sockets have it; else the system link address it says) */
+	target.address = network_game_client_advertised_versions[game_index].source_address;
+	if (!target.address)
+	{
+		target.address = ((unsigned long)ina[0] << 24) | ((unsigned long)ina[1] << 16) |
+			((unsigned long)ina[2] << 8) | (unsigned long)ina[3];
+	}
+	csmemcpy(target.nonce, game->nonce, sizeof(target.nonce));
+	target.maximum = game->maximum_player_count;
+	target.teams = game->engine_type != game_engine_none && game->has_teams;
+	return opence_wire_preview_update(client, &target, roster) != 0;
+}
+
+boolean network_game_client_invite_host_preview(
+	char const *invite,
+	struct opence_wire_preview_roster *roster)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	byte identifier[6];
+	long game_index;
+
+	if (invite && network_game_client_invite_identifier(invite, identifier) && client &&
+		client->state == _network_game_client_state_searching)
+	{
+		for (game_index = 0; game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES; game_index++)
+		{
+			struct network_advertised_game *game = &client->available_games[game_index];
+
+			if (network_game_client_advertised_game_is_valid(game) &&
+				!csmemcmp(game->xnaddr.data + 2, identifier, sizeof(identifier)))
+			{
+				return network_game_client_game_preview(client, game_index, roster);
+			}
+		}
+	}
+	opence_wire_preview_update(NULL, NULL, NULL);
+	return FALSE;
+}
+
+boolean network_game_client_first_game_preview(
+	struct opence_wire_preview_roster *roster)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	long game_index;
+
+	if (client && client->state == _network_game_client_state_searching)
+	{
+		for (game_index = 0; game_index < MAXIMUM_NETWORK_ADVERTISED_GAMES; game_index++)
+		{
+			if (network_game_client_advertised_game_is_valid(&client->available_games[game_index]))
+				return network_game_client_game_preview(client, game_index, roster);
+		}
+	}
+	opence_wire_preview_update(NULL, NULL, NULL);
+	return FALSE;
 }
 #endif
 
@@ -4286,5 +5362,71 @@ static void network_game_client_delta_frame(
 	delta_peer_game_client_frame(joined && host, host,
 		network_game_client_joined_delta != 0, network_game_client_get_machine_index(client),
 		player_machines);
+	/* (port: a Shadowrun game whose host speaks no Delta, an Xbox Shadowrun
+	build's: the game type's messages over its console link,
+	shadowrun_network.c) */
+#ifdef HALO_GAME_BROWSER
+	shadowrun_network_console_link_client_frame(joined && host && !network_game_client_joined_delta,
+		(unsigned long)host, network_game_client_get_machine_index(client));
+#endif
+}
+#endif
+
+#ifdef HALO_HALO2
+/* ---------- port: this machine's connection moved to another host of the
+game it is in (Halo 3 mode's host migration,
+port/linux/game/halo3/h3_host_migration.c; no other game calls it)
+
+The client stays in the game (its lobby, the game under way or the scores
+after it) with its game record, machine index and
+players: only its connection changes, from the host that is gone to the
+machine at the address (host byte order) and port. The connect blocks as a
+join's does. FALSE: not in a game, or no connection made (the client is
+left as it was, its connection closed). */
+boolean network_game_client_port_move_to_host(
+	unsigned long address,
+	word port)
+{
+	struct network_game_client *client = global_network_game_client_get();
+	struct transport_address host_address;
+
+	if (!client || !client->connection || (client->state != _network_game_client_state_pregame &&
+		client->state != _network_game_client_state_ingame && client->state != _network_game_client_state_postgame))
+	{
+		return FALSE;
+	}
+	/* (every try: what is left of the old connection, or of a try that did
+	not reach the machine, is let go - a datagram endpoint connected twice
+	without it is left blocking, and each frame then waits on its reads) */
+	if (!network_connection_disconnect(client->connection))
+	{
+		network_event("moving to another host: the old connection did not close");
+		return FALSE;
+	}
+	csmemset(&host_address, 0, sizeof(host_address));
+	host_address.address.long_words[0] = address;
+	host_address.port = port;
+	host_address.address_length = IPV4_ADDRESS_LENGTH;
+	if (!network_connection_connect(client->connection, &host_address, 0))
+	{
+		network_event("moving to another host: no connection to %s", transport_address_to_string(&host_address));
+		return FALSE;
+	}
+	network_connection_keep_alive(client->connection);
+	client->connection_silent = FALSE;
+	/* (the new host counts its updates from its own number) */
+	client->next_update_number = 0;
+	network_game_client_listening.listening = FALSE;
+	network_event("moved to another host of this game @ %s", transport_address_to_string(&host_address));
+	return TRUE;
+}
+
+/* whether this machine's client is in a game under way (not searching, joining, in a lobby or at the scores) */
+boolean network_game_client_port_in_game(
+	void)
+{
+	struct network_game_client *client = global_network_game_client_get();
+
+	return client && client->state == _network_game_client_state_ingame;
 }
 #endif

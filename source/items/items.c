@@ -61,6 +61,7 @@ symbols in this file:
 #include "cseries.h"
 
 #include "cseries/profile.h"
+#include "errors.h" /* port: the item at rest log */
 #include "effects/material_effects.h"
 #include "game/game.h"
 #include "effects/effects.h"
@@ -102,9 +103,27 @@ enum
 
 /* ---------- prototypes */
 
-/* port: the surface an item rests on, kept in a short of the datum: a
-collision surface past 32767 (a large map's) is read back unsigned, NONE
-stays NONE, and a surface of 65535 or more (NONE's bits) is not kept */
+/* port: the marker an item rests on. A Halo 3 weapon lies on its side where its model's marker would stand it up
+(h3_objphys.c): Halo 3 rests a weapon by its physics model, and many of its models keep an upright marker or none.
+A build without the modes calls the original's lookup itself, so its code stays as it was */
+#ifdef HALO_HALO2
+static short item_ground_point(
+	long item_index,
+	struct object_marker *marker)
+{
+	short count = object_get_marker_by_name(item_index, "ground point", marker, 1);
+
+	HALO2({ short h3_objphys_item_ground_point(long, struct object_marker *, short); count = h3_objphys_item_ground_point(item_index, marker, count); })
+	return count;
+}
+#else
+#define item_ground_point(item_index, marker) object_get_marker_by_name(item_index, "ground point", marker, 1)
+#endif
+
+/* the surface an item rests on is a signed short in the datum. a collision
+surface past 32767 is negative there (39748 is kept as its low 16 bits).
+read back unsigned, it is that surface. none stays none, and 65535 is
+none's pattern, so a surface that high is not recorded */
 static long item_rested_surface_index(
 	struct item_datum const *item);
 static struct collision_surface const *item_rested_surface(
@@ -328,6 +347,19 @@ static void item_adjust_for_angular_velocity_change(
 	struct item_datum *item = item_get(item_index);
 	real angular_velocity_magnitude = magnitude3d(&item->object.angular_velocity);
 
+	/* port: a spin too small to divide by (a denormal: its axis infinite,
+	the item's rotation NaN, an assertion's halt - a host's message, fuzzed:
+	run_netns_online_test.sh hostfuzzh2), or not finite, is none */
+	if (!(angular_velocity_magnitude > 1.0e-6f && angular_velocity_magnitude < 1.0e6f))
+	{
+		if (angular_velocity_magnitude != 0.f)
+		{
+			item->object.angular_velocity.i = 0.f;
+			item->object.angular_velocity.j = 0.f;
+			item->object.angular_velocity.k = 0.f;
+		}
+		angular_velocity_magnitude = 0.f;
+	}
 	if (angular_velocity_magnitude != 0.f)
 	{
 		item->item.flags |= FLAG(_item_has_nonzero_angular_velocity_bit);
@@ -337,6 +369,15 @@ static void item_adjust_for_angular_velocity_change(
 				&item->object.angular_velocity,
 				1.f / angular_velocity_magnitude,
 				&item->item.rotation_axis);
+		}
+		/* port: an item at rest that never came to rest here has no surface
+		normal to spin about: a network client's copy of a spinning item the
+		host set down (an MCC map's powerup, as Aerial's mega shield), its
+		axis left zero, which gave no frame to align its ground point to. It
+		spins about up, the normal of the level ground it rests on */
+		else if (magnitude_squared3d(&item->item.rotation_axis) == 0.f)
+		{
+			item->item.rotation_axis = *global_up3d;
 		}
 
 		item->item.rotation_sine = sine(angular_velocity_magnitude);
@@ -387,7 +428,7 @@ void item_accelerate(
 		{
 			struct object_marker marker;
 
-			if (object_get_marker_by_name(item_index, "ground point", &marker, 1))
+			if (item_ground_point(item_index, &marker))
 			{
 				struct collision_bsp *collision_bsp;
 				struct collision_surface const *surface;
@@ -422,7 +463,7 @@ void item_accelerate(
 	else
 	{
 		item->object.flags &= ~FLAG(_object_at_rest_bit);
-	}
+	} HALO2(h2_object_sleep_wake(item_index);)
 
 	add_vectors3d(
 		&item->object.translational_velocity,
@@ -438,7 +479,7 @@ void item_accelerate(
 		real_vector3d scaled_rotation_axis;
 		real rotation_magnitude;
 
-		if (object_get_marker_by_name(item_index, "ground point", &marker, 1))
+		if (item_ground_point(item_index, &marker))
 		{
 			rotation_axis = marker.matrix.up;
 		}
@@ -447,7 +488,7 @@ void item_accelerate(
 			rotation_axis = *global_up3d;
 		}
 
-		rotation_magnitude = real_random_range(-1.5707964f, 1.5707964f);
+		rotation_magnitude = real_random_range(-1.5707964f, 1.5707964f); HALO2(if (h2_item_physics_level()) rotation_magnitude = h2_item_spin_per_tick(rotation_magnitude);)
 		scale_vector3d(
 			&rotation_axis,
 			rotation_magnitude,
@@ -465,7 +506,7 @@ void item_accelerate(
 		if (acceleration_magnitude < 0.0001f)
 		{
 			acceleration_magnitude =
-				real_seed_random(get_global_random_seed_address());
+				real_seed_random(get_global_random_seed_address()); HALO2(if (h2_item_physics_level()) acceleration_magnitude = h2_item_spin_per_tick(acceleration_magnitude);)
 		}
 
 		cross_product3d(global_up3d, acceleration, &rotation_axis);
@@ -512,7 +553,7 @@ static void item_align_to_normal_and_point(
 	real scale;
 
 	match_assert("c:\\halo\\SOURCE\\items\\items.c", 713, normal);
-	if (!object_get_marker_by_name(item_index, "ground point", &marker, 1))
+	if (!item_ground_point(item_index, &marker))
 	{
 		return;
 	}
@@ -578,7 +619,7 @@ boolean item_update(
 
 	item = item_get(item_index);
 	definition = item_definition_get(item->definition_index);
-	profile_enter(item_update_section);
+	profile_enter(item_update_section); HALO2(h2_item_physics_trace_fast(item_index);)
 
 	match_assert(
 		"c:\\halo\\SOURCE\\items\\items.c",
@@ -657,6 +698,7 @@ boolean item_update(
 					impact_scale = 1.f;
 				}
 
+				HALO2({ boolean h3_level_direct_loaded(void); void h3_sound1_item_landed(long, struct collision_result const *, real); /* port: a Halo 3 weapon landing plays its own material effect sounds for the surface (h3_sound1.c) */ if (h3_level_direct_loaded()) h3_sound1_item_landed(item_index, &collision, impact_scale); })
 				if (definition->item.material_effects.index != NONE &&
 					material_effect_visible(&collision.point))
 				{
@@ -685,6 +727,7 @@ boolean item_update(
 						impact_scale);
 				}
 
+				HALO2(if (__extension__ ({ boolean h3_objphys_item_slide(long, struct collision_result const *, real_vector3d *, real_point3d *); /* port: a Halo 3 item lands dead and slides to a stop (h3_objphys.c) */ h3_objphys_item_slide(item_index, &collision, &new_velocity, &new_position); })) { } else)
 				if ((collision.type == _collision_result_structure ||
 					(collision.type == _collision_result_object &&
 						TEST_FLAG(
@@ -797,11 +840,7 @@ boolean item_update(
 		{
 			struct object_marker marker;
 
-			object_get_marker_by_name(
-				item_index,
-				"ground point",
-				&marker,
-				1);
+			item_ground_point(item_index, &marker);
 
 			if (TEST_FLAG(item->item.flags, _item_on_structure_bit) &&
 				item_rested_surface_index(item) != NONE &&
@@ -883,11 +922,7 @@ boolean item_update(
 			real_vector3d left;
 
 			if (!TEST_FLAG(item->object.flags, _object_at_rest_bit) ||
-				!object_get_marker_by_name(
-					item_index,
-					"ground point",
-					&marker,
-					1))
+				!item_ground_point(item_index, &marker))
 			{
 				rotate_vector_about_axis(
 					&item->object.forward,
@@ -926,10 +961,27 @@ boolean item_update(
 				normalize3d(&ground_point_matrix.forward);
 				normalize3d(&ground_point_matrix.left);
 				normalize3d(&ground_point_matrix.up);
-				object_align_marker_to_matrix(
-					object_get(item_index),
-					&marker,
-					&ground_point_matrix);
+				/* port: a rotation that leaves no frame keeps the item where it
+				lies, rather than halting in the align */
+				if (valid_real_matrix4x3(&ground_point_matrix))
+					object_align_marker_to_matrix(
+						object_get(item_index),
+						&marker,
+						&ground_point_matrix);
+				else
+				{
+					static boolean logged;
+
+					/* (a safety net: item_adjust_for_angular_velocity_change
+					gives every resting item an axis; said once) */
+					if (!logged)
+					{
+						logged = TRUE;
+						error(_error_silent, "item %s at rest with no frame to align to: axis (%f %f %f), left where it lies",
+							tag_get_name(item->definition_index),
+							item->item.rotation_axis.i, item->item.rotation_axis.j, item->item.rotation_axis.k);
+					}
+				}
 			}
 
 			normalize3d(&item->object.up);

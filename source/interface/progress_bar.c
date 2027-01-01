@@ -172,6 +172,7 @@ symbols in this file:
 /* ---------- headers */
 
 #include "interface/progress_bar.h"
+#include "loading_widescreen.h" /* port: port/linux/src/loading_widescreen.c */
 #include "cache/cache_files.h"
 #include "cseries/errors.h" /* port: error, for the loading screen with no memory */
 /* The January object retains out-of-line copies of the D3D and D3DX inline
@@ -187,6 +188,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
 
 #include "interface/progress_bar_internal.h"
+#include "loading_picture.h" /* port: port/common/content/game/loading_picture.c */
 
 /* ---------- constants */
 
@@ -1514,6 +1516,12 @@ void tgaLoadHeader(
 	fread(&image->height, 2, 1, file);
 	fread(&image->pixel_depth, 1, 1, file);
 	fread(&ignored_byte, 1, 1, file);
+#ifdef HALO_BIG_ENDIAN
+	/* port: a TGA's sizes are little-endian (320 read as 16385 here left
+	every picture unread on the Xbox 360 and the Wii U) */
+	image->width= (short)((((unsigned short)image->width & 0xff)<<8) | ((unsigned short)image->width>>8));
+	image->height= (short)((((unsigned short)image->height & 0xff)<<8) | ((unsigned short)image->height>>8));
+#endif
 
 	return;
 }
@@ -1579,6 +1587,10 @@ void progress_bar_initialize(
 	destination_directory[csstrlen(destination_directory) - 1]= 0;
 	CreateDirectoryA(destination_directory, NULL);
 	CopyFileA(source_path, destination_path, TRUE);
+#ifndef HALO_CONSOLE_NO_LOADING_PICTURE
+	/* port: Chupathingy's picture beside it (loading_picture.c) */
+	loading_picture_initialize();
+#endif
 
 	return;
 }
@@ -1586,12 +1598,41 @@ void progress_bar_initialize(
 void progress_bar_dispose(
 	void)
 {
+	/* port: shutdown need not render another frame to retire the chant. */
+	long sound_index;
+
+	/* port: retire the loading-only framing choice at shutdown too. */
+	loading_widescreen_end();
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+		{
+			IDirectSoundBuffer_Stop(progress_bar_globals.sounds[sound_index]);
+			IDirectSoundBuffer_Release(progress_bar_globals.sounds[sound_index]);
+			progress_bar_globals.sounds[sound_index]= NULL;
+		}
+	}
 	return;
 }
 
 void progress_bar_begin(
 	boolean skip_frame_capture)
 {
+	/* port: a quick second load can reuse textures and voices before the
+	next eachframe cleanup. Restart the voices stopped at the last end. */
+	long sound_index;
+
+	/* port: drawing and feedback capture use the same framing this load. */
+	loading_widescreen_begin();
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+		{
+			IDirectSoundBuffer_SetCurrentPosition(progress_bar_globals.sounds[sound_index], 0);
+			IDirectSoundBuffer_SetVolume(progress_bar_globals.sounds[sound_index], -5000);
+			IDirectSoundBuffer_Play(progress_bar_globals.sounds[sound_index], 0, 0, DSBPLAY_LOOPING);
+		}
+	}
 	progress_bar_mode.capture_frame= !skip_frame_capture;
 	progress_bar_mode.active= TRUE;
 	SetThreadPriority((void *)-2, 2);
@@ -1602,6 +1643,16 @@ void progress_bar_begin(
 void progress_bar_end(
 	void)
 {
+	/* port: stop on success or failure, even if no normal frame follows. */
+	long sound_index;
+
+	/* port: normal rendering keeps its established front-buffer framing. */
+	loading_widescreen_end();
+	for (sound_index= 0; sound_index<NUMBER_OF_PROGRESS_BAR_SOUNDS; sound_index++)
+	{
+		if (progress_bar_globals.sounds[sound_index])
+			IDirectSoundBuffer_Stop(progress_bar_globals.sounds[sound_index]);
+	}
 	progress_bar_mode.active= FALSE;
 	SetThreadPriority((void *)-2, 0);
 
@@ -2079,13 +2130,13 @@ static void progress_bar_render(
 	IDirect3DDevice8_GetTransform(global_d3d_device, D3DTS_PROJECTION, &progress_bar_globals.saved_projection);
 	IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_WORLD, &progress_bar_globals.world);
 	IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_VIEW, &progress_bar_globals.view);
-	/* port: on a wide screen, the 640 columns in its middle, as the menus are
-	drawn (the frame before, which the trails are, is those columns:
-	d3d8_gl.c's front buffer) */
+	/* port: widescreen expands the stock effect horizontally; otherwise
+	keep its central 640 columns. The front-buffer capture matches this. */
 	{
 		D3DXMATRIX projection= progress_bar_globals.projection;
 
-		projection._11*= 640.f/(real)halo_screen_width();
+		if (!loading_widescreen_active())
+			projection._11*= 640.f/(real)halo_screen_width();
 		IDirect3DDevice8_SetTransform(global_d3d_device, D3DTS_PROJECTION, &projection);
 	}
 	IDirect3DDevice8_SetRenderState(global_d3d_device, D3DRS_ALPHABLENDENABLE, TRUE);
@@ -2386,14 +2437,19 @@ static void progress_bar_load_loading_texture(
 	IDirect3DTexture8 **texture)
 {
 	D3DSURFACE_DESC surface_description;
+#ifndef HALO_CONSOLE_NO_LOADING_PICTURE
+	char source_path[256];
+#else
 	char map_directory[40];
 	char source_path[40];
+#endif
 	struct tga_image image;
 	D3DLOCKED_RECT locked_rect;
 	unsigned long *pixels;
 	/* port: whether a picture was read (else the clouds, below) */
 	boolean loaded= FALSE;
 	FILE *file;
+	boolean picture_read= FALSE;
 
 	/* port: a console short of memory may not get it: no loading picture,
 	and the loading screen drawn plainly (progress_bar_make_stuff_ready) */
@@ -2407,9 +2463,24 @@ static void progress_bar_load_loading_texture(
 	IDirect3DTexture8_LockRect(*texture, 0, &locked_rect, NULL, 0);
 	IDirect3DTexture8_GetLevelDesc(*texture, 0, &surface_description);
 	pixels= locked_rect.pBits;
+#ifndef HALO_CONSOLE_NO_LOADING_PICTURE
+	/* port: Chupathingy's picture, or the Xbox's (display.xbox_loading_picture:
+	loading_picture.c) */
+	loading_picture_path(source_path, sizeof(source_path));
+#else
 	csstrcpy(map_directory, cache_files_map_directory());
 	sprintf(source_path, "z%sloading.tga", map_directory + 1);
+#endif
 	file= fopen(source_path, "rb");
+#ifdef HALO_CONSOLE_NO_LOADING_PICTURE
+	/* port: the disc's own when the utility drive has no copy of it
+	(progress_bar_initialize copies it there) */
+	if (!file)
+	{
+		sprintf(source_path, "d%sloading.tga", map_directory + 1);
+		file= fopen(source_path, "rb");
+	}
+#endif
 	if (file)
 	{
 		image.width= 0;
@@ -2424,16 +2495,19 @@ static void progress_bar_load_loading_texture(
 			image.pixels= pixels;
 			tgaLoadImageData(file, &image);
 			loaded= TRUE;
+			picture_read= TRUE;
 		}
 		fclose(file);
 	}
 	/* port: no loading.tga (no disc has one as a file: the retail
 	default.xbe holds the picture, which importing a disc writes as
-	loading.tga, port/linux/src/xiso.c and tools/xiso_extract.py): the
+	loading.tga, port/common/content/host/xiso.c and tools/xiso_extract.py): the
 	picture the light sweeps over is made here, clouds, tinted as a
 	loading.tga's grey would be */
 	if (!loaded)
 		progress_bar_make_clouds(pixels, 320, 240);
+	if (!picture_read)
+		error(_error_silent, "loading screen: no 320x240 24-bit loading.tga in the maps folder; drawn with clouds");
 	IDirect3DTexture8_UnlockRect(*texture, 0);
 
 	return;

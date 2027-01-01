@@ -3,14 +3,19 @@ INVITE_PROMPT.C
 
 The question asked before joining the game of an invite link found on the
 clipboard (configure.py --game-browser; network.join_from_clipboard "ask",
-the default): when the game comes to the front with a halo://join/ link on
-the clipboard (port/linux/src/sdl_platform.c), a small dialog over the
+which is no longer the default: "never" has been since 0.8.0c): when the
+game comes to the front with a halo://join/ link on the clipboard
+(port/linux/src/sdl_platform.c), a small dialog over the
 menus asks "Join the game from your clipboard?", with the game's name and
 map when the game list knows them (browser_screen_invite_game), drawn and
 driven by code as Online Games is (browser_screen.c).
 
 A (Enter, or a click on YES) joins it; B (Escape, a click on NO or the
-right button) leaves it, and that invite is not asked about again this run.
+right button) leaves it, and that invite is not asked about again, in this
+run or the next (private/invites_declined.txt keeps the last few, as hashes:
+an invite's code joins its game, so it is never written), so one left on
+the clipboard does not ask at every start. A Yes is not kept: an invite
+copied again after a join that failed asks again.
 In a game with no menu up, a line at the top of the screen says the invite
 is waiting, and the question is asked once a menu (the pause menu) is up.
 
@@ -30,11 +35,23 @@ typing begins again.
 #include "../src/ui_overlay.h"
 #include "halo_ui_pointer.h"
 #include "halo_join_reasons.h"
+#include "../src/port_folders.h"
+
+#include <stdio.h>
 
 void platform_log(char const *format, ...);
+const char *platform_folder(enum port_folder folder);
+/* (port/third_party/monocypher, which internet play links) */
+void crypto_blake2b(unsigned char *hash, size_t hash_size, unsigned char const *message, size_t message_size);
 int platform_take_clipboard_invite(char *text, int size);
-void platform_text_field(int typing);
+void platform_text_field(int typing, int password);
 int p2p_join_invite(char const *text);
+int p2p_join_listed_invite(char const *text);
+int p2p_take_link_join(char *text, int size, int *public);
+boolean browser_screen_join_link_listed(char const *link, char const *name, boolean open);
+boolean game_in_progress(void);
+boolean main_menu_is_active(void);
+char const *p2p_invite_link_digits(char const *text);
 int p2p_locked_invite_waiting(void);
 int p2p_locked_invite_unlock(char const *password);
 void p2p_locked_invite_cancel(void);
@@ -51,8 +68,11 @@ enum
 	/* the dialog takes no A this soon after it opens (the A that opened
 	the pause menu, or a key still down) */
 	OPEN_SETTLE = 400,
-	/* the invites answered No, kept for this run */
+	/* the invites answered No, kept across runs */
 	MAXIMUM_DECLINED = 8,
+	/* an invite's code's hash, as it is kept, and in hex */
+	INVITE_HASH_SIZE = 32,
+	INVITE_HASH_TEXT_SIZE = INVITE_HASH_SIZE * 2 + 1,
 	INVITE_TEXT_SIZE = 256,
 	/* the invite's code as it is compared (after "halo://join/") */
 	INVITE_CODE_SIZE = 160,
@@ -113,58 +133,152 @@ static struct
 	char map[64];
 	/* the prompts' places, for the pointer (NO, then YES) */
 	float no_x0, no_x1, yes_x0, yes_x1;
-	/* the invites answered No */
-	char declined[MAXIMUM_DECLINED][INVITE_CODE_SIZE];
+	/* the hashes of the invites answered No (private/invites_declined.txt),
+	and whether that file has been read */
+	char declined[MAXIMUM_DECLINED][INVITE_HASH_TEXT_SIZE];
 	short declined_next;
+	boolean declined_read;
 	/* asking for a locked invite's password (p2p_locked_invite_waiting): what
 	is typed, and whether the last one was wrong */
 	boolean password;
 	char typed[PASSWORD_LENGTH + 1];
 	boolean wrong;
+	/* another question asked the same way (invite_prompt_ask): its title,
+	its line and its detail, and what answers it */
+	boolean asking;
+	/* (asked while an invite's question waited: asked once it is answered) */
+	boolean ask_waiting;
+	char ask_title[24];
+	char ask_question[64];
+	char ask_detail[96];
+	/* (its buttons' words, "=YES" and "=NO" when none are given:
+	invite_prompt_ask_words) */
+	char ask_yes[32];
+	char ask_no[32];
+	void (*ask_answer)(boolean yes);
 } invite_prompt;
 
 /* ---------- private code */
 
-/* the invite's code: what follows "halo://join/" in the text, up to the
-first character no invite has */
+/* the invite's code: what follows "halo://join/" (or the site's join page,
+p2p_invite_link_digits) in the text, up to the first character no invite
+has */
 static void invite_code(
 	char const *text,
 	char *code,
 	long size)
 {
-	char const *search;
+	char const *search = p2p_invite_link_digits(text);
 	long length = 0;
 
 	code[0] = 0;
-	for (search = text; *search; search++)
+	if (!search)
+		return;
+	while (length < size - 1 && search[length] && search[length] != ' ' && search[length] != '\n' &&
+		search[length] != '\r' && search[length] != '\t' && search[length] != '/')
 	{
-		if (!_strnicmp(search, "halo://join/", 12))
-		{
-			search += 12;
-			while (length < size - 1 && search[length] && search[length] != ' ' && search[length] != '\n' &&
-				search[length] != '\r' && search[length] != '\t')
-			{
-				char c = search[length];
+		char c = search[length];
 
-				code[length] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
-				length++;
-			}
-			code[length] = 0;
-			return;
-		}
+		code[length] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+		length++;
 	}
+	code[length] = 0;
+}
+
+/* the hash of an invite's code, in hex, as the invites declined are kept
+(the code itself joins the game, so it is never kept); empty with no code */
+static void invite_hash(
+	char const *text,
+	char *hash_text)
+{
+	/* (the code after a tag of its own, so the hash is this file's alone) */
+	static char const tag[] = "chupathingy invite declined ";
+	char tagged[sizeof(tag) + INVITE_CODE_SIZE];
+	unsigned char hash[INVITE_HASH_SIZE];
+	short index;
+
+	hash_text[0] = 0;
+	csmemcpy(tagged, tag, sizeof(tag) - 1);
+	invite_code(text, tagged + sizeof(tag) - 1, INVITE_CODE_SIZE);
+	if (!tagged[sizeof(tag) - 1])
+		return;
+	crypto_blake2b(hash, sizeof(hash), (unsigned char const *)tagged, strlen(tagged));
+	for (index = 0; index < INVITE_HASH_SIZE; index++)
+		snprintf(hash_text + index * 2, 3, "%02x", hash[index]);
+}
+
+/* the file of the invites declined, in the save root's private/; FALSE with
+none */
+static boolean invite_declined_path(
+	char *path,
+	long size)
+{
+	char const *folder = platform_folder(_port_folder_private);
+
+	return folder && folder[0] && snprintf(path, (size_t)size, "%s/invites_declined.txt", folder) < size;
+}
+
+/* the invites declined in earlier runs, read once: a hash a line, oldest
+first */
+static void invite_declined_read(
+	void)
+{
+	char path[512];
+	char line[INVITE_HASH_TEXT_SIZE + 2];
+	FILE *file;
+
+	if (invite_prompt.declined_read)
+		return;
+	invite_prompt.declined_read = TRUE;
+	if (!invite_declined_path(path, sizeof(path)) || !(file = fopen(path, "r")))
+		return;
+	while (fgets(line, sizeof(line), file))
+	{
+		line[strcspn(line, "\r\n")] = 0;
+		if (strlen(line) != INVITE_HASH_TEXT_SIZE - 1)
+			continue;
+		memcpy(invite_prompt.declined[invite_prompt.declined_next], line, INVITE_HASH_TEXT_SIZE);
+		invite_prompt.declined_next = (short)((invite_prompt.declined_next + 1) % MAXIMUM_DECLINED);
+	}
+	fclose(file);
+}
+
+/* an invite answered No: kept, with the others, for this run and the next */
+static void invite_declined_add(
+	char const *text)
+{
+	char path[512];
+	FILE *file;
+	short index;
+
+	invite_declined_read();
+	invite_hash(text, invite_prompt.declined[invite_prompt.declined_next]);
+	if (!invite_prompt.declined[invite_prompt.declined_next][0])
+		return;
+	invite_prompt.declined_next = (short)((invite_prompt.declined_next + 1) % MAXIMUM_DECLINED);
+	if (!invite_declined_path(path, sizeof(path)) || !(file = fopen(path, "w")))
+		return;
+	for (index = 0; index < MAXIMUM_DECLINED; index++)
+	{
+		char const *hash = invite_prompt.declined[(invite_prompt.declined_next + index) % MAXIMUM_DECLINED];
+
+		if (hash[0])
+			fprintf(file, "%s\n", hash);
+	}
+	fclose(file);
 }
 
 static boolean invite_declined(
 	char const *text)
 {
-	char code[INVITE_CODE_SIZE];
+	char hash[INVITE_HASH_TEXT_SIZE];
 	short index;
 
-	invite_code(text, code, sizeof(code));
-	for (index = 0; code[0] && index < MAXIMUM_DECLINED; index++)
+	invite_declined_read();
+	invite_hash(text, hash);
+	for (index = 0; hash[0] && index < MAXIMUM_DECLINED; index++)
 	{
-		if (!strcmp(invite_prompt.declined[index], code))
+		if (!strcmp(invite_prompt.declined[index], hash))
 			return TRUE;
 	}
 	return FALSE;
@@ -175,6 +289,16 @@ static void answer(
 {
 	invite_prompt.active = FALSE;
 	invite_prompt.pending = FALSE;
+	if (invite_prompt.asking)
+	{
+		void (*ask_answer)(boolean yes) = invite_prompt.ask_answer;
+
+		invite_prompt.asking = FALSE;
+		invite_prompt.ask_answer = NULL;
+		if (ask_answer)
+			ask_answer(join);
+		return;
+	}
 	if (join)
 	{
 		platform_log("Internet play: joining the invite on the clipboard");
@@ -182,9 +306,7 @@ static void answer(
 	}
 	else
 	{
-		invite_code(invite_prompt.invite, invite_prompt.declined[invite_prompt.declined_next],
-			INVITE_CODE_SIZE);
-		invite_prompt.declined_next = (short)((invite_prompt.declined_next + 1) % MAXIMUM_DECLINED);
+		invite_declined_add(invite_prompt.invite);
 		platform_log("Internet play: the invite on the clipboard is not joined");
 	}
 	invite_prompt.invite[0] = 0;
@@ -199,7 +321,7 @@ static void password_close(
 	invite_prompt.password = FALSE;
 	invite_prompt.wrong = FALSE;
 	memset(invite_prompt.typed, 0, sizeof(invite_prompt.typed));
-	platform_text_field(FALSE);
+	platform_text_field(FALSE, FALSE);
 }
 
 static void password_answer(
@@ -307,7 +429,7 @@ static void password_render(
 	float center = DIALOG_X + DIALOG_WIDTH / 2;
 	char stars[PASSWORD_LENGTH + 2];
 	char const *hint = invite_prompt.wrong ? "That password is wrong. Try again." :
-		"Type the game's password, then press Enter.";
+		"Type the game's password.";
 	unsigned int text_color = question_box ? XBOX_TEXT : COLOR_TEXT;
 	unsigned int dim = question_box ? XBOX_TEXT_DIM : COLOR_DIM;
 	float width, x;
@@ -359,6 +481,66 @@ static void password_render(
 
 /* ---------- public code */
 
+/* port: another question asked as the invite's is (the host's lobby moving to
+or from an MCC map would drop players: network_server_manager.c): a title,
+the question, a line of detail, and what is called with the answer (A yes,
+B no). A question already waiting is replaced; the clipboard's waits */
+void invite_prompt_ask(
+	char const *title,
+	char const *question,
+	char const *detail,
+	void (*answer_function)(boolean yes))
+{
+	snprintf(invite_prompt.ask_title, sizeof(invite_prompt.ask_title), "%s", title);
+	snprintf(invite_prompt.ask_question, sizeof(invite_prompt.ask_question), "%s", question);
+	snprintf(invite_prompt.ask_detail, sizeof(invite_prompt.ask_detail), "%s", detail ? detail : "");
+	invite_prompt.ask_yes[0] = invite_prompt.ask_no[0] = 0;
+	invite_prompt.ask_answer = answer_function;
+	/* (an invite's question waiting is never overwritten: this one waits) */
+	if (invite_prompt.pending && !invite_prompt.asking)
+	{
+		invite_prompt.ask_waiting = TRUE;
+		return;
+	}
+	invite_prompt.asking = TRUE;
+	invite_prompt.ask_waiting = FALSE;
+	invite_prompt.password = FALSE;
+	invite_prompt.pending = TRUE;
+	invite_prompt.active = FALSE;
+}
+
+/* port: invite_prompt_ask with its buttons' own words ("YES", "STAY IN HALO 2"):
+shown as "=YES" and "=STAY IN HALO 2" */
+void invite_prompt_ask_words(
+	char const *title,
+	char const *question,
+	char const *detail,
+	char const *yes,
+	char const *no,
+	void (*answer_function)(boolean yes))
+{
+	invite_prompt_ask(title, question, detail, answer_function);
+	snprintf(invite_prompt.ask_yes, sizeof(invite_prompt.ask_yes), "=%s", yes ? yes : "YES");
+	snprintf(invite_prompt.ask_no, sizeof(invite_prompt.ask_no), "=%s", no ? no : "NO");
+}
+
+/* port: the question asked by invite_prompt_ask with this answer, taken back
+unanswered (what it was about is gone: the host left its lobby) */
+void invite_prompt_ask_cancel(
+	void (*answer_function)(boolean yes))
+{
+	if (invite_prompt.ask_answer != answer_function || (!invite_prompt.asking && !invite_prompt.ask_waiting))
+		return;
+	invite_prompt.ask_answer = NULL;
+	invite_prompt.ask_waiting = FALSE;
+	if (invite_prompt.asking)
+	{
+		invite_prompt.asking = FALSE;
+		invite_prompt.pending = FALSE;
+		invite_prompt.active = FALSE;
+	}
+}
+
 boolean invite_prompt_active(
 	void)
 {
@@ -367,12 +549,90 @@ boolean invite_prompt_active(
 
 /* each frame (ui_widget.c's process_ui_widgets), before the menus: an
 invite the platform found taken, and asked about once a menu is up */
+/* an invite link opened from outside the game (p2p_link_opened): once the
+main menu is up, Online Games opens and joins it, as a party's link does
+(the game started for the link waits for its menus); in a game, its host is
+listed under System Link, as before. A locked link (Online Games takes only
+an open one's digits) asks for its password here. */
+static void take_opened_link(
+	void)
+{
+	static boolean main_menu_seen = FALSE;
+	char link[INVITE_TEXT_SIZE];
+	char name[64] = { 0 };
+	char map[64];
+	int open = 0;
+
+	if (main_menu_is_active())
+		main_menu_seen = TRUE;
+	/* (a start that went into a game without the main menu, as init.txt's
+	map_name does, takes it there, as a link opened in a game) */
+	if (!main_menu_seen && !(game_in_progress() && !main_menu_is_active()))
+		return;
+#ifdef HALO_HALO2
+	/* (Halo 2 mode: not under the intro, whose end brings the main menu
+	back and lets the join go) */
+	{
+		boolean halo2_mode_active(void);
+		boolean bink_playback_active(void);
+
+		if (halo2_mode_active() && bink_playback_active())
+			return;
+	}
+#endif
+	if (!p2p_take_link_join(link, sizeof(link), &open))
+		return;
+#ifdef HALO_HALO2
+	/* (Halo 2 mode: joined from Halo 2's own main menu, no screen of this
+	engine's - halo2_mode.c -: its menu takes the join as its own; Halo 3
+	mode's front end likewise, halo3/h3_net.c) */
+	{
+		boolean halo2_mode_join_invite(char const *link, int open);
+
+		if (halo2_mode_join_invite(link, open))
+			return;
+	}
+#endif
+	/* (named as the game list names it, if it lists it) */
+	if (!browser_screen_invite_game(link, name, sizeof(name), map, sizeof(map)))
+		csstrncpy(name, "the game", sizeof(name) - 1);
+	if (browser_screen_join_link_listed(link, name, open))
+		platform_log("Internet play: joining the opened link through Online Games");
+	else if (open)
+		p2p_join_listed_invite(link);
+	else
+		p2p_join_invite(link);
+}
+
 void invite_prompt_update(
 	boolean menu_open)
 {
 	char text[INVITE_TEXT_SIZE];
 
-	if (platform_take_clipboard_invite(text, sizeof(text)))
+#ifdef HALO_HALO2
+	/* (Halo 2 mode: its own main menu, a level of its own with no menu of
+	this engine's up, is a menu the question opens over) */
+	{
+		boolean halo2_mode_active(void);
+		boolean h2_menu_scene(void);
+
+		if (!menu_open && halo2_mode_active() && h2_menu_scene())
+			menu_open = TRUE;
+	}
+#endif
+	take_opened_link();
+
+	/* (a question asked while an invite's waited, once that is answered) */
+	if (invite_prompt.ask_waiting && !invite_prompt.pending)
+	{
+		invite_prompt.ask_waiting = FALSE;
+		invite_prompt.asking = TRUE;
+		invite_prompt.password = FALSE;
+		invite_prompt.pending = TRUE;
+		invite_prompt.active = FALSE;
+	}
+	/* (another question waits its answer first) */
+	if (!invite_prompt.asking && platform_take_clipboard_invite(text, sizeof(text)))
 	{
 		if (invite_declined(text))
 			platform_log("Internet play: the invite on the clipboard was answered No before; not asked again");
@@ -389,7 +649,7 @@ void invite_prompt_update(
 	}
 	/* (a locked invite, from anywhere: its password asked for, once no
 clipboard question is waiting) */
-	if (!invite_prompt.pending && p2p_locked_invite_waiting())
+	if (!invite_prompt.pending && !invite_prompt.asking && p2p_locked_invite_waiting())
 	{
 		invite_prompt.pending = TRUE;
 		invite_prompt.password = TRUE;
@@ -414,7 +674,7 @@ clipboard question is waiting) */
 		{
 			while (input_get_key(&key))
 				;
-			platform_text_field(TRUE);
+			platform_text_field(TRUE, FALSE);
 		}
 	}
 }
@@ -472,8 +732,9 @@ void invite_prompt_render(
 		/* (over the game, below where a server's message shows) */
 		ui_overlay_rect(150, 60, 340, 26, 6, COLOR_BANNER);
 		ui_overlay_outline(150, 60, 340, 26, 6, 1.0f, COLOR_BANNER_EDGE);
-		ui_overlay_text(UI_FONT_REGULAR, 11.0f, 320, 67, UI_ALIGN_CENTER, COLOR_TEXT,
-			invite_prompt.password ? "Invite to a game with a password. Pause to type it." :
+		ui_overlay_text(UI_FONT_MENU_SMALL, 9.5f, 320, 67, UI_ALIGN_CENTER, COLOR_TEXT,
+			invite_prompt.asking ? "Pause to answer." :
+			invite_prompt.password ? "Invite needs a password. Pause to type it." :
 			"Invite on your clipboard. Pause to answer.");
 		return;
 	}
@@ -489,10 +750,11 @@ void invite_prompt_render(
 		ui_overlay_rect(-200, 0, 1040, 480, 0, XBOX_SHADE);
 		ui_overlay_gradient(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, DIALOG_HEIGHT, 0, XBOX_BOX_TOP, XBOX_BOX_BOTTOM);
 		ui_overlay_outline(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, DIALOG_HEIGHT, 0, 1.0f, XBOX_EDGE);
-		ui_overlay_text(UI_FONT_TITLE, 11.0f, DIALOG_X + 12, DIALOG_Y + 10, UI_ALIGN_LEFT, XBOX_TEXT, "INVITE");
+		ui_overlay_text(UI_FONT_TITLE, 11.0f, DIALOG_X + 12, DIALOG_Y + 10, UI_ALIGN_LEFT, XBOX_TEXT,
+			invite_prompt.asking ? invite_prompt.ask_title : "INVITE");
 		ui_overlay_rect(DIALOG_X + 12, DIALOG_Y + 30, DIALOG_WIDTH - 24, 1, 0, XBOX_EDGE);
 		ui_overlay_text(UI_FONT_MENU, 15.0f, center, DIALOG_Y + 52, UI_ALIGN_CENTER, XBOX_TEXT,
-			"Join the game from your clipboard?");
+			invite_prompt.asking ? invite_prompt.ask_question : "Join the game from your clipboard?");
 		dim = XBOX_TEXT_DIM;
 	}
 	else
@@ -500,11 +762,13 @@ void invite_prompt_render(
 		ui_overlay_rect(-200, 0, 1040, 480, 0, COLOR_SHADE);
 		ui_overlay_panel(DIALOG_X, DIALOG_Y, DIALOG_WIDTH, DIALOG_HEIGHT, TRUE);
 		ui_overlay_text_glow(UI_FONT_TITLE, 11.0f, DIALOG_X + 22, DIALOG_Y + 22, UI_ALIGN_LEFT, COLOR_TITLE, COLOR_TITLE,
-			"INVITE");
+			invite_prompt.asking ? invite_prompt.ask_title : "INVITE");
 		ui_overlay_text_glow(UI_FONT_MENU, 15.0f, center, DIALOG_Y + 56, UI_ALIGN_CENTER, COLOR_TEXT, COLOR_TEXT_GLOW,
-			"Join the game from your clipboard?");
+			invite_prompt.asking ? invite_prompt.ask_question : "Join the game from your clipboard?");
 	}
-	if (invite_prompt.known)
+	if (invite_prompt.asking)
+		ui_overlay_text(UI_FONT_MENU_SMALL, 10.0f, center, DIALOG_Y + 84, UI_ALIGN_CENTER, dim, invite_prompt.ask_detail);
+	else if (invite_prompt.known)
 	{
 		ui_overlay_text(UI_FONT_MENU_SMALL, 10.0f, center, DIALOG_Y + 84, UI_ALIGN_CENTER, dim, invite_prompt.name);
 		if (invite_prompt.map[0])
@@ -512,16 +776,60 @@ void invite_prompt_render(
 	}
 
 	/* B before A, as the Xbox's dialogs have them */
-	width = prompt_width(UI_BUTTON_B, "=NO") + PROMPT_GAP + prompt_width(UI_BUTTON_A, "=YES");
-	x = center - width / 2;
-	invite_prompt.no_x0 = x - 6;
-	x = prompt(UI_BUTTON_B, "=NO", x, PROMPT_Y, question_box);
-	invite_prompt.no_x1 = x + 6;
-	x += PROMPT_GAP;
-	invite_prompt.yes_x0 = x - 6;
-	x = prompt(UI_BUTTON_A, "=YES", x, PROMPT_Y, question_box);
+	{
+		char const *no = invite_prompt.asking && invite_prompt.ask_no[0] ? invite_prompt.ask_no : "=NO";
+		char const *yes = invite_prompt.asking && invite_prompt.ask_yes[0] ? invite_prompt.ask_yes : "=YES";
+
+		width = prompt_width(UI_BUTTON_B, no) + PROMPT_GAP + prompt_width(UI_BUTTON_A, yes);
+		x = center - width / 2;
+		invite_prompt.no_x0 = x - 6;
+		x = prompt(UI_BUTTON_B, no, x, PROMPT_Y, question_box);
+		invite_prompt.no_x1 = x + 6;
+		x += PROMPT_GAP;
+		invite_prompt.yes_x0 = x - 6;
+		x = prompt(UI_BUTTON_A, yes, x, PROMPT_Y, question_box);
+	}
 	invite_prompt.yes_x1 = x + 6;
 	ui_overlay_layer(0);
+}
+
+#else
+
+#include "cseries.h"
+
+/* (a build without the game browser has no overlay to ask on, and its host
+asks nothing (network_server_manager.c's mcc_would_drop): should anything
+ask, the answer is yes at once, and there is nothing to take back) */
+void invite_prompt_ask(
+	char const *title,
+	char const *question,
+	char const *detail,
+	void (*answer_function)(boolean yes))
+{
+	(void)title;
+	(void)question;
+	(void)detail;
+	if (answer_function)
+		answer_function(TRUE);
+}
+
+void invite_prompt_ask_words(
+	char const *title,
+	char const *question,
+	char const *detail,
+	char const *yes,
+	char const *no,
+	void (*answer_function)(boolean yes))
+{
+	(void)yes;
+	(void)no;
+	invite_prompt_ask(title, question, detail, answer_function);
+}
+
+void invite_prompt_ask_cancel(
+	void (*answer_function)(boolean yes))
+{
+	(void)answer_function;
 }
 
 #endif

@@ -15,6 +15,20 @@ header included in hcex build.
 
 /* ---------- constants */
 
+/* port: a view-space sprite in the world's transparent pass, projected at
+the weapon FOV. Bits 0-8 are the original rasterizer geometry flags. */
+enum
+{
+	_rasterizer_geometry_weapon_projection_bit = 9,
+	_rasterizer_geometry_first_person_legs_bit,
+	/* port: only a model shader's base map may use team pictures */
+	_rasterizer_geometry_red_flag_bit,
+	_rasterizer_geometry_blue_flag_bit,
+};
+
+/* port: these bits pass through render_model, whose other flags use bits 0-4 */
+#define RASTERIZER_FLAG_TEAM_MASK (FLAG(_rasterizer_geometry_red_flag_bit) | FLAG(_rasterizer_geometry_blue_flag_bit))
+
 enum
 {
 	MAXIMUM_WINDOWS = 4,
@@ -50,10 +64,19 @@ enum
 	builds' larger particle pool (halo_port_capacity.h): the frame's particle
 	systems, contrails, glows and lightning draw from it too, and a Halo PC
 	map's busy frame asked for more than four per particle (coldsnap: 22672
-	vertices for one batch with 30488 in use). Never fewer than the Xbox's */
-	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = 8 * HALO_PORT_MAXIMUM_PARTICLES > 12288 ?
+	vertices for one batch with 30488 in use). Never fewer than the Xbox's.
+	(OpenCE's #900: and the glow particles' sprites, four each, beside them,
+	since both pools share this buffer; one more, as a request that would
+	fill it exactly is refused by _rasterizer_dynamic_vertices_new) */
+#ifdef HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES
+	/* (the 64-bit builds' own number) */
+	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = HALO_PORT_MAXIMUM_DYNAMIC_UNLIT_VERTICES +
+		4 * HALO_PORT_MAXIMUM_GLOW_PARTICLES + 1,
+#else
+	RASTERIZER_MAXIMUM_DYNAMIC_UNLIT_VERTICES = (8 * HALO_PORT_MAXIMUM_PARTICLES > 12288 ?
 		8 * HALO_PORT_MAXIMUM_PARTICLES :
-		12288,
+		12288) + 4 * HALO_PORT_MAXIMUM_GLOW_PARTICLES + 1,
+#endif
 #else
 	/* (3 x the 4096 of the Xbox's 1024 particles: a busy 16-player match
 	spent 8192 on sprites, the frame's particles drawn in several passes) */
@@ -427,6 +450,8 @@ boolean rasterizer_initialize(void);
 void rasterizer_frame_begin(const struct rasterizer_frame_begin_parameters *parameters);
 void rasterizer_windows_begin(
 	void);
+/* port: (Halo 3 mode's depth-tested sky, render_window) the window's depth cleared again */
+void rasterizer_sky_depth_clear(void);
 void rasterizer_window_begin(
 	struct rasterizer_window_begin_parameters const *parameters);
 void rasterizer_window_end(
@@ -722,6 +747,24 @@ void rasterizer_dynamic_unlit_geometry_draw(
 void rasterizer_dynamic_lit_geometry_draw(
 	void const *vertices,
 	void const *parameters);
+/* port: (rasterizer_xbox_dynavobgeom.c, rasterizer_transparent_geometry.c:
+render_particles cuts a run of particles at the queue's depths) */
+real rasterizer_dynamic_unlit_geometry_z_sort(
+	struct shader const *shader,
+	real_point3d const *centroid);
+long rasterizer_transparent_geometry_sort_depths(
+	real *depths,
+	long maximum_depth_count);
+long rasterizer_transparent_geometry_free_group_count(
+	void);
+long rasterizer_dynamic_vertex_buffer_free_count(
+	void);
+void rasterizer_transparent_geometry_group_set_secondary_map_radius(
+	struct transparent_geometry_group const *group,
+	real radius);
+real rasterizer_transparent_geometry_group_secondary_map_radius(
+	struct transparent_geometry_group const *group,
+	real shader_radius);
 void rasterizer_psuedo_dynamic_screen_quad_draw(
 	struct rasterizer_dynamic_screen_geometry_parameters *parameters,
 	struct dynamic_screen_vertex *vertices);
@@ -929,11 +972,34 @@ boolean rasterizer_text_ink_span(
 	wchar_t const *string,
 	real *x0,
 	real *x1);
+/* port: visible ink metrics and a scoped fractional offset for aligned adornments. */
+void rasterizer_unicode_string_ink_bounds(rectangle2d const *bounds,
+    wchar_t const *text, real_rectangle2d *ink);
+/* port: Windows chat's system-font glyphs share the regular text atlas */
+#ifdef HALO_WINDOWS
+struct rasterizer_chat_character
+{
+	word code;
+	short x;
+};
+short rasterizer_chat_character_width(long font_index, word character);
+void rasterizer_draw_chat_characters(long font_index, rectangle2d const *bounds,
+	struct rasterizer_chat_character const *characters, short count, real_argb_color const *color);
+#endif
+void rasterizer_draw_unicode_string_offset(rectangle2d const *bounds,
+    wchar_t const *text, real offset_x, real offset_y);
+/* port: scoped local text scaling for compact keyboard keycaps. */
+void rasterizer_draw_unicode_string_scaled_offset(rectangle2d const *bounds,
+    wchar_t const *text, real scale, real offset_x, real offset_y);
 /* port: text drawn scale times larger about a point, until set back to 1 */
 void rasterizer_text_set_scale(
 	real scale,
 	real origin_x,
 	real origin_y);
+/* port: the text drawn next is the console's, in its own high-res font
+while the high-res text is on (TRUE until set back to FALSE) */
+void rasterizer_text_set_console_font(
+	boolean console);
 void rasterizer_text_cache_flush(
 	void);
 void rasterizer_text_cache_dispose(
@@ -951,5 +1017,16 @@ extern struct rasterizer_window_begin_parameters global_window_parameters;
 extern struct rasterizer_frame_statistics_globals rasterizer_frame_statistics;
 
 /* ---------- public code */
+
+#ifdef HALO_CONSOLE_ANAMORPHIC_SCREEN
+/* port: the interface drawn in a 16:9 television's units over the console's
+640 pixels (rasterizer_xbox.c); centered for the menus' 640 columns */
+void rasterizer_interface_begin(
+	boolean centered);
+void rasterizer_interface_end(
+	void);
+real rasterizer_interface_offset_x(
+	void);
+#endif
 
 #endif // __RASTERIZER_H

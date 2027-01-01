@@ -25,6 +25,18 @@ int p2p_hand_off_invite(void);
 /* joins the game an invite link or code leads to; text may hold other
 words around it. Returns nonzero if it held an invite */
 int p2p_join_invite(const char *text);
+/* p2p_join_invite for the invite of a public game without a password (a
+listing's), which a player in it shares on Discord too (discord.show_join) */
+int p2p_join_listed_invite(const char *text);
+/* an invite link opened from outside the game (a link clicked while it was
+closed or running, Discord's Join): joined from the main menu through Online
+Games once the menus are up, in a game as p2p_join_invite (p2p.c) */
+void p2p_link_opened(const char *text, int public);
+#ifdef HALO_GAME_BROWSER
+/* the link p2p_link_opened holds for the menus, taken (invite_prompt.c):
+nonzero if there was one; public as p2p_join_listed_invite's */
+int p2p_take_link_join(char *text, int size, int *public);
+#endif
 #ifdef HALO_GAME_BROWSER
 /* the invite of the game this machine hosts on the internet (its 44 digits,
 without halo://join/); 0 when it hosts none (browser.c) */
@@ -37,6 +49,16 @@ int p2p_hosting_listable_invite(char *text, int size);
 public now, so going private or setting a password makes a new one; one
 that is no longer public is replaced at once */
 void p2p_hosting_invite_announced(const char *invite);
+/* a new invite for the game hosted, at once (a matchmaking server's, for
+each match: port/common/server/host/server_matchmaking.c); the last one joins no more */
+void p2p_new_invite(void);
+/* whether the game this machine hosts has a password (Server Setup's
+PASSWORD: p2p_set_hosting_password): its host then takes joins from the
+internet only through the locked invite (network_server_manager.c) */
+int p2p_hosting_has_password(void);
+/* whether a game this machine hosts may be joined from the internet
+(p2p_set_hosting_allowed): not one hosted for the LAN alone */
+int p2p_hosting_internet(void);
 #ifdef HALO_GAME_BROWSER
 unsigned long p2p_peer_public_address(unsigned long game_address);
 unsigned long p2p_public_address_number(void);
@@ -56,6 +78,10 @@ enum
 	P2P_JOIN_NO_CONNECTION = 2,
 };
 int p2p_join_failure(void);
+/* hosting: how many players' joins failed since it was last asked (the
+host answered, and the tunnel never got through: a strict NAT on either
+side), and none until the next */
+int p2p_take_failed_joins(void);
 
 /* this machine's identifier, which its XNADDR carries (6 bytes) */
 const unsigned char *p2p_identifier(void);
@@ -72,6 +98,12 @@ int p2p_peer_address(const unsigned char *identifier, unsigned long *address);
 is open, and network.ping_games), the hosts asked about may be probed; never
 when internet play is off */
 void p2p_probe_browse(int on);
+/* Delta's doorbell (browser.c; docs/delta/link.md, "The doorbell"): listened
+for over the signalling connections to our brokers, NULL or "" for none
+(0 while internet play is off: nothing taken); and the rings heard since
+the last call */
+int p2p_doorbell(const char *doorbell);
+int p2p_doorbell_rings(void);
 /* the round trip in milliseconds to the host of an invite (its code: the
 host's key hash and token in hexadecimal), as a probe measured it; -1 if
 none has. wanted: probe it (only a host that answers pings, as the list
@@ -91,6 +123,12 @@ int p2p_outgoing(int stream, int socket, unsigned long *address, unsigned short 
 /* a source the game received from, accepted from or is connected to: if
 it is one standing in for a peer, the peer's address */
 int p2p_incoming(int stream, unsigned long *address, unsigned short *port);
+/* whether a source the game received from or accepted from, as the system
+gave it (before p2p_incoming), is a peer's address, or one that was a
+peer's. A peer's traffic reaches the game only from the local addresses
+standing in for it, never from its address itself, so such a source is
+not the peer: the game drops what came from it */
+int p2p_spoofed_source(unsigned long address);
 /* the local addresses standing in for this port (a broadcast's) on every
 peer; returns their count */
 int p2p_broadcast_targets(unsigned short port, unsigned long *addresses, unsigned short *ports, int maximum_count);
@@ -125,6 +163,30 @@ when internet play is off. check_network starts the STUN servers' look,
 which hosting does anyway, so the status is known before the game starts */
 int p2p_hosting_status(char *text, int size);
 void p2p_check_network(void);
+/* the same facts as fields, for the dedicated server's status (sv_status,
+its control panel): 0 when internet play is off (reach zeroed) */
+enum
+{
+	P2P_UPNP_NOT_ASKED,
+	P2P_UPNP_FORWARDED,
+	P2P_UPNP_NO_ROUTER,
+	P2P_UPNP_REFUSED,
+};
+struct p2p_reach
+{
+	/* the tunnel's UDP port, and whether it stays from run to run */
+	unsigned short port;
+	int port_fixed;
+	/* P2P_UPNP_*, and whether network.allow_upnp lets it ask */
+	int upnp;
+	int upnp_allowed;
+	/* the STUN servers that answered, whether two of them saw different
+	ports (a strict NAT), and whether the look is over */
+	int stun_answers;
+	int strict;
+	int settled;
+};
+int p2p_hosting_reach(struct p2p_reach *reach);
 
 /* text for the clipboard (a new invite link), once; NULL if none. Called
 from the main thread, which copies it only with network.copy_to_clipboard */
@@ -137,6 +199,20 @@ void p2p_set_hosting_allowed(int allowed);
 /* the invite link of the game this machine hosts (empty, 0: none, or LAN
 only) */
 int p2p_invite_link(char *link, int size);
+/* the site's join page, before an invite's digits: the link a copied invite
+is (p2p_invite_share_link), which opens halo://join/<digits> in the game */
+#define P2P_INVITE_PAGE "https://chupathingy.org/join/"
+/* the hosts (and the hosts under them) whose /join/<digits> pages are read
+as invites, as halo://join/ links are */
+#define P2P_INVITE_PAGE_HOSTS "chupathingy.org", "halo.milenko.org"
+/* where an invite's digits start in text: after its halo://join/, or after a
+join page's https://chupathingy.org/join/; NULL if text has neither */
+const char *p2p_invite_link_digits(const char *text);
+/* the link to share for an invite (a copy for the clipboard): a
+halo://join/ link as its join page (P2P_INVITE_PAGE), which Discord and
+chat programs make a link of, anything else as it is. 1, or 0 if it does
+not fit */
+int p2p_invite_share_link(const char *invite, char *link, int size);
 /* an invite (a link or a code, or any text holding one) as the log shows
 it: its first digits only, since players post their logs and an invite lets
 anyone join; the dedicated server's log, its operator's, has it whole */
@@ -156,9 +232,13 @@ reached only by its invite. Going private makes a new invite, if the old one
 was listed */
 void p2p_set_hosting_public(int public);
 /* whether the game this machine hosts is listed in everyone's server
-browser (PUBLIC, and network.public_lobby): the text chat is off in one a
-player hosts (a dedicated server's follows network.text_chat) */
+browser (PUBLIC, and network.public_lobby) */
 int p2p_hosting_listed(void);
+/* the network version a host advertises (its game's advertisement, its
+server browser listing): network.advertise_version's when this build plays
+with it, else HALO_PORT_NETWORK_VERSION_ADVERTISED; in a game on an MCC map
+(mcc) one an MCC game plays with (halo_port_limits.h) */
+unsigned int network_version_advertised(int mcc);
 /* the password of the game hosted for the internet (Server Setup's
 PASSWORD; NULL or empty: none): its listing lets only those who know it
 join from the server browser, and its invite link is a locked one, which
@@ -180,7 +260,22 @@ void p2p_set_hosting_dedicated(int dedicated);
 one as it was): the game's server calls it as they change (calling it with
 the same again costs little) */
 void p2p_set_game_listing(const char *name, const char *map, const char *gametype, int engine_type, int kind,
-	int open, int in_progress, int has_teams);
+	int open, int in_progress, int has_teams, unsigned int version);
+/* the map's format in a listing (OpenCE's network version 46: its stamp's
+fourth byte), by its family: not said, an Xbox map, a Custom Edition map,
+an MCC map */
+enum
+{
+	P2P_MAP_UNKNOWN = 0,
+	P2P_MAP_XBOX = 1,
+	P2P_MAP_CE = 2,
+	P2P_MAP_MCC = 3
+};
+/* the hosted game's bots among the players p2p_set_game_player_counts says
+(-1: not known) and its map's format (P2P_MAP_*): its listing then counts
+people and bots apart, as OpenCE's browsers of 46 show them, when they fit
+(p2p_listing_population_fits). The game's server calls it as they change */
+void p2p_set_game_population(int bot_count, int map_format);
 /* the server browser: while on, the public games are gathered (asked for
 when turned on, and by p2p_lobby_refresh) */
 void p2p_lobby_browse(int on);
@@ -205,7 +300,13 @@ enum
 	shown from one of them: player_link.c) */
 	P2P_LISTING_MAXIMUM_MASTERS = 4,
 	P2P_LISTING_MASTER_KEY_ID_SIZE = 8,
+	/* the most players a listing that counts bots apart may say (OpenCE's
+	browsers of 46 turn away one with more) */
+	P2P_LISTING_MAXIMUM_PLAYERS = 128,
 };
+/* whether people and bots may be listed apart: both said, and together no
+more than the most players, which is 1 to P2P_LISTING_MAXIMUM_PLAYERS */
+int p2p_listing_population_fits(int people, int bots, int maximum);
 
 struct p2p_listing
 {
@@ -214,6 +315,10 @@ struct p2p_listing
 	/* the host's (its XNADDR's abEnet once reached) */
 	unsigned char identifier[6];
 	char name[P2P_LISTING_NAME_SIZE + 1];
+	/* the name as the host sent it (UTF-8; control bytes as spaces), for
+	the blocked-names check: name is printable ASCII for the menus' font,
+	where a letter outside ASCII is '?', which the check can't see past */
+	char name_utf8[P2P_LISTING_NAME_SIZE + 1];
 	char map[P2P_LISTING_MAP_SIZE + 1];
 	char gametype[P2P_LISTING_GAMETYPE_SIZE + 1];
 	unsigned char player_count, maximum_player_count, engine_type;
@@ -231,6 +336,9 @@ struct p2p_listing
 	unsigned char failed;
 	/* milliseconds, -1 if not known */
 	short ping;
+	/* its host is being probed for the ping now (a ping known stays), and
+	whether Refresh asked for it (until that probe ends) */
+	unsigned char probing, refreshing;
 	/* it has a password: its invite is sealed with it (p2p_listing_unlock) */
 	unsigned char locked;
 	unsigned char key_hash[P2P_LISTING_KEY_HASH_SIZE];
@@ -250,6 +358,16 @@ struct p2p_listing
 	char region[P2P_LISTING_REGION_SIZE + 1];
 	/* the network version its host plays (another's cannot be joined) */
 	unsigned short network_version;
+	/* the stamp's bots (OpenCE's version 46): player_count is then the
+	people alone; -1 when the listing does not say (player_count is
+	everyone) */
+	short bot_count;
+	/* the map's format (P2P_MAP_*), from the same stamp */
+	unsigned char map_format;
+	/* the title its host says in the same stamp (titles.h: 2 or 3), 0 when
+	it says none (a Halo 1 game, or the Shadowrun prototype's by its
+	engine) */
+	unsigned char title;
 	/* an OpenCE dedicated server's game, by its flags (OpenCE's 32 without
 	ChupathingyCE's 128: delta_compat_opence_server_listing): only a label in
 	the lists */
@@ -265,14 +383,8 @@ invite), remembering its host: nonzero if it held an invite */
 int p2p_join_listing(const struct p2p_listing *listing);
 /* whether this machine is in the public game it joined from the server
 browser: the tunnel still reaches its host, and no other invite was joined
-since. Such a game has no text chat, whatever its host says
-(port/linux/game/network_chat.c), unless it is a dedicated server's: */
+since */
 int p2p_joined_listed_host(void);
-/* whether the public game joined (p2p_joined_listed_host) is a dedicated
-server's that a master server lists: an approved operator's, whose chat
-follows its network.text_chat (a listing's own dedicated flag, which any
-host may set, is not enough) */
-int p2p_joined_listed_dedicated(void);
 /* the key ids of the masters that listed the game being joined, if it was
 joined from the server browser (master_key_ids): how many, 0 if not known (an
 invite's, a LAN's) */
@@ -290,6 +402,10 @@ way) are one game, kept at its newest version, and of copies of that, the
 last heard (heard_times: p2p_now's); two hosts' games of one version stay
 apart. The game list's rule too (its one_per_version_set) */
 int p2p_listing_older_copy(const struct p2p_listing *games, const unsigned long *heard_times, int count, int index);
+/* the games the server browser shows, in its order (its sort, after its
+tab and Filters): their hosts are probed in that order, those not shown
+last */
+void p2p_lobby_shown(const struct p2p_listing *games, int count);
 /* the master servers' (port/linux/src/master_list.c, server_master.c): a
 fresh signed listing of the game this machine hosts for the internet, as
 the brokers get it (0 if it hosts none, or none public); a master's entry's
@@ -347,11 +463,11 @@ enum
 };
 /* network.browser_sort's orders (a column title's), each in its own first
 direction: dedicated servers first, then the most players, then by name
-(servers); the most players; by name, map or type (A to Z); those with a
-password first */
+(dedicated); the most players (players, the default); by name, map or type
+(A to Z); those with a password first */
 enum
 {
-	P2P_LOBBY_SORT_SERVERS,
+	P2P_LOBBY_SORT_DEDICATED,
 	P2P_LOBBY_SORT_PLAYERS,
 	P2P_LOBBY_SORT_NAME,
 	P2P_LOBBY_SORT_MAP,
@@ -378,7 +494,9 @@ int p2p_lobby_filter(struct p2p_listing *games, int count, const struct p2p_lobb
 network version last; equal ones keep their order */
 void p2p_lobby_sort(struct p2p_listing *games, int count, int order, int reverse);
 /* network.browser_sort's text: an order's name, "-" before it reversed
-("-players"); an unknown one is servers' */
+("-players"); an unknown one is players', and so is "servers" (the name
+dedicated's order had while it was the default, which every config.toml
+was written with) */
 int p2p_lobby_sort_parse(const char *text, int *reverse);
 void p2p_lobby_sort_text(int order, int reverse, char *text, int size);
 
@@ -437,8 +555,16 @@ void p2p_hardware_id_sanitize(char *destination, int size, const char *source);
 
 /* the real address (network byte order) of the internet play peer of this
 virtual address (network byte order): where its packets come from; 0 if
-it is no peer's */
+it is no peer's. A peer reached over IPv6 has a stand-in in 240.0.0.0/4
+(reserved, no machine's) from its /64, the same for every address in it */
 unsigned long p2p_peer_endpoint_address(unsigned long virtual_address);
+/* the same as text, whole (an IPv4 address, or an IPv6 peer's /64:
+"2001:db8:1:2::/64"), for the host's own files; nonzero if it is a peer's */
+int p2p_peer_endpoint_text(unsigned long virtual_address, char *text, int size);
+/* an IPv6 address or /64 as a person may write it in the host's files
+(length bytes of text: "2001:DB8:B:0::/64", "2001:db8:b::1"), as
+p2p_peer_endpoint_text writes its /64, into normal; 0 if it is none */
+int p2p_address_text_normal(const char *text, int length, char *normal, int size);
 
 /* ---- map sharing between the players of a game (port/linux/game/map_share.c)
 
