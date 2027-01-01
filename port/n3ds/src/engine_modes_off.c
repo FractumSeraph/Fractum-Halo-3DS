@@ -822,3 +822,19 @@ IS(h2_cache_reference, -1)
 IS(h2_cache_tag_find, -1)
 ZERO(halo2_mode_movie_path)
 int halo2_checkpoint_to_profile(int begin) { (void)begin; return 0; }
+
+/* h2_lighting: the lightmaps' light on objects is the console's own (the 3DS draws levels with its own code) */
+NOTHING(h2_lighting_baked_object_placed)
+NOTHING(h2_lighting_object_lightmap_color)
+SAME(h2_light_flare_color, b)
+ZERO(h2_lens_flare_not_first_person)
+unsigned char h2_lighting_overbright(void) { return 0; }
+
+/* h2_range: the fork's weapon test range */
+NOTHING(h2_range_command)
+NOTHING(h2_range_damage)
+NOTHING(h2_range_projectile_new)
+NOTHING(h2_range_shot)
+NOTHING(h2_range_update)
+REAL(h2_range_trigger_override, -1.0f)
+unsigned long h2_range_control_flags(float *forward) { *forward = 0.0f; return 0; }

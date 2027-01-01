@@ -27,7 +27,7 @@ enum
 	/* port: (Halo 2 and Halo 3 modes) a Halo 3 level's own surfaces pass 0x20000 - Longshore's clusters hold
 	135892 before any instance, about 361000 with them -: three times the room in a build with the modes
 	(HALO_PORT_MAXIMUM_SURFACES_PER_STRUCTURE_HELD) */
-#ifdef HALO_HALO2
+#if defined(HALO_HALO2) && !defined(HALO_N3DS) /* (Halo 3's levels: none on the 3DS) */
 	MAXIMUM_SURFACES_PER_STRUCTURE = HALO_PORT_H3_SURFACES_PER_STRUCTURE,
 #else
 	MAXIMUM_SURFACES_PER_STRUCTURE = 0x20000,

@@ -1171,6 +1171,7 @@ static void h3_tag_map_digest_palette(
 /* (Halo 3) the parts its digest takes beside Halo 2's: the placed objects
 (scenery, vehicles, equipment, weapons, machines), the weapons the level
 hands out by their numbers, and the globals' player movement and grenades */
+#ifndef HALO_N3DS
 static void h3_tag_map_digest_more(
 	struct content_sha256 *context,
 	struct scenario const *scenario)
@@ -1240,6 +1241,7 @@ static void h3_tag_map_digest_more(
 	}
 	h2_tag_map_digest_part(context);
 }
+#endif
 
 /* (HALO_H2_TAG_MAP_DUMP, Halo 3) the placements and each weapon's own
 digest, for a test's comparison of two sets' levels */
@@ -1460,8 +1462,10 @@ unsigned long h2_tag_map_digest(void)
 	h2_tag_map_digest_part(&context);
 	/* (Halo 3: its own parts too. Halo 2's digest stays as it was, so an
 	Xbox and an MCC copy of another build still agree) */
+#ifndef HALO_N3DS
 	if (halo2_mode_game() == 3)
 		h3_tag_map_digest_more(&context, scenario);
+#endif
 	content_sha256_end(&context, digest);
 	h2_tag_map.digest = ((unsigned long)digest[0] << 16 | (unsigned long)digest[1] << 8 | digest[2]) & 0xFFFFFF;
 	if (!h2_tag_map.digest)

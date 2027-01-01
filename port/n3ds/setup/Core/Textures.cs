@@ -99,7 +99,7 @@ public static class Textures
     {
         using(var input=File.OpenRead(map)) {
             byte[] header=Read(input,0,2048);
-            Data.Require(Data.U32(header,0)==0x68656164&&Data.U32(header,4)==5&&Data.U32(header,20)>=36&&Data.U32(header,20)<=0x1a00000,"Invalid expanded Xbox map header.");
+            Data.Require(Data.U32(header,0)==0x68656164&&Data.U32(header,4)==5&&Data.U32(header,20)>=36&&Data.U32(header,20)<=0x2200000,"Invalid expanded Xbox map header.");
             byte[] tags=Read(input,Data.U32(header,16),checked((int)Data.U32(header,20)));
             int count=checked((int)Data.U32(tags,12));Data.Require(count>0&&count<=65535,"Invalid tag directory.");
             int directory=Pointer(tags,Data.U32(tags,0),checked(count*32));

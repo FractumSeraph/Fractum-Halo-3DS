@@ -3934,18 +3934,6 @@
       ]
     },
     {
-      "source": "port/linux/game/halo2/h2_range.c",
-      "compiler": "clang",
-      "defines": [
-        "HALO_LINUX_PLATFORM_LAYER=1",
-        "HALO2_UNIT=1"
-      ],
-      "halo2": true,
-      "include_dirs": [
-        "port/n3ds/include/halo2"
-      ]
-    },
-    {
       "source": "port/linux/game/halo2/h2_projectiles.c",
       "compiler": "clang",
       "defines": [
@@ -4115,18 +4103,6 @@
     },
     {
       "source": "port/linux/game/halo2/h2_object_sleep.c",
-      "compiler": "clang",
-      "defines": [
-        "HALO_LINUX_PLATFORM_LAYER=1",
-        "HALO2_UNIT=1"
-      ],
-      "halo2": true,
-      "include_dirs": [
-        "port/n3ds/include/halo2"
-      ]
-    },
-    {
-      "source": "port/linux/game/halo2/h2_lighting.c",
       "compiler": "clang",
       "defines": [
         "HALO_LINUX_PLATFORM_LAYER=1",
