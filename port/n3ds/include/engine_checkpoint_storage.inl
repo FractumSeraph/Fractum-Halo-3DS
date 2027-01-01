@@ -5,6 +5,8 @@
 #include "crc.h"
 #include "interface/player_ui.h"
 #include "engine_files.h"
+#include "engine_state_size.h"
+#include "halo_port_limits.h"
 #include "engine_checkpoint.h"
 #include "engine_threads.h"
 #include "engine_cache.h"
@@ -20,7 +22,8 @@ extern byte __start__[],__end__[],__exidx_start[];
 #ifndef HALO_N3DS_CHECKPOINT_BUILD
 #define HALO_N3DS_CHECKPOINT_BUILD 0u
 #endif
-enum { STORAGE_MAGIC=0x53503348, STORAGE_VERSION=3, STORAGE_LIMIT=0x345000, MAX_POINTERS=16384 };
+enum { STORAGE_MAGIC=0x53503348, STORAGE_VERSION=3, STORAGE_LIMIT=N3DS_GAME_STATE_BYTES, MAX_POINTERS=16384 };
+_Static_assert(STORAGE_LIMIT==HALO_PORT_GAME_STATE_SIZE,"engine_state_size.h: the engine's game state");
 struct checkpoint_header {
     unsigned int magic,version,header_bytes,payload_bytes;
     unsigned int engine_header_bytes,checksum_offset,pointer_count,payload_crc;

@@ -255,7 +255,7 @@ compare the two (ce_map_loaded_*): not on the original Xbox, whose processor
 has no SHA instructions, so the hashes would add seconds to each check and
 each load. Its maps are still checked as they are opened, and nothing
 there reads a hash */
-#ifdef HALO_XBOX_CONSOLE
+#if defined(HALO_N3DS) || defined(HALO_XBOX_CONSOLE) /* port: (the 3DS) nor there: about 11 seconds a map in software */
 #define CE_MAP_HASHED 0
 #else
 #define CE_MAP_HASHED 1

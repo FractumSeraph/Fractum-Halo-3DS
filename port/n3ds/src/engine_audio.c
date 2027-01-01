@@ -60,7 +60,11 @@ static boolean initialize(struct sound_preferences *p)
     }
     assert(v==24);
     memset(voice,0,sizeof(voice));queued_count=0;live=n3ds_audio_initialize(24);
-    return live;
+    /* port: with no DSP firmware on the SD card the game plays without sound:
+     * each voice is then always idle. (Refused here, the sound manager's arrays
+     * stayed unusable, and the first map's load stopped the game.) */
+    if(!live) n3ds_log("AUDIO: no sound this run");
+    return TRUE;
 }
 static void properties_apply(short i)
 {
@@ -88,6 +92,7 @@ static void location(short i,boolean spatial,const struct sound_location *p,real
 static void queue(short i,struct sound_permutation *p)
 {
     assert(i>=0 && i<24 && p && p->unknown1);
+    if(!live) return; /* (no DSP firmware: the voice stays idle) */
     /* Do not refresh mid-manager transaction: queued/playing transitions are
      * observed together at scene begin, before its own state polling. */
     struct native_voice *v=voice+i;

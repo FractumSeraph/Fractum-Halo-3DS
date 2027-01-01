@@ -18,6 +18,17 @@ void display_assert(char *information, char *file, long line, boolean fatal)
     char text[512];
     snprintf(text, sizeof(text), "%s: %s:%ld: %s", fatal ? "FATAL" : "WARNING", file, line, information ? information : "halt");
     n3ds_log(text);
+    /* port: where it was called from, for the kept ELF (arm-none-eabi-addr2line) */
+    if(fatal) {
+        /* (and the code addresses on the stack above it: the callers', among old ones) */
+        extern char __start__[],__exidx_start[];
+        const unsigned long *stack=__builtin_frame_address(0);
+        int n=snprintf(text,sizeof(text),"STOPPED AT: %p",__builtin_return_address(0));
+        for(int i=0,shown=0;i<192 && shown<24 && n<(int)sizeof(text)-12;++i)
+            if(stack[i]>=(unsigned long)__start__ && stack[i]<(unsigned long)__exidx_start && !(stack[i]&3))
+                {n+=snprintf(text+n,sizeof(text)-n," %lx",stack[i]);++shown;}
+        n3ds_log(text);
+    }
     /* port: (the stop said on the screen before the game leaves: system_exit) */
     if(fatal) snprintf(fatal_text,sizeof(fatal_text),"%s:%ld:\n%s",file,line,information?information:"halt");
 }

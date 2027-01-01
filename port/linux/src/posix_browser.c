@@ -1523,7 +1523,8 @@ folder's files readable to adb (share_entry), and the storage's file system
 may show other owners and modes than those the file was made with. There a
 plain file is enough; it was refused from the second run on, so Link
 Profile and the game list's reports never had a key */
-#ifdef __ANDROID__
+/* (nor does the 3DS's SD card keep owners and modes: every file there is anyone's) */
+#if defined(__ANDROID__) || defined(HALO_N3DS)
 #define PRIVATE_KEY_PRIVATE(status) 1
 #else
 #define PRIVATE_KEY_PRIVATE(status) ((status).st_uid == getuid() && !((status).st_mode & 077))
@@ -1544,7 +1545,7 @@ static int private_key(const char *path, unsigned char *key, int size, const cha
 		if (descriptor >= 0)
 		{
 			ok = fstat(descriptor, &status) == 0 && S_ISREG(status.st_mode);
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(HALO_N3DS)
 			/* (the user's own key file that others can read, as a copy or an
 			unpacked backup leaves it: made private again, never refused. A
 			refused key made players delete it for a new one, losing the

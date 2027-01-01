@@ -786,6 +786,14 @@ void *game_state_malloc(
 
 	match_assert("c:\\halo\\SOURCE\\saved games\\game_state.c", 153, !(size&3));
 	match_assert("c:\\halo\\SOURCE\\saved games\\game_state.c", 156, !game_state_globals.locked);
+#ifdef HALO_N3DS
+	/* port: what does not fit the 3DS's game state, before the assertion stops the game */
+	if (game_state_globals.cpu_allocation_size+size>GAME_STATE_CPU_SIZE)
+	{
+		platform_log("game state full: %s (%s) of %ld bytes, %ld of %ld used", name ? name : "", type ? type : "", size,
+			(long)game_state_globals.cpu_allocation_size, (long)GAME_STATE_CPU_SIZE);
+	}
+#endif
 #ifdef HALO_XBOX_CONSOLE
 	/* port: what did not fit the console's game state, to the debug output */
 	if (game_state_globals.cpu_allocation_size+size>GAME_STATE_CPU_SIZE)

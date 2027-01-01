@@ -685,6 +685,10 @@ static void render_nonplayer_frame(
 	return;
 }
 
+#ifdef HALO_N3DS
+void n3ds_menu_draw_screen(void);
+#endif
+
 void render_frame_pregame(
 	struct render_window const *window,
 	struct bitmap_data *bitmap)
@@ -709,6 +713,11 @@ void render_frame_pregame(
 	rasterizer_parameters.rasterizer_target = 0;
 	rasterizer_window_begin(&rasterizer_parameters);
 
+#ifdef HALO_N3DS
+	/* port: (the 3DS) the menus in their 640x480, scaled to its screen, as
+	in the frames of a game (Halo3DS's engine_hud.c) */
+	n3ds_menu_draw_screen();
+#else
 	{
 		rectangle2d bounds;
 
@@ -720,6 +729,7 @@ void render_frame_pregame(
 		render_ui_widgets(0, &bounds);
 		render_interface_end(TRUE);
 	}
+#endif
 	bink_playback_render();
 
 	{

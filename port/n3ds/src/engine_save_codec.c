@@ -4,9 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include "../include/engine_state_size.h"
 #define LZ4_HEAPMODE 1
 #include "../vendor/lz4/lz4.c"
-enum { SAVE_BLOCK=32768, SAVE_LIMIT=0x345000, SAVE_BLOCKS=(SAVE_LIMIT+SAVE_BLOCK-1)/SAVE_BLOCK };
+enum { SAVE_BLOCK=32768, SAVE_LIMIT=N3DS_GAME_STATE_BYTES, SAVE_BLOCKS=(SAVE_LIMIT+SAVE_BLOCK-1)/SAVE_BLOCK };
 struct save_snapshot { unsigned int refs,bytes,packed,checksum;unsigned int offsets[SAVE_BLOCKS+1];unsigned char *data; };
 unsigned int n3ds_save_memory_crc(const void *,unsigned int,const void *,unsigned int);
 static unsigned int snapshot_checksum(const struct save_snapshot *s)

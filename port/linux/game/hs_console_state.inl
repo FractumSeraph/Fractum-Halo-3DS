@@ -3,6 +3,48 @@
  * stays in its owning cache; the snapshot restores its allocator and handles. */
 #include "hs_console_state.h"
 
+#ifdef HALO_N3DS
+/* (the 3DS has no console to type a command in: the few the game compiles
+ * itself take their text from here, in turn, and their nodes from the map's
+ * own spare ones. Nothing of it is saved with a checkpoint: the copy of a
+ * map's syntax below is 918 KB of game state, made again at each one) */
+static char hs_console_n3ds_sources[8][1024];
+static unsigned hs_console_n3ds_next;
+
+void hs_console_state_initialize(void)
+{
+}
+
+void hs_console_state_reset(void)
+{
+}
+
+char *hs_console_source_acquire(long size)
+{
+    if (size < 0 || size >= (long)sizeof(hs_console_n3ds_sources[0]))
+        return NULL;
+    return memset(hs_console_n3ds_sources[hs_console_n3ds_next++ % 8], 0, sizeof(hs_console_n3ds_sources[0]));
+}
+
+void hs_console_source_finish(char *source, long expression)
+{
+}
+
+boolean hs_console_state_capture(void)
+{
+    return TRUE;
+}
+
+boolean hs_console_state_validate(void const *image, void const *base, unsigned long bytes)
+{
+    return TRUE;
+}
+
+void hs_console_state_restore(void)
+{
+}
+#else
+
 #define HS_CONSOLE_SOURCE_BYTES 1024
 #define HS_CONSOLE_SOURCE_COUNT 256
 /* The existing signed syntax handle admits at most 32767 slots (MCC).
@@ -396,3 +438,4 @@ void hs_console_state_restore(void)
     hs_syntax_data->data = xbox_address(data);
     memcpy(data, hs_console_state->nodes, hs_syntax_data->maximum_count * sizeof(struct hs_syntax_node));
 }
+#endif /* HALO_N3DS */

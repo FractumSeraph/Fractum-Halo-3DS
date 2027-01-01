@@ -1,6 +1,7 @@
 #include "engine_checkpoint.h"
 /* Original main-menu widgets and lifecycle on the native renderer. */
 #include "cseries.h"
+#include "engine_state_size.h"
 #include "engine_diagnostics.h"
 #include "sound/sound_manager.h"
 #include "cache/sound_cache.h"
@@ -365,10 +366,10 @@ int halo_engine_boot(void)
             unsigned long long generation;struct game_state_header *live=n3ds_game_state_identity(&generation),header;
             boolean corrupted=FALSE;
             CHECK(unit!=NONE && live && !main_menu_is_active());
-            game_state_write_to_persistent_storage(live,&live->checksum,sizeof(*live),0x345000);
-            CHECK(game_state_read_header_from_persistent_storage(&header,&header.checksum,sizeof(header),0x345000,&corrupted));
+            game_state_write_to_persistent_storage(live,&live->checksum,sizeof(*live),N3DS_GAME_STATE_BYTES);
+            CHECK(game_state_read_header_from_persistent_storage(&header,&header.checksum,sizeof(header),N3DS_GAME_STATE_BYTES,&corrupted));
             CHECK(!corrupted && !header.checksum && !memcmp(&header,live,offsetof(struct game_state_header,checksum)));
-            game_state_read_from_persistent_storage(live,0x345000);
+            game_state_read_from_persistent_storage(live,N3DS_GAME_STATE_BYTES);
             n3ds_log("PASS: allocation-free full Campaign snapshot validates and restores through original reader");
         }
         #endif

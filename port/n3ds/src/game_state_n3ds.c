@@ -2,6 +2,7 @@
 #include "game_state.h"
 #include "crc.h"
 #include "engine_checkpoint.h"
+#include "engine_state_size.h"
 
 void n3ds_log(const char *message);
 void *n3ds_state_allocate(unsigned int bytes);
@@ -35,7 +36,7 @@ void *game_state_allocate_buffer(unsigned long xbox_address, unsigned long cpu_s
      * game-state allocator already computes its pointers relative to this base. */
     assert(!state.arena && xbox_address && cpu_size && gpu_size);
     assert(!(cpu_size & 4095) && !(gpu_size & 4095));
-    assert(cpu_size <= 4*1024*1024 && gpu_size <= 4*1024*1024 - cpu_size);
+    assert(cpu_size + gpu_size == N3DS_GAME_STATE_BYTES);
     state.bytes = cpu_size + gpu_size;
     state.arena = n3ds_state_allocate(state.bytes);
     assert(state.arena);

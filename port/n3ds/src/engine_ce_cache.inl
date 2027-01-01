@@ -202,9 +202,9 @@ boolean n3ds_engine_ce_map_installed(const char *name)
    map's own (n3ds_engine_cache_read) */
 static int ce_pixels_read(long tag_index, unsigned long offset, unsigned long bytes, void *destination)
 {
-	extern void *ce_resources_file_for_tag(long tag_index);
+	extern void *ce_resources_file_for_tag(long tag_index, long offset);
 	extern int n3ds_win32_read_at(void *handle, unsigned long offset, unsigned long bytes, void *destination);
-	void *file = ce_resources_file_for_tag(tag_index);
+	void *file = ce_resources_file_for_tag(tag_index, (long)offset);
 	int read;
 
 	if (!file)

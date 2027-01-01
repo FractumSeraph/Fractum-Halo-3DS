@@ -922,11 +922,12 @@ long cache_files_bind_native_ce(
 	if (model_data)
 	{
 		extern boolean ce_models_tags_loaded(void *tag_instances, long tag_count, byte const *model_data,
-			unsigned long vertex_data_size);
+			unsigned long vertex_data_size, unsigned long model_data_size);
 		extern void ce_functions_tags_loaded(void *tag_instances, long tag_count);
 		extern void ce_shaders_tags_loaded(void *tag_instances, long tag_count);
 
-		if (!ce_models_tags_loaded(global_tag_instances, ce_header->tag_count, model_data, ce_header->vertex_data_size))
+		if (!ce_models_tags_loaded(global_tag_instances, ce_header->tag_count, model_data, ce_header->vertex_data_size,
+			ce_header->model_data_size))
 			error(_error_silent, "Custom Edition map %s: its models could not all be made", header->name);
 		ce_functions_tags_loaded(global_tag_instances, ce_header->tag_count);
 		ce_shaders_tags_loaded(global_tag_instances, ce_header->tag_count);
