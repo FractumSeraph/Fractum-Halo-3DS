@@ -359,6 +359,14 @@ void event_manager_update(
 				{
 					byte value = state->buttons[button_index];
 
+#ifdef HALO_N3DS
+					/* port: (the 3DS) a held shoulder button only as it is
+					pressed: the queue keeps a frame's last event alone, so
+					its repeats took the place of an A pressed meanwhile (R + A,
+					which resumes a saved mission: difficulty_set) */
+					if (value > 1 && button_index >= _gamepad_binary_button_left_thumb)
+						continue;
+#endif
 					if (value)
 					{
 						event.type = _event_type_button;
