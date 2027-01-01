@@ -11,6 +11,7 @@ enum { NATIVE_SAMPLER_MAG_POINT=1, NATIVE_SAMPLER_MIN_POINT=2,
 int n3ds_gpu_texture_bind_sampler(unsigned int stage,void *resource,unsigned int flags);
 int n3ds_gpu_texture_sampler_tests(void);
 void *n3ds_gpu_texture_bound(unsigned int stage);
+void *n3ds_gpu_texture_flat(void *resource);
 /* Queued map resource lookup without changing GPU sampler state. */
 void *n3ds_engine_bitmap_resource(int group_index,int index);
 int n3ds_engine_bitmap_resource_tests(void);

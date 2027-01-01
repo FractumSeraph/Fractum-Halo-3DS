@@ -144,6 +144,11 @@ static inline __attribute__((always_inline)) int bind_descriptor(unsigned int st
     bound[stage] = resource;
     return 1;
 }
+/* port: a resource as a flat texture: NULL for a cube map, which only unit 0 takes and by three coordinates */
+void *n3ds_gpu_texture_flat(void *resource)
+{
+    return resource && C3D_TexGetType((C3D_Tex *)resource)==GPU_TEX_2D?resource:NULL;
+}
 int n3ds_gpu_texture_bind(unsigned int stage,void *resource)
 {
     if(!initialized || stage>=3) return 0;

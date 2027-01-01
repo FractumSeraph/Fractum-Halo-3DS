@@ -20,7 +20,7 @@
 #include "rasterizer/rasterizer_frame_statistics.h"
 #include "math/periodic_functions.h"
 
-static int models_active, model_active, first_person_active;
+static int models_active, models_nested, model_active, first_person_active;
 static int scenery_batch_allowed;
 static void scenery_batch_flush(void),scenery_batch_release(void);
 void n3ds_scenery_report(void);
@@ -187,12 +187,12 @@ static struct native_model_material model_material(const struct native_model_def
     if(allow_reflection && !result.reflection && s->detail_map.index!=NONE &&
        s->detail_function>=0 && s->detail_function<=1 && s->detail_mask>=0 && s->detail_mask<=8 &&
        isfinite(s->detail_scale) && isfinite(s->detail_scale*s->detail_v_scale)) {
-        result.detail=n3ds_engine_bitmap_resource(s->detail_map.index,permutation);
+        result.detail=n3ds_gpu_texture_flat(n3ds_engine_bitmap_resource(s->detail_map.index,permutation));
         result.detail_scale[0]=s->detail_scale;result.detail_scale[1]=s->detail_scale*s->detail_v_scale;
         result.detail_function=s->detail_function;result.detail_mask=s->detail_mask;result.detail_after=!!(s->flags&1);
     }
     if(result.emission!=0xff000000 || result.tint!=0xffffffff || result.reflection || (result.detail && result.detail_mask))
-        result.multipurpose=n3ds_engine_bitmap_resource(s->multipurpose_map.index,permutation);
+        result.multipurpose=n3ds_gpu_texture_flat(n3ds_engine_bitmap_resource(s->multipurpose_map.index,permutation));
     if(result.detail && result.detail_mask && !result.multipurpose) result.detail=NULL;
     result.alpha_test=!(s->flags&(1<<2));result.translucency=lighting_channel(s->translucency);
     if(packet_material_count<MATERIAL_PACKET_CACHE) {
@@ -221,7 +221,10 @@ void rasterizer_model_ambient_reflection_tint(real alpha,real red,real green,rea
 void _rasterizer_models_begin(boolean skip_obscurer_test)
 {
     (void)skip_obscurer_test;
-    assert(n3ds_engine_window_active() && !models_active && !model_active);
+    assert(n3ds_engine_window_active() && !model_active);
+    /* port: an object's flag cloth begins and ends its own models while the
+     * object list's are open (flags.c from widgets_render), as Xbox allows */
+    if(models_active) {++models_nested;return;}
     models_active=1;scenery_batch_allowed=1;
     n3ds_gpu_model_batch_begin();
     memset(&counters,0,sizeof(counters));
@@ -229,6 +232,7 @@ void _rasterizer_models_begin(boolean skip_obscurer_test)
 void _rasterizer_models_end(void)
 {
     assert(models_active && !model_active);
+    if(models_nested) {--models_nested;return;}
     scenery_batch_flush();scenery_batch_allowed=0;
     n3ds_gpu_model_batch_end();models_active=0;
 }
@@ -1121,6 +1125,8 @@ void _rasterizer_model_draw(struct shader *shader, short permutation,
 #endif
         if(native_material.lighting) native_material.base=n3ds_engine_bitmap_resource(bitmap,permutation);
         else if(rasterizer_set_texture_direct(0,bitmap,permutation)) native_material.base=n3ds_gpu_texture_bound(0);
+        /* port: (a made Halo 2 level's: a cube map where the Xbox's shaders have flat ones) */
+        native_material.base=n3ds_gpu_texture_flat(native_material.base);
         boolean bound=native_material.base!=NULL;
         if((material_flags&(1u<<3)) && !bound) return; /* port: (a texture not had: a full cache on a large map, or a format not taken) a decal not drawn, not a stop */
         if(!bound) n3ds_gpu_texture_bind(0,NULL);
