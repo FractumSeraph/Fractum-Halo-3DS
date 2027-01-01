@@ -884,6 +884,7 @@ long cache_files_bind_native_ce(
 {
 	struct cache_file_ce_tag_header *ce_header = tags;
 	boolean resources;
+	unsigned long tags_tail;
 
 	assert(!cache_file_globals.tags_loaded && ce_header->signature == CACHE_FILE_TAG_HEADER_SIGNATURE);
 	cache_file_globals.header = *header;
@@ -891,6 +892,17 @@ long cache_files_bind_native_ce(
 	global_tag_instances = xbox_pointer(ce_header->tag_instances);
 	cache_file_globals.tags_loaded = TRUE;
 	map_kind_open(header, header->version, header->name, FALSE);
+	/* (nothing it loads found changed yet; a HaloMD map's last tag's zeroes
+	past its tag data; and which Halo PC map it is, before its tags are
+	converted) */
+	{
+		extern unsigned long ce_map_checked_tags_tail(void);
+
+		ce_map_loaded_tags_unchanged(tags, (unsigned long)header->tag_data_size);
+		tags_tail = ce_map_checked_tags_tail();
+		csmemset((byte *)tags + header->tag_data_size, 0, tags_tail);
+	}
+	ce_gearbox_maps_select(header->name, header->version, ce_header->checksum);
 	error(_error_silent, "Custom Edition map %s: %ld tags, %ld model parts (%ld bytes of model data)",
 		header->name, ce_header->tag_count, ce_header->model_part_count, ce_header->model_data_size);
 	{
@@ -913,23 +925,35 @@ long cache_files_bind_native_ce(
 				end_free = bsp_base;
 		}
 		ce_map_cache_version = header->version;
+		/* (where its BSPs begin: a BSP's vertices are read only above it) */
+		{
+			extern void ce_loaded_bsps_low(unsigned long bsp_low);
+			extern void ce_repairs_scenario_loaded(void *tag_instances, long tag_count,
+				unsigned long scenario_tag_index);
+
+			ce_loaded_bsps_low(end_free);
+			ce_repairs_scenario_loaded(global_tag_instances, ce_header->tag_count, ce_header->scenario_tag_index);
+		}
 		resources = ce_resources_tags_loaded(global_tag_instances, ce_header->tag_count,
-			CE_TAG_CACHE_BASE + header->tag_data_size, end_free);
+			CE_TAG_CACHE_BASE + header->tag_data_size + tags_tail, end_free);
 		if (!resources)
 			error(_error_silent, "Custom Edition map %s: its resources could not be loaded", header->name);
 		ce_repairs_tags_loaded(global_tag_instances, ce_header->tag_count, ce_header->scenario_tag_index);
+	}
+	{
+		extern void ce_functions_tags_loaded(void *tag_instances, long tag_count);
+
+		ce_functions_tags_loaded(global_tag_instances, ce_header->tag_count);
 	}
 	if (model_data)
 	{
 		extern boolean ce_models_tags_loaded(void *tag_instances, long tag_count, byte const *model_data,
 			unsigned long vertex_data_size, unsigned long model_data_size);
-		extern void ce_functions_tags_loaded(void *tag_instances, long tag_count);
 		extern void ce_shaders_tags_loaded(void *tag_instances, long tag_count);
 
 		if (!ce_models_tags_loaded(global_tag_instances, ce_header->tag_count, model_data, ce_header->vertex_data_size,
 			ce_header->model_data_size))
 			error(_error_silent, "Custom Edition map %s: its models could not all be made", header->name);
-		ce_functions_tags_loaded(global_tag_instances, ce_header->tag_count);
 		ce_shaders_tags_loaded(global_tag_instances, ce_header->tag_count);
 	}
 	{
@@ -939,6 +963,18 @@ long cache_files_bind_native_ce(
 
 		ce_hud_map_identity(header->name, sizeof(header->name), ce_header->checksum);
 		ce_hud_tags_loaded(global_tag_instances, ce_header->tag_count);
+		/* (what the game trusts of its tags, checked again now that the
+		conversions have written them) */
+		{
+			extern boolean ce_map_check_loaded(void *tag_instances, long tag_count,
+				unsigned long scenario_tag_index, char const *map_name);
+
+			if (!ce_map_loaded_unchanged() || !ce_map_check_loaded(global_tag_instances, ce_header->tag_count,
+				ce_header->scenario_tag_index, header->name))
+			{
+				resources = FALSE;
+			}
+		}
 		ce_resources_tag_names_copy(global_tag_instances, ce_header->tag_count);
 	}
 	return resources ? ce_header->scenario_tag_index : NONE;
@@ -953,8 +989,8 @@ void cache_files_ce_bsp_loaded(
 	extern void ce_bsp_loaded(struct structure_bsp *structure);
 	extern void ce_repairs_bsp_loaded(struct structure_bsp *structure);
 
-	ce_bsp_loaded(xbox_pointer(bsp->base_address));
 	ce_repairs_bsp_loaded(xbox_pointer(bsp->base_address));
+	ce_bsp_loaded(xbox_pointer(bsp->base_address));
 }
 #endif
 void cache_files_bind_native_bsp(struct cache_file_structure_bsp_header *bsp, long tag_index)
