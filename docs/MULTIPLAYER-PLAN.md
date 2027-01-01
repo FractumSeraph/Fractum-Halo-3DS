@@ -112,8 +112,9 @@ System link works in Azahar, both ways, with the fork's Windows game
   and its filter, bots, co-op pickups and vehicles, the latency meter, the
   overshield effect, the passenger camera, structure culling, model
   detail). The model part cache takes its `display.model_detail` rules.
-  To follow the fork again: `port/n3ds/tools/fork_update.py`'s three-way merge from the
-  last fork commit taken (now 7da18311c) to the new one.
+  To follow the fork again: `port/n3ds/tools/fork_snapshot.py` (see "Fork
+  9a66d2002" below; it replaced `fork_update.py`). The last fork commit
+  taken is 9a66d2002.
 - **Internet play.** The fork's p2p layer and Delta are built (9a3b288):
   STUN, the MQTT brokers (its built-in list: halovps.fractumseraph.net
   first), the tunnel with kcp, Monocypher's signatures; no WebRTC (the
@@ -648,6 +649,37 @@ The first runs on a New 3DS (124 MB for the game; `CE MAPS: playable`):
   the fork's ChupathingyCE server and OpenCE's `halo --server`, both built
   from 7da18311c (network version 41, Delta agreed), and played Blood
   Gulch; Chaos Gulch and a 15-bot game played.
+- **Fork 9a66d2002, network version 46 (2027-01-01, release 1.5.0).** The
+  last fork commit taken is now 9a66d2002 (fork main, 0.9.3c-fs.00563): it
+  announces network version 45, plays 46 and joins 11 to 46.
+  - *How it is merged now.* `port/n3ds/tools/fork_snapshot.py` writes the
+    fork's files, as this tree lays them out, to the branch `fork-snapshot`,
+    one commit for each fork commit taken; an ordinary `git merge` of that
+    branch does the rest, moved files included. Afterwards
+    `port/n3ds/tools/merge_audit.py` lists the lines by which this port
+    differs from the fork now and did not before: read all of them. It
+    found two lines that the merge had doubled (the first-person weapon was
+    drawn twice a frame).
+  - *Mended on the way.* Campaign saves were never written (the state's size
+    had grown past the file's); R + A resumes a saved mission; Custom Edition
+    maps load with each step the fork's loader has; a map's hash is read from
+    the file's start (every map downloaded was refused and deleted); a locked
+    game picked in Online Games takes its password from the system's
+    keyboard (`browser_screen_password_typed`).
+  - *Files that are not there are slow to ask for* (10 ms and more each).
+    Online Games asked for some fifteen a second for each listed name and
+    stood at 10 frames a second. On the 3DS the answers are kept until the
+    screen opens again or a download ends (`ce_map_answers_old`). Look for
+    such repeated questions in each merge: `input_ms` in the log's
+    `FRONTEND PROFILE`.
+  - *Tested in Azahar 2126.2*, New 3DS and original model: all ten campaign
+    levels; a checkpoint, a death and the revert, Save and Quit and the
+    resume; Blood Gulch; Chaos Gulch (Custom Edition) hosted, and downloaded
+    from a server and played; ChupathingyCE's and OpenCE's servers on the
+    local network; internet games by invite (typed too) and by password (a
+    wrong one first). Render and simulation take no longer than in 1.4.0.
+  - *Not here*: the fork's Halo 2 and Halo 3 modes (64-bit desktops, the
+    browser and 64-bit Android), and voice chat.
 - **A test of the socket service as the console has it.** With
   `halo-source/soc-serial.txt` present, every socket call is made under one
   lock (`engine_soc_serial.c`, wrapped at link time: `port/n3ds/build.py`).

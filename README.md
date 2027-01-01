@@ -48,8 +48,8 @@ press **L + D-pad Down + SELECT**, then choose
 
 The `multiplayer` branch runs the
 [FractumSeraph/OpenCE](https://github.com/FractumSeraph/OpenCE) fork's engine
-under this port, with its network code (network version 41: it joins games of
-versions 11 to 42):
+under this port, with its network code (network version 46: it joins games of
+versions 11 to 46):
 
 - **System Link Play** works with the fork's games and servers and with other
   3DS consoles on the same network.
@@ -97,6 +97,10 @@ crash dumps are in `luma/dumps/arm11`.
 The game list is reached over HTTPS. The game knows Let's Encrypt's root
 certificates; for others, put a certificate bundle at
 `halo-source/cacert.pem`.
+
+**Campaign saves**: a mission is saved at its checkpoints and on Save and
+Quit. At the difficulty screen **R + A** resumes the saved mission; **A**
+alone starts it afresh (the bottom screen says so).
 
 ## Updating
 
