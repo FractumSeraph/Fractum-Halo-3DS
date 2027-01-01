@@ -733,7 +733,6 @@ boolean projectile_update(
 	collision_count = 0;
 	flyby_sound_played = FALSE;
 
-	profile_enter(projectile_update_section);
 #ifdef HALO_N3DS
 	PROJECTILE_STAMP();
 	++projectile_stage_counts[0];

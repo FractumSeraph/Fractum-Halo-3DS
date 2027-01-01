@@ -461,7 +461,6 @@ void n3ds_render_objects_with_environment(void (*environment)(const void *),cons
 			HALO2_HOOK_SUN_SHADOWS_CAST(0)
 			HALO2(if (!(__extension__ ({ boolean halo3_mode_active(void); boolean halo3odst_mode_active(void); halo3_mode_active() || halo3odst_mode_active(); }) && __extension__ ({ boolean h3_theater_hides_first_person_weapon(short); h3_theater_hides_first_person_weapon(render.local_player_index); /* port: a Halo 3 film's Theater view not the watched player's eyes: no first-person weapon drawn (port/linux/game/halo3/h3_theater.c) */ })))) first_person_weapon_draw();
 			HALO2_HOOK_SUN_SHADOWS_CAST(1)
-			first_person_weapon_draw();
 #if defined(HALO_N3DS)
             n3ds_object_profile(4,n3ds_engine_ticks()-native_stamp);
 #endif
