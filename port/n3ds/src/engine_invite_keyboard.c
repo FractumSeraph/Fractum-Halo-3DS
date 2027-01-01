@@ -34,6 +34,7 @@ void platform_text_field(int typing, int password)
 
 static void password_keyboard(void)
 {
+    extern unsigned char browser_screen_password_typed(const char *typed, unsigned char join);
     extern void invite_prompt_password_typed(const char *typed, unsigned char join);
     SwkbdState keyboard;
     char text[PASSWORD_TEXT];
@@ -50,8 +51,11 @@ static void password_keyboard(void)
     button = swkbdInputText(&keyboard, text, sizeof(text));
     n3ds_log(button == SWKBD_BUTTON_RIGHT && text[0] ? "Internet play: a password was typed" :
         "Internet play: no password typed");
-    /* (a wrong one asks again: invite_prompt.c) */
-    invite_prompt_password_typed(text, button == SWKBD_BUTTON_RIGHT && text[0]);
+    /* (a wrong one asks again: browser_screen.c, for a game picked in Online
+     * Games, or invite_prompt.c, for one joined by its invite) */
+    if (!browser_screen_password_typed(text, button == SWKBD_BUTTON_RIGHT && text[0]))
+        invite_prompt_password_typed(text, button == SWKBD_BUTTON_RIGHT && text[0]);
+    memset(text, 0, sizeof(text));
 }
 
 /* (the frame loop, engine_frontend_boot.c, between frames) */

@@ -183,7 +183,15 @@ enum
 	STEP_RELEASE_GAP = 150,
 	/* whether the selected game's Halo PC map is in its family's folders,
 	asked again this often */
+#ifdef HALO_N3DS
+	/* (port: on the 3DS a file that is not there takes some 10 ms to ask
+	for, a name some 80, and the list stood at 10 frames a second. Nothing
+	but this program puts maps on its card while it runs: an answer is kept
+	until the screen opens again or a download ends, ce_map_answers_old) */
+	CE_MAP_CHECK_INTERVAL = 3600000,
+#else
 	CE_MAP_CHECK_INTERVAL = 1000,
+#endif
 	/* and a list's names (opence_names) asked again one at a time, at
 	least this long after the last one's asking ended */
 	CE_MAP_REFRESH_SPACING = 50,
@@ -668,6 +676,10 @@ a map's six places and the three resource maps' three each, some fifteen
 files a name. A stutter each second on a desktop's disk; on the Switch's
 card, where a list of twenty took longer than a second to ask about, every
 frame */
+#ifdef HALO_CUSTOM_EDITION
+/* (opence_name_entry's: Custom Edition's resource maps asked about) */
+static boolean ce_map_resources_known;
+#endif
 static struct
 {
 	char listed[BROWSER_MAP_LENGTH];
@@ -679,6 +691,25 @@ static struct
 	boolean downloadable;
 	unsigned long time;
 } opence_names[BROWSER_MAXIMUM_GAMES];
+
+/* every answer about the maps' folders asked for again (the screen opened,
+or a download ended) */
+static void ce_map_answers_old(
+	void)
+{
+	unsigned long old = system_milliseconds() - CE_MAP_CHECK_INTERVAL - 1;
+
+	browser_screen.ce_map_time = old;
+#ifdef HALO_N3DS
+	{
+		long entry;
+
+		for (entry = 0; entry < (long)NUMBEROF(opence_names); entry++)
+			opence_names[entry].time = old;
+		ce_map_resources_known = FALSE;
+	}
+#endif
+}
 
 /* whether a game is one OpenCE lists by a bare file name from network
 version 42 on (when its hosts play MCC maps); a game our own hosts list
@@ -720,7 +751,6 @@ static long opence_name_entry(
 	opened, asked it each time: nine files a name, #2932) */
 	static boolean resources_ready;
 	static unsigned long resources_time;
-	static boolean resources_known;
 #endif
 	long found = opence_name_find(map);
 
@@ -741,11 +771,11 @@ static long opence_name_entry(
 	opence_names[found].downloadable = FALSE;
 #ifdef HALO_CUSTOM_EDITION
 	opence_names[found].ce_present = ui_map_list_map_present(map);
-	if (!resources_known || system_milliseconds() - resources_time > CE_MAP_CHECK_INTERVAL)
+	if (!ce_map_resources_known || system_milliseconds() - resources_time > CE_MAP_CHECK_INTERVAL)
 	{
 		resources_ready = map_family_resources_ready(NULL, 0);
 		resources_time = system_milliseconds();
-		resources_known = TRUE;
+		ce_map_resources_known = TRUE;
 	}
 	opence_names[found].downloadable = resources_ready && map_download_possible(map);
 #endif
@@ -1522,7 +1552,7 @@ static void follow_download(
 		browser_screen.offer = _offer_none;
 		map_download_reset();
 		/* (the map's folder asked again: it is there now) */
-		browser_screen.ce_map_time = system_milliseconds() - CE_MAP_CHECK_INTERVAL - 1;
+		ce_map_answers_old();
 		snprintf(text, sizeof(text), "Downloaded %s.map", browser_screen.offer_display);
 		set_status(text);
 		if (browser_screen.rejoin_pending)
@@ -1732,7 +1762,7 @@ static void playlist_offer_end(
 	browser_screen.playlist_offer = _playlist_none;
 	playlist_reset();
 	/* (the maps' folders asked again: some may be there now) */
-	browser_screen.ce_map_time = system_milliseconds() - CE_MAP_CHECK_INTERVAL - 1;
+	ce_map_answers_old();
 	if (!join)
 		return;
 	fetch_games();
@@ -2148,6 +2178,31 @@ static void password_join(
 	browser_screen.password_wrong = TRUE;
 	csmemset(browser_screen.password_text, 0, sizeof(browser_screen.password_text));
 }
+
+#ifdef HALO_N3DS
+/* port: (the 3DS, which has no keys to type with) the password typed on the
+system's keyboard (port/n3ds/src/engine_invite_keyboard.c, which password_open's
+platform_text_field opens): tried, or the panel left; a wrong one asks again.
+FALSE: no panel is open (the keyboard was the invite prompt's) */
+boolean browser_screen_password_typed(
+	char const *typed,
+	boolean join)
+{
+	if (!browser_screen.password_open)
+		return FALSE;
+	if (!join)
+	{
+		password_close();
+		return TRUE;
+	}
+	csstrncpy(browser_screen.password_text, typed, sizeof(browser_screen.password_text) - 1);
+	browser_screen.password_text[sizeof(browser_screen.password_text) - 1] = 0;
+	password_join();
+	if (browser_screen.password_open && browser_screen.password_wrong)
+		platform_text_field(TRUE, FALSE);
+	return TRUE;
+}
+#endif
 
 /* the on-screen keyboard for it, over the menus: TRUE once it is up */
 static boolean password_keyboard_open(
@@ -2899,6 +2954,7 @@ void browser_screen_open(
 		close_link_profile();
 	password_close();
 	browser_screen.opened_time = system_milliseconds();
+	ce_map_answers_old();
 	/* (the menu's A, still queued, is not a pick) */
 	event_manager_flush();
 	/* the network searching, as System Link's list starts it: a game left
