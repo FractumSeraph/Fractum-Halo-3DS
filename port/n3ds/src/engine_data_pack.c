@@ -539,15 +539,18 @@ static int pack_unpack(struct pack *pack, byte_t const *wanted, int (*step)(u32 
 /* a downloaded pack's files put on the card (a Halo 2 level's: n3ds_level_download.c). 1 when they are there */
 int n3ds_data_pack_unpack(const char *path, int (*step)(u32 bytes, void *context), void *context, u64 *bytes)
 {
+	static LightLock lock = 1;   /* (LightLock_Init's: free. One at a time: a level's, or the levels' pictures') */
 	struct pack pack;
 	byte_t *wanted;
 	int result = 0;
 
+	LightLock_Lock(&lock);
 	pack_error[0] = 0;
 	if (!pack_open(&pack, path, 8))
 	{
 		if (!pack_error[0])
 			pack_say("cannot be opened", path);
+		LightLock_Unlock(&lock);
 		return 0;
 	}
 	wanted = malloc(pack.header.files);
@@ -561,6 +564,7 @@ int n3ds_data_pack_unpack(const char *path, int (*step)(u32 bytes, void *context
 	}
 	free(wanted);
 	pack_close(&pack);
+	LightLock_Unlock(&lock);
 	return result;
 }
 
@@ -676,6 +680,13 @@ int n3ds_data_pack_start(int new_model)
 		goto done;
 	}
 	room = n3ds_sd_free();
+	/* (no more than the levels' pictures, which a pack before this one had not: nothing to ask about) */
+	if (!halo && halo2 < 4000000 && room > halo2 + 64000000)
+	{
+		pack_all_there = pack_unpack(&pack, levels, NULL, NULL, NULL) > 0;
+		n3ds_log(pack_all_there ? "DATA PACK: the levels' pictures put on the card" : "DATA PACK: the levels' pictures FAILED");
+		goto done;
+	}
 	printf("\x1b[2J\x1b[1;1H\n             Fractum Halo\n\n"
 		"  The game's files go on the SD card\n  once, before the first game.\n\n");
 	if (halo)

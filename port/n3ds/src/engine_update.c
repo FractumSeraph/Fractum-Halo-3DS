@@ -38,6 +38,7 @@
 
 #include "data_pack.h"
 #include "fetch.h"
+#include "level_download.h"
 #include "psa/crypto.h"
 
 void n3ds_log(const char *message);
@@ -527,12 +528,19 @@ static void update_download(void)
 
 static volatile int update_download_wanted;
 
+static int update_never_cancelled(void)
+{
+	return 0;
+}
+
 static void update_worker(void *unused)
 {
 	(void)unused;
 	if (update_is_title())
 		update_files[0].name = UPDATE_TITLE_NAME;
 	update_check();
+	if (gethostid() != 0)
+		n3ds_level_pictures(update_never_cancelled);
 	while (update_state == _update_available || update_state == _update_asked)
 	{
 		if (update_download_wanted)

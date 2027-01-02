@@ -338,7 +338,12 @@ enum
 	twice the menus' picture) from the middle of it in the menus' picture
 	shape (140 by 114 of their 640 by 480) */
 	MAXIMUM_PICTURE_FILE_SIZE = 0x4000000,
+#ifdef HALO_N3DS
+	/* (port, the 3DS: 64 KB a picture, not 256) */
+	PICTURE_TEXTURE_SIZE = 128,
+#else
 	PICTURE_TEXTURE_SIZE = 256,
+#endif
 	PICTURE_SHAPE_WIDTH = 140,
 	PICTURE_SHAPE_HEIGHT = 114,
 	/* (bitmaps.c's 32-bit color with alpha) */

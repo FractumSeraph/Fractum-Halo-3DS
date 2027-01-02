@@ -14,6 +14,7 @@ struct level_download_hooks
 };
 
 unsigned int n3ds_level_download_bytes(const char *name);
+void n3ds_level_pictures(int (*cancelled)(void));
 int n3ds_level_download_start(const char *name, const struct level_download_hooks *hooks);
 
 #endif

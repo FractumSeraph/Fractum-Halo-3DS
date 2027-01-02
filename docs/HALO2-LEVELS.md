@@ -14,13 +14,23 @@ levels after Halo's own maps, as `Lockout [HALO 2]`.
   fork's site and checks its size and SHA-256.
 - **Made by yourself**: below.
 
+The map list's pictures of the levels (`h2_<level>.bmp`) are in the complete CIA
+too, and come with a level's download. A card whose levels have none gets them
+(1 MB) by itself, when the game looks for an update (`update.auto`).
+
+To hold two weapons: with one that pairs in hand (the SMG, magnum, needler,
+plasma pistol or plasma rifle), stand over another and hold **Y**. **ZR** fires
+the right one, **ZL** the left one, **X** reloads both, and a short press of
+**Y** drops the left one.
+
 A level takes about 120 MB of the card: `h2_<level>.map`, `.nrl`, `-bsp0.nrl`,
 `.ntx` and `.nst`, in `halo-source/`.
 
 ## What is not as on a computer
 
-- The HUD is Halo's, not Halo 2's. The second weapon of a pair works, but it is
-  not drawn in your left hand.
+- The HUD is Halo's, not Halo 2's. While you hold two weapons, the touch screen
+  shows the left one's ammunition in place of the grenades, which Halo 2 does not
+  let you throw then.
 - Halo 2's own menus, medals, announcer, emblems, shadows and particle styles
   are not here.
 - Halo 2's campaign is not here, and neither are Halo 3 and ODST: a Halo 3
@@ -73,7 +83,8 @@ that build's Halo 2 mode wants them; the Xbox's `bloodgulch.map`; Python 3; and
    `h2_<level>-bsp0.nrl`, and its textures, `h2_<level>.ntx`. Do it again after
    any change to the map: the game refuses relocations that are not its map's.
 5. Copy the five files to `halo-source/` on the SD card. A picture beside them,
-   `h2_<level>.bmp`, is the map list's.
+   `h2_<level>.bmp`, is the map list's: run the Windows build once with
+   `HALO_H2_DUMP_MAP_PICTURES=<folder>`, then `halo2_pictures.py` on the folder.
 
 A level and its state file belong to one version of the mode's level maker
 (`h2_net_stamp.c`, 7 here). When the fork's stamp changes, make them again.

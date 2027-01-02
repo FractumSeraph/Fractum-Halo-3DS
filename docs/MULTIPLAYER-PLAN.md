@@ -712,6 +712,13 @@ The first runs on a New 3DS (124 MB for the game; `CE MAPS: playable`):
   level's download gave up when the site said nothing for 10 s, as GitHub does
   now and then. They now ask again, up to five times in a row without a byte,
   for what is left of the file (`engine_fetch.c`).
+- **Two weapons in hand, and the levels' pictures (2027-01-02, release 1.7.2).**
+  - The left weapon of a Halo 2 pair is drawn: the fork's own `h2_dual_fp.c`,
+    with the models' culling turned round for a mirrored one (`MODEL_CULL`).
+    Both hands play the pair's own animations.
+    Its ammunition is on the touch screen (`engine_hud.c`, `left_hand_get`).
+  - The map list shows each Halo 2 level's own picture (`halo2_pictures.py`,
+    `n3ds_level_pictures`).
 - **A test of the socket service as the console has it.** With
   `halo-source/soc-serial.txt` present, every socket call is made under one
   lock (`engine_soc_serial.c`, wrapped at link time: `port/n3ds/build.py`).
