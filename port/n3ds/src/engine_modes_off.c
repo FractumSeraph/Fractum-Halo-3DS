@@ -329,21 +329,6 @@ NOTHING(h2_medals_update)
 SAME(h2_medals_damage_marks, c)
 ZERO(h2_medals_test_head_shot)
 
-/* h2_dual_fp */
-IS(h2_fp_turning_overlays, 1)
-NOTHING(h2_dual_fp_draw)
-NOTHING(h2_dual_fp_pose)
-NOTHING(h2_dual_fp_right_arm)
-NOTHING(h2_fp_sway)
-SAME(h2_fp_blend_frames, b)
-SAME(h2_fp_moving_blend, b)
-SAME_REAL(h2_fp_sway_rate, a)
-ZERO(h2_dual_fp_is_left)
-ZERO(h2_dual_fp_markers)
-ZERO(h2_dual_fp_set)
-ZERO(h2_flare_hidden)
-ZERO(h2_fp_set_changed)
-
 /* h3_film */
 IS(h3_film_host_watches, -1)
 IS(h3_film_main_tick_limit, -1)

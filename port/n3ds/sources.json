@@ -3965,6 +3965,18 @@
       ]
     },
     {
+      "source": "port/linux/game/halo2/h2_dual_fp.c",
+      "compiler": "clang",
+      "defines": [
+        "HALO_LINUX_PLATFORM_LAYER=1",
+        "HALO2_UNIT=1"
+      ],
+      "halo2": true,
+      "include_dirs": [
+        "port/n3ds/include/halo2"
+      ]
+    },
+    {
       "source": "port/linux/game/halo2/h2_burst.c",
       "compiler": "clang",
       "defines": [

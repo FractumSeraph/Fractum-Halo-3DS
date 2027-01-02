@@ -444,7 +444,7 @@ static int chicago_draw(const struct native_chicago_material *m,
     C3D_DepthTest(!m->sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
     /* Xbox D3DCULL_CCW rejects counterclockwise faces, rather than keeping
      * them as the front-facing side. */
-    C3D_CullFace(m->two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+    C3D_CullFace(m->two_sided?GPU_CULL_NONE:MODEL_CULL);
     C3D_AlphaTest(m->alpha_test,GPU_GREATER,127);
     n3ds_gpu_model_stencil_apply();
     n3ds_gpu_framebuffer_blend(m->blend);

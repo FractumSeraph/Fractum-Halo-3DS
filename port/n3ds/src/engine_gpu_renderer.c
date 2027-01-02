@@ -284,6 +284,8 @@ static unsigned int model_cached_nodes;
 static float model_cached_rows[NATIVE_GPU_MODEL_BONES*12],model_cached_options[4];
 static unsigned long long model_state_reuses,model_palette_reuses,model_palette_uploads;
 static unsigned long long model_material_draws,model_mask_draws,model_material_updates;
+/* the model drawn now is its mirror image (a weapon in the left hand), its faces wound the other way round */
+int n3ds_gpu_model_mirrored;
 static unsigned long long model_single_sided_draws,model_unculled_draws;
 static struct native_model_material model_cached_material;
 static const struct native_model_material model_plain_material={NULL,0xff000000,0xffffffff,0};
@@ -1086,7 +1088,7 @@ static int model_transform_draw(const void *vertices,const unsigned short *indic
     if(detailed && (m->detail_function<0 || m->detail_function>1 || m->detail_mask<0 || m->detail_mask>8 ||
        (m->detail_mask && !m->multipurpose) || !isfinite(m->detail_scale[0]) || !isfinite(m->detail_scale[1]))) return 0;
     int pi=skinned+2;
-    int key=!!sky | (!!decal<<1) | (!!two_sided<<2) | (!!skinned<<3) | (lit<<4) | (reflective<<5) | (detailed<<6);
+    int key=!!sky | (!!decal<<1) | (!!two_sided<<2) | (!!skinned<<3) | (lit<<4) | (reflective<<5) | (detailed<<6) | (!!n3ds_gpu_model_mirrored<<7);
     int projection_location=lit?lit_programs[pi].projection:(skinned?skin_projection:rigid_projection);
     int bone_location=lit?lit_programs[pi].bone:(skinned?skin_bone:rigid_bone);
     int options_location=lit?lit_programs[pi].options:(skinned?skin_options:rigid_options);
@@ -1095,7 +1097,7 @@ static int model_transform_draw(const void *vertices,const unsigned short *indic
     int retained=model_batch_active && model_state_valid;
     /* Reflection changes TEV/options, not depth, attributes, projection or
      * the shared lit program. Retain that pipeline across material parts. */
-    int reuse=retained && !((model_state_key^key)&31);
+    int reuse=retained && !((model_state_key^key)&(31|128));
     int same_program=retained && !((model_state_key^key)&24);
     float options[4]={uv[0],uv[1],sky?1.f:0.f,reflective?1.f:0.f};
     if(!reuse) {
@@ -1108,9 +1110,9 @@ static int model_transform_draw(const void *vertices,const unsigned short *indic
       else C3D_DepthTest(true,GPU_GEQUAL,GPU_WRITE_ALL);
       if(decal) {
         C3D_DepthTest(!sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
-        C3D_CullFace(sky || two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+        C3D_CullFace(sky || two_sided?GPU_CULL_NONE:MODEL_CULL);
         n3ds_gpu_framebuffer_blend(NATIVE_BLEND_ALPHA);
-      } else {C3D_CullFace(sky || two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);}
+      } else {C3D_CullFace(sky || two_sided?GPU_CULL_NONE:MODEL_CULL);C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);}
       n3ds_gpu_model_stencil_apply();
       if(!same_program) C3D_BindProgram(lit?&lit_programs[pi].program:(skinned?&skin_program:&rigid_program));
       C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,projection_location,&projection);
@@ -1200,10 +1202,10 @@ static int model_cpu_draw(const struct native_render_vertex *v,const unsigned sh
     n3ds_gpu_world_state_restore();
     if(sky) n3ds_gpu_opaque_sky_begin();
     else if(relative) C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,matrix_location,&current_model_projection);
-    C3D_CullFace(sky || two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+    C3D_CullFace(sky || two_sided?GPU_CULL_NONE:MODEL_CULL);
     if(decal) {
         C3D_DepthTest(!sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
-        C3D_CullFace(sky || two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+        C3D_CullFace(sky || two_sided?GPU_CULL_NONE:MODEL_CULL);
         n3ds_gpu_framebuffer_blend(NATIVE_BLEND_ALPHA);
     }
     model_material_apply(m,decal,0);
@@ -1643,7 +1645,7 @@ static int model_special_transform(const void *v,const unsigned short *indices,u
     C3D_AttrInfo *a=C3D_GetAttrInfo();AttrInfo_Init(a);
     AttrInfo_AddLoader(a,0,GPU_FLOAT,3);AttrInfo_AddLoader(a,1,GPU_FLOAT,3);AttrInfo_AddLoader(a,2,GPU_FLOAT,2);
     if(skinned) AttrInfo_AddLoader(a,3,GPU_FLOAT,4);
-    C3D_CullFace(depth || two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);C3D_AlphaTest(false,GPU_ALWAYS,0);
+    C3D_CullFace(depth || two_sided?GPU_CULL_NONE:MODEL_CULL);C3D_AlphaTest(false,GPU_ALWAYS,0);
     C3D_DepthTest(true,GPU_GEQUAL,depth?GPU_WRITE_DEPTH:GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
     if(depth) {
         C3D_TexEnv *env=C3D_GetTexEnv(0);C3D_TexEnvSrc(env,C3D_Both,GPU_PRIMARY_COLOR,GPU_CONSTANT,GPU_CONSTANT);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
@@ -1694,7 +1696,7 @@ int n3ds_gpu_model_decal_draw(const struct native_render_vertex *vertices,
     C3D_TexEnvSrc(env,C3D_Alpha,GPU_TEXTURE0,GPU_PRIMARY_COLOR,GPU_PRIMARY_COLOR);
     C3D_TexEnvFunc(env,C3D_Alpha,GPU_REPLACE);
     C3D_DepthTest(!sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
-    C3D_CullFace(two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+    C3D_CullFace(two_sided?GPU_CULL_NONE:MODEL_CULL);
     C3D_AlphaTest(false,GPU_ALWAYS,0);
     n3ds_gpu_framebuffer_blend(NATIVE_BLEND_ALPHA);
     int result=n3ds_gpu_geometry_draw(vertices,indices,count);
@@ -1712,7 +1714,7 @@ int n3ds_gpu_glass_sky_draw(const struct native_render_vertex *vertices,const un
     }
     if(sky)n3ds_gpu_opaque_sky_begin();
     C3D_DepthTest(!sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
-    C3D_CullFace(two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+    C3D_CullFace(two_sided?GPU_CULL_NONE:MODEL_CULL);
     C3D_AlphaTest(pass==2,GPU_GREATER,0);
     n3ds_gpu_model_stencil_apply();
     n3ds_gpu_framebuffer_blend(pass==0?NATIVE_BLEND_MULTIPLY:pass==1?NATIVE_BLEND_ADD:NATIVE_BLEND_ALPHA);
@@ -3186,7 +3188,7 @@ int n3ds_gpu_glass_native_sky_draw(const struct native_render_vertex *vertices,
     C3D_TexEnvBufUpdate(C3D_Both,0);C3D_TexEnvBufColor(0);
     for(int i=0;i<6;++i) C3D_TexEnvInit(C3D_GetTexEnv(i));
     native_light_env_bind(NULL);C3D_AlphaTest(false,GPU_ALWAYS,0);
-    C3D_CullFace(m->two_sided?GPU_CULL_NONE:GPU_CULL_FRONT_CCW);
+    C3D_CullFace(m->two_sided?GPU_CULL_NONE:MODEL_CULL);
     C3D_DepthTest(!sky,GPU_GEQUAL,GPU_WRITE_COLOR & ~GPU_WRITE_ALPHA);
     n3ds_gpu_model_stencil_apply();
     int ok=1;

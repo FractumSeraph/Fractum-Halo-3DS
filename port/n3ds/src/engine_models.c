@@ -236,6 +236,16 @@ void _rasterizer_models_end(void)
     scenery_batch_flush();scenery_batch_allowed=0;
     n3ds_gpu_model_batch_end();models_active=0;
 }
+/* whether the pose is a weapon's mirror image, one held in the left hand: the first bone shown has a left-handed frame */
+static int mirrored(const real_matrix4x3 *bones,int count)
+{
+    real_vector3d up;
+    int n=0;
+    while(n<count && bones[n].scale==0) ++n;
+    if(n>=count) return 0;
+    cross_product3d(&bones[n].forward,&bones[n].left,&up);
+    return dot_product3d(&up,&bones[n].up)<0;
+}
 void _rasterizer_model_begin(const struct rasterizer_model_begin_parameters *input, boolean preserve_z)
 {
     assert(models_active && !model_active && input);
@@ -261,12 +271,15 @@ void _rasterizer_model_begin(const struct rasterizer_model_begin_parameters *inp
     parameters.skinning.node_matrices=matrices;
     memset(prepared_bone_valid,0,sizeof(prepared_bone_valid));packet_material_count=0;
     queued_parameters=NULL;
+    if(first_person_active) {
+        n3ds_gpu_model_mirrored=mirrored(matrices,input->skinning.node_matrix_count);
+    }
     model_active=1;
 }
 void _rasterizer_model_end(void) {
     assert(models_active && model_active);
     if(first_person_active) n3ds_gpu_first_person_end();
-    first_person_active=0;model_active=0;
+    first_person_active=0;model_active=0;n3ds_gpu_model_mirrored=0;
 }
 
 int n3ds_model_decode_vertex(const struct model_vertex_compressed *input, struct model_vertex_uncompressed *output)
@@ -1311,10 +1324,13 @@ void n3ds_model_draw_group(const struct transparent_geometry_group *group)
         assert(n3ds_gpu_first_person_begin(rasterizer_globals.first_person_weapon_near_clip_distance,rasterizer_globals.first_person_weapon_far_clip_distance));
         own_first_person=1;
     }
+    int saved_mirrored=n3ds_gpu_model_mirrored;
+    n3ds_gpu_model_mirrored=(group->geometry_flags&(1u<<7)) && mirrored(group->node_matrices,group->node_matrix_count);
     models_active=model_active=1;
     _rasterizer_model_draw(group->shader,group->shader_permutation_index,group->triangle_buffer,
         group->dynamic_triangle_buffer_index,group->triangle_count,group->vertex_buffer,group->dynamic_vertex_buffer_index);
     if(own_first_person) n3ds_gpu_first_person_end();
+    n3ds_gpu_model_mirrored=saved_mirrored;
     parameters=saved;model_lighting_prepare(); models_active=saved_models; model_active=saved_model;scenery_batch_allowed=saved_batch;
 }
 void n3ds_model_depth_group(const struct transparent_geometry_group *group)

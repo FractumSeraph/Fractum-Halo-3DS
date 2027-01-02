@@ -372,25 +372,9 @@ char const *halo2_mode_map_title(char const *file)
 }
 
 /* what an engine with the modes asks of them that need their own code or an answer of another kind */
-long h2_fp_animations(struct weapon_definition const *definition,long unit_index)
-{
-    (void)unit_index;
-    return definition->weapon.interface_definition.first_person_animations.index;
-}
-long h2_fp_model(struct weapon_definition const *definition,long unit_index)
-{
-    (void)unit_index;
-    return definition->weapon.interface_definition.first_person_model.index;
-}
 struct weapon_definition *h3_first_person_definition(struct weapon_datum const *weapon)
 {
     return weapon_definition_get(weapon->definition_index);
-}
-struct real_matrix4x3 *h2_dual_fp_node_matrix(short local,short node_index)
-{
-    static struct real_matrix4x3 none;
-    (void)local; (void)node_index;
-    return &none;
 }
 real h3_spec_explosion_capsule(long object_index,real_point3d const *epicenter,real_point3d *point)
 {

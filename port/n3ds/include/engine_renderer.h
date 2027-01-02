@@ -54,6 +54,9 @@ int n3ds_gpu_model_reflection_tests(void);
 void *n3ds_gpu_model_resident_upload(unsigned int slot,unsigned long long revision,const void *source,unsigned int bytes);
 int n3ds_gpu_model_resident_tests(void);
 int n3ds_gpu_model_lighting_tests(void);
+/* Set while a mirrored model (a weapon held in the left hand) is drawn: its faces wind the other way round. */
+extern int n3ds_gpu_model_mirrored;
+#define MODEL_CULL (n3ds_gpu_model_mirrored?GPU_CULL_BACK_CCW:GPU_CULL_FRONT_CCW)
 /* Rigid input stores a local normal in color; rows are scaled bone XYZ rows. */
 int n3ds_gpu_model_rigid_draw(const struct native_render_vertex *,const unsigned short *,unsigned int,
     const float rows[12],const float uv[2],int sky,int decal,int two_sided,const struct native_model_material *);
