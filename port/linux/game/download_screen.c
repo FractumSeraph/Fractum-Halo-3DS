@@ -112,6 +112,12 @@ static short download_screen_source(
 		struct map_download_progress progress;
 
 		map_download_get(&progress);
+#ifdef HALO_N3DS
+		/* (the 3DS has no loading screen to cover the Online Games screen with: its own box says how the download goes,
+		and B there stops it) */
+		if (browser_screen_active())
+			progress.state = MAP_DOWNLOAD_IDLE;
+#endif
 		if (progress.state == MAP_DOWNLOAD_RUNNING)
 		{
 			char *extension;
