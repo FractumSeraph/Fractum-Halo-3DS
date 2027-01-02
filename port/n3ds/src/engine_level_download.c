@@ -11,13 +11,10 @@
 #include <strings.h>
 
 #include "data_pack.h"
+#include "fetch.h"
 #include "level_download.h"
 #include "psa/crypto.h"
 
-int posix_browser_download_open(const char *url, const char *user_agent, int *status, int *length, char *error,
-	int error_size);
-int posix_browser_download_read(int handle, void *buffer, int size);
-void posix_browser_download_close(int handle);
 const char *config_string(const char *name);
 void n3ds_log(const char *message);
 int n3ds_input_platform_original_model(void);
@@ -59,59 +56,59 @@ unsigned int n3ds_level_download_bytes(const char *name)
 	return level && !n3ds_input_platform_original_model() ? level->bytes : 0;
 }
 
+struct level_writing
+{
+	FILE *file;
+	psa_hash_operation_t hash;
+	unsigned int received;
+};
+
+static int level_take(const void *bytes, unsigned int count, void *context)
+{
+	struct level_writing *writing = context;
+
+	if (psa_hash_update(&writing->hash, bytes, count) != PSA_SUCCESS || fwrite(bytes, 1, count, writing->file) != count)
+		return 0;
+	writing->received += count;
+	download.hooks.phase(LEVEL_DOWNLOAD_RECEIVING, writing->received, download.level->bytes);
+	return 1;
+}
+
+/* 1 when the pack is at path, whole; -1 when the site has not got it */
 static int level_receive(const struct level *level, const char *path, unsigned char *buffer, char *error, int error_size)
 {
-	psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
+	struct level_writing writing = { NULL, PSA_HASH_OPERATION_INIT, 0 };
+	struct n3ds_fetch_hooks hooks = { level_take, download.hooks.cancelled, &writing };
 	const char *address = config_string("debug.level_download_address");
 	char url[256], text[65];
 	unsigned char digest[32];
 	size_t digest_length = 0;
-	unsigned int received = 0;
-	int status = 0, length = -1, handle, read, good = 0;
-	FILE *file;
+	int status = 0, good;
 
 	snprintf(url, sizeof(url), "%s%s.fhp", address && address[0] ? address : LEVEL_ADDRESS, level->name);
-	handle = posix_browser_download_open(url, LEVEL_USER_AGENT, &status, &length, error, error_size);
-	if (!handle || status != 200)
-	{
-		if (handle)
-			posix_browser_download_close(handle);
-		if (!error[0])
-			snprintf(error, (size_t)error_size, "the site answered %d", status);
-		return status == 404 ? -1 : 0;
-	}
-	file = fopen(path, "wb");
 	psa_crypto_init();
-	if (!file || psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS)
+	writing.file = fopen(path, "wb");
+	if (!writing.file || psa_hash_setup(&writing.hash, PSA_ALG_SHA_256) != PSA_SUCCESS)
 	{
-		posix_browser_download_close(handle);
-		if (file)
-			fclose(file);
+		if (writing.file)
+			fclose(writing.file);
 		snprintf(error, (size_t)error_size, "the SD card could not be written");
 		return 0;
 	}
-	setvbuf(file, NULL, _IONBF, 0);
-	while (!download.hooks.cancelled() && (read = posix_browser_download_read(handle, buffer, CHUNK)) > 0)
+	setvbuf(writing.file, NULL, _IONBF, 0);
+	good = n3ds_fetch(url, LEVEL_USER_AGENT, level->bytes, buffer, CHUNK, &hooks, &status, error, error_size);
+	if (fclose(writing.file) && good)
 	{
-		received += (unsigned int)read;
-		if (received > level->bytes || psa_hash_update(&hash, buffer, (size_t)read) != PSA_SUCCESS)
-			break;
-		if (fwrite(buffer, 1, (size_t)read, file) != (size_t)read)
-		{
-			snprintf(error, (size_t)error_size, "the SD card could not be written (is it full?)");
-			break;
-		}
-		download.hooks.phase(LEVEL_DOWNLOAD_RECEIVING, received, level->bytes);
-	}
-	posix_browser_download_close(handle);
-	if (fclose(file) && !error[0])
 		snprintf(error, (size_t)error_size, "the SD card could not be written (is it full?)");
-	if (!error[0] && !download.hooks.cancelled())
+		good = 0;
+	}
+	if (good)
 	{
-		if (received != level->bytes)
-			snprintf(error, (size_t)error_size, "the download stopped after %u of %u bytes", received, level->bytes);
-		else if (psa_hash_finish(&hash, digest, sizeof(digest), &digest_length) != PSA_SUCCESS || digest_length != 32)
+		if (psa_hash_finish(&writing.hash, digest, sizeof(digest), &digest_length) != PSA_SUCCESS || digest_length != 32)
+		{
 			snprintf(error, (size_t)error_size, "its SHA-256 could not be made");
+			good = 0;
+		}
 		else
 		{
 			for (int index = 0; index < 32; index++)
@@ -121,8 +118,8 @@ static int level_receive(const struct level *level, const char *path, unsigned c
 				snprintf(error, (size_t)error_size, "it is not the file it should be (SHA-256 %.16s...)", text);
 		}
 	}
-	psa_hash_abort(&hash);
-	return good;
+	psa_hash_abort(&writing.hash);
+	return good ? 1 : status == 404 ? -1 : 0;
 }
 
 static u64 unpack_done, unpack_all;

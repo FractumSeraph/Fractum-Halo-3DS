@@ -3517,6 +3517,21 @@
       ]
     },
     {
+      "source": "port/n3ds/src/engine_fetch.c",
+      "compiler": "gcc",
+      "defines": [
+        "MBEDTLS_THREADING_C",
+        "MBEDTLS_THREADING_PTHREAD",
+        "MBEDTLS_NO_PLATFORM_ENTROPY",
+        "MBEDTLS_ENTROPY_HARDWARE_ALT",
+        "MBEDTLS_PLATFORM_MS_TIME_ALT"
+      ],
+      "include_dirs": [
+        "port/third_party/mbedtls/include",
+        "port/n3ds/include"
+      ]
+    },
+    {
       "source": "port/n3ds/src/engine_level_download.c",
       "compiler": "gcc",
       "defines": [

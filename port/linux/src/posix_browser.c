@@ -1234,10 +1234,11 @@ static void download_unlock(void)
 
 /* one GET of url on download.connection, its head read: the status, else
 0 with why in error */
-static int download_request(const char *url, const char *user_agent, char *location, size_t location_size,
-	long long *length, char *error, int error_size)
+static int download_request(const char *url, const char *user_agent, unsigned int first, char *location,
+	size_t location_size, long long *length, char *error, int error_size)
 {
 	char host[256], port[16], path[1024], request[2048];
+	char range[48] = "";
 	char value[64];
 	size_t used = 0;
 	char *end = NULL;
@@ -1267,8 +1268,10 @@ static int download_request(const char *url, const char *user_agent, char *locat
 			return 0;
 		}
 	}
-	count = snprintf(request, sizeof(request), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n\r\n",
-		path, host, user_agent);
+	if (first)
+		snprintf(range, sizeof(range), "Range: bytes=%u-\r\n", first);
+	count = snprintf(request, sizeof(request), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n%s\r\n",
+		path, host, user_agent, range);
 	if (count <= 0 || (size_t)count >= sizeof(request))
 	{
 		set_error(error, error_size, "the request is too long", 0);
@@ -1318,6 +1321,14 @@ static int download_request(const char *url, const char *user_agent, char *locat
 int posix_browser_download_open(const char *url, const char *user_agent, int *status, int *length, char *error,
 	int error_size)
 {
+	return posix_browser_download_open_at(url, user_agent, 0, status, length, error, error_size);
+}
+
+/* as above, from the file's byte first on: status 206, or 200 from a site
+that sends the whole file all the same */
+int posix_browser_download_open_at(const char *url, const char *user_agent, unsigned int first, int *status, int *length,
+	char *error, int error_size)
+{
 	char current[2048], location[2048];
 	int redirect;
 
@@ -1344,8 +1355,8 @@ int posix_browser_download_open(const char *url, const char *user_agent, int *st
 	{
 		long long size = -1;
 
-		*status = download_request(current, user_agent, location, sizeof(location), &size, error, error_size);
-		if (*status == 200)
+		*status = download_request(current, user_agent, first, location, sizeof(location), &size, error, error_size);
+		if (*status == 200 || (first && *status == 206))
 		{
 			*length = size >= 0 && size <= 0x7fffffff ? (int)size : -1;
 			/* (the body: a long one, a map, but never forever) */

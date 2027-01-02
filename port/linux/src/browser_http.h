@@ -33,6 +33,8 @@ when the server does not say); else 0, with the HTTP status in *status (0
 when there was no answer) and why in error. One download at a time, and
 no other request until it is closed (they wait): call it from a thread of
 its own */
+int posix_browser_download_open_at(const char *url, const char *user_agent, unsigned int first, int *status, int *length,
+	char *error, int error_size);
 int posix_browser_download_open(const char *url, const char *user_agent, int *status, int *length, char *error,
 	int error_size);
 /* up to size more of the body's bytes into buffer: their count, 0 at its

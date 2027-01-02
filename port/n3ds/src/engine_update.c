@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "data_pack.h"
+#include "fetch.h"
 #include "psa/crypto.h"
 
 void n3ds_log(const char *message);
@@ -45,10 +46,6 @@ const char *config_string(const char *name);
 int config_write_boolean(const char *name, int value);
 int posix_browser_request_as(const char *url, const char *form, const char *content_type, const char *user_agent,
 	char *response, int response_size, char *error, int error_size);
-int posix_browser_download_open(const char *url, const char *user_agent, int *status, int *length, char *error,
-	int error_size);
-int posix_browser_download_read(int handle, void *buffer, int size);
-void posix_browser_download_close(int handle);
 extern int __system_argc;
 extern char **__system_argv;
 
@@ -315,79 +312,73 @@ static void update_check(void)
 
 /* the file downloaded to <path>.new, its size and SHA-256 checked; 1 when it
    is there and right */
+struct update_writing
+{
+	FILE *out;
+	psa_hash_operation_t hash;
+	unsigned long *done, total;
+};
+
+static int update_take(const void *bytes, unsigned int count, void *context)
+{
+	struct update_writing *writing = context;
+
+	if (fwrite(bytes, 1, count, writing->out) != count || psa_hash_update(&writing->hash, bytes, count) != PSA_SUCCESS)
+		return 0;
+	*writing->done += count;
+	update_percent = writing->total ? (int)((unsigned long long)*writing->done * 100 / writing->total) : 0;
+	return 1;
+}
+
 static int update_download_file(const struct update_file *file, const char *path, unsigned long *done,
 	unsigned long total)
 {
-	char partial[256];
-	char error[256];
+	char partial[256], error[256] = "", message[384];
 	static unsigned char buffer[16384];
-	psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
-	unsigned char digest[32];
+	struct update_writing writing = { NULL, PSA_HASH_OPERATION_INIT, done, total };
+	struct n3ds_fetch_hooks hooks = { update_take, NULL, &writing };
+	unsigned char digest[32], expected[32];
 	size_t digest_length = 0;
-	unsigned long received = 0;
-	int status = 0, length = -1, handle, read, good = 0;
-	FILE *out;
+	int status = 0, good;
 
 	snprintf(partial, sizeof(partial), "%s.new", path);
 	remove(partial);
-	handle = posix_browser_download_open(file->url, UPDATE_USER_AGENT, &status, &length, error, (int)sizeof(error));
-	if (!handle)
+	writing.out = fopen(partial, "wb");
+	if (!writing.out || psa_hash_setup(&writing.hash, PSA_ALG_SHA_256) != PSA_SUCCESS)
 	{
-		snprintf(update_message, sizeof(update_message), "Update failed: %s could not be downloaded", file->name);
-		{
-			char message[384];
-
-			snprintf(message, sizeof(message), "update: %s: HTTP %d: %s", file->name, status, error);
-			n3ds_log(message);
-		}
-		return 0;
-	}
-	out = fopen(partial, "wb");
-	if (!out || psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS)
-	{
-		if (out)
-			fclose(out);
-		posix_browser_download_close(handle);
+		if (writing.out)
+			fclose(writing.out);
 		snprintf(update_message, sizeof(update_message), "Update failed: %s could not be written", file->name);
 		return 0;
 	}
-	while (received <= file->size && (read = posix_browser_download_read(handle, buffer, (int)sizeof(buffer))) > 0)
+	good = n3ds_fetch(file->url, UPDATE_USER_AGENT, (unsigned int)file->size, buffer, (int)sizeof(buffer), &hooks, &status,
+		error, (int)sizeof(error));
+	if (!good)
 	{
-		if (fwrite(buffer, 1, (size_t)read, out) != (size_t)read || psa_hash_update(&hash, buffer, (size_t)read) != PSA_SUCCESS)
-			break;
-		received += (unsigned long)read;
-		*done += (unsigned long)read;
-		update_percent = total ? (int)((unsigned long long)*done * 100 / total) : 0;
+		snprintf(message, sizeof(message), "update: %s: HTTP %d: %s: not installed", file->name, status, error);
+		n3ds_log(message);
+		snprintf(update_message, sizeof(update_message), "Update failed: %s's download stopped", file->name);
 	}
-	posix_browser_download_close(handle);
-	good = fclose(out) == 0 && received == file->size &&
-		psa_hash_finish(&hash, digest, sizeof(digest), &digest_length) == PSA_SUCCESS && digest_length == 32;
-	psa_hash_abort(&hash);
+	if (fclose(writing.out) && good)
 	{
-		unsigned char expected[32];
-
+		snprintf(update_message, sizeof(update_message), "Update failed: %s could not be written", file->name);
+		good = 0;
+	}
+	if (good)
+	{
 		memcpy(expected, file->sha256, 32);
 		if (update_bad_hash)
 			expected[0] ^= 0xFF;
-		if (good && memcmp(digest, expected, 32))
+		if (psa_hash_finish(&writing.hash, digest, sizeof(digest), &digest_length) != PSA_SUCCESS || digest_length != 32 ||
+			memcmp(digest, expected, 32))
 		{
-			char message[160];
-
 			snprintf(message, sizeof(message), "update: %s's SHA-256 is not the release's: not installed", file->name);
 			n3ds_log(message);
 			snprintf(update_message, sizeof(update_message), "Update failed: %s did not check out", file->name);
 			good = 0;
 		}
-		else if (!good)
-		{
-			char message[160];
-
-			snprintf(message, sizeof(message), "update: %s: %lu of %lu bytes downloaded: not installed", file->name,
-				received, file->size);
-			n3ds_log(message);
-			snprintf(update_message, sizeof(update_message), "Update failed: %s's download stopped", file->name);
-		}
 	}
+	psa_hash_abort(&writing.hash);
 	if (!good)
 		remove(partial);
 	return good;

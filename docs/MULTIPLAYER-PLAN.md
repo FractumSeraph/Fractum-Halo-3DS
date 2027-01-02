@@ -708,6 +708,10 @@ The first runs on a New 3DS (124 MB for the game; `CE MAPS: playable`):
   - Known: the first time a Custom Edition map is met, hashing it holds the game
     up (11 s for 14 MB in Azahar), and a server may give the console up. Its hash
     is then kept, and joining again works.
+- **Downloads that go on (2027-01-01, release 1.7.1).** The updater and a
+  level's download gave up when the site said nothing for 10 s, as GitHub does
+  now and then. They now ask again, up to five times in a row without a byte,
+  for what is left of the file (`engine_fetch.c`).
 - **A test of the socket service as the console has it.** With
   `halo-source/soc-serial.txt` present, every socket call is made under one
   lock (`engine_soc_serial.c`, wrapped at link time: `port/n3ds/build.py`).
