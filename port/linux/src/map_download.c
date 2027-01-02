@@ -1301,8 +1301,64 @@ void map_download_set_setting(int setting)
 	config_map_downloads_choose(map_archive_setting_word(setting));
 }
 
+#ifdef HALO_N3DS
+/* a Halo 2 level (h2_<level>) comes from the fork's own site, as one pack (port/n3ds/src/engine_level_download.c) */
+#include "level_download.h"
+
+static int level_cancelled(void)
+{
+	return map_download.cancel;
+}
+
+static void level_phase(int phase, unsigned int done, unsigned int total)
+{
+	set_phase(phase == LEVEL_DOWNLOAD_UNPACKING ? MAP_DOWNLOAD_UNPACKING : MAP_DOWNLOAD_RECEIVING, done, total);
+}
+
+static void level_finished(int result, const char *error)
+{
+	void n3ds_halo2_levels_changed(void);
+
+	n3ds_halo2_levels_changed();
+	if (result == LEVEL_DOWNLOAD_MISSING)
+		note_refusal(MAP_DOWNLOAD_REFUSAL_MISSING);
+	finish(result == LEVEL_DOWNLOAD_DONE ? MAP_DOWNLOAD_DONE : result == LEVEL_DOWNLOAD_CANCELLED ?
+		MAP_DOWNLOAD_CANCELLED : MAP_DOWNLOAD_FAILED, error);
+}
+
+static int level_start(const char *name)
+{
+	static const struct level_download_hooks hooks = { level_cancelled, level_phase, level_finished };
+
+	pthread_mutex_lock(&map_download.lock);
+	if (map_download.running)
+	{
+		pthread_mutex_unlock(&map_download.lock);
+		return 0;
+	}
+	memset(&map_download.progress, 0, sizeof(map_download.progress));
+	map_download.progress.state = MAP_DOWNLOAD_RUNNING;
+	snprintf(map_download.progress.name, sizeof(map_download.progress.name), "%s", name);
+	map_download.version = 0;
+	map_download.cancel = 0;
+	map_download.running = 1;
+	/* (no Custom Edition map: not marked as one downloaded) */
+	map_download.remembered = 1;
+	map_download.installed[0] = 0;
+	map_download.torrents = 0;
+	pthread_mutex_unlock(&map_download.lock);
+	if (!n3ds_level_download_start(name, &hooks))
+		finish(MAP_DOWNLOAD_FAILED, "could not start the download");
+	return 1;
+}
+#endif
+
 int map_download_possible(const char *name)
 {
+#ifdef HALO_N3DS
+	if (n3ds_level_download_bytes(name))
+		return map_download_setting() != MAP_DOWNLOADS_NEVER;
+#endif
 #if defined(HALO_GAME_BROWSER) && !defined(HALO_SERVER)
 	/* (port (this fork): Halo PC's own maps too, which ChupathingyCE leaves
 	to the player's install: this fork's seed box and web seed have them,
@@ -1320,6 +1376,10 @@ int map_download_start(const char *name, unsigned int version)
 	char base[sizeof(map_download.torrent_name)];
 	unsigned int prefix = 0;
 
+#ifdef HALO_N3DS
+	if (n3ds_level_download_bytes(name))
+		return level_start(name);
+#endif
 	if (!map_archive_name_valid(name))
 		return 0;
 	/* port (this fork): a map not on the approved map list (the maps'

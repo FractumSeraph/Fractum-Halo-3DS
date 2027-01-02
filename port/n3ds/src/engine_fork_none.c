@@ -1483,9 +1483,10 @@ boolean first_person_body_shown(long object_index)
 }
 
 /* port/linux/src/halo2_files.c */
+/* (what the levels were made from: HALO2_FILES_SET_MCC) */
 const char *halo2_files_set(void)
 {
-	return NULL;
+	return "mcc";
 }
 
 /* port/linux/src/halo2_files.c */

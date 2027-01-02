@@ -999,6 +999,7 @@ of our own code that says none (0.9.3's Halo 2 and Halo 3 hosts) by its
 map, in the builds that play those titles alone */
 #ifdef HALO_N3DS
 void n3ds_halo2_note_joining(int title);
+boolean n3ds_halo2_level_offered(char const *map_name);
 void n3ds_halo2_note_map(char *map_name, long size, unsigned long version);
 #endif
 static int network_game_client_advertised_title(
@@ -1701,6 +1702,14 @@ boolean network_game_client_game_settings_updated(
 			/* port: Halo 2 mode's joins: a map of the player's own Halo 2
 			files, the host's files (the game record's map version,
 			halo2_mode_map_identity) (port/linux/game/halo2_mode.c) */
+#ifdef HALO_N3DS
+			/* (a level not on the card: offered to download, over the main menu, and the game then joined again) */
+			if (!network_game_is_splitscreen_local() && !global_network_game_server_get() &&
+				n3ds_halo2_level_offered(message_packet->map.name))
+			{
+				return FALSE;
+			}
+#endif
 			if (!network_game_is_splitscreen_local() && !global_network_game_server_get() &&
 				halo2_mode_join_refused(message_packet->map.name,
 				(unsigned long)message_packet->map.version, client))

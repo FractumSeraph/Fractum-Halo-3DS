@@ -1086,6 +1086,33 @@ int posix_socket_select(int *read, int *read_count, int *write, int *write_count
 	result = poll(descriptors, (nfds_t)total, infinite ? -1 :
 		(int)(milliseconds < 0 ? 0 : milliseconds > INT_MAX ? INT_MAX : milliseconds));
 #endif
+#ifdef HALO_N3DS
+	/* port: one connection of several that the 3DS's socket service (the
+	Azahar emulator's, for a peer's machine gone without a word) no longer
+	knows: that one is ready to read, whose read then fails, and its player
+	alone is dropped. As a failure of the whole poll it took the host's game
+	down with everyone in it. With none left that it knows (the sleep mode's
+	end), the poll fails as before */
+	if (result > 0)
+	{
+		int unknown = 0;
+
+		for (index = 0; index < total; index++)
+			unknown += (descriptors[index].revents & POLLNVAL) != 0;
+		if (unknown && unknown < total)
+		{
+			total = 0;
+			for (list = 0; list < 3; list++)
+			{
+				for (index = 0; lists[list] && index < *counts[list]; index++, total++)
+				{
+					if (descriptors[total].revents & POLLNVAL)
+						descriptors[total].revents = list == 1 ? 0 : ready[list];
+				}
+			}
+		}
+	}
+#endif
 	for (index = 0; index < total && result > 0; index++)
 	{
 		/* (as select fails on a descriptor that is not open) */

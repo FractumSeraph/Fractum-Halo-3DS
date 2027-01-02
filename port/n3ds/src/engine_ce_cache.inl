@@ -34,6 +34,9 @@ enum
 	   (ce_resources_allocate) */
 	N3DS_CE_CONVERSION_ROOM = 8 * 1024 * 1024,
 	N3DS_CE_SPACE_SIZE = CE_TAG_CACHE_SIZE + N3DS_CE_CONVERSION_ROOM,
+	/* (what is allocated for it: a Halo 2 level's tags go there too, 33.3 MB
+	   at most, ce_space_take_for_level) */
+	N3DS_CE_SPACE_ALLOCATION = 0x2000000,
 };
 
 /* (cseries/xbox_address.h's) */
@@ -65,17 +68,58 @@ static int ce_space_relocation_ready;
    closed) before a Halo PC map is checked or loaded */
 static int ce_space_lent;
 
+/* port: the space holding a Halo 2 level's tags (cache_reader.c's
+   n3ds_cache_allocate): one large piece of the heap for both, which a
+   session that goes from one to the other could not find twice */
+static int ce_space_of_level;
+
+static int ce_space_allocate(void)
+{
+	if (n3ds_ce_space_native)
+		return 1;
+	n3ds_ce_space_native = memalign(4096, N3DS_CE_SPACE_ALLOCATION);
+	if (!n3ds_ce_space_native)
+		return 0;
+	n3ds_ce_space_size = N3DS_CE_SPACE_SIZE;
+	platform_ce_conversion_room = N3DS_CE_CONVERSION_ROOM;
+	return 1;
+}
+
+unsigned char *n3ds_engine_level_space_take(const char *map_name, unsigned long bytes)
+{
+	if (!platform_ce_tag_cache_ready || native_is_ce || ce_space_lent || ce_space_of_level ||
+		strncasecmp(map_name, "h2_", 3) || bytes > N3DS_CE_SPACE_ALLOCATION || !ce_space_allocate())
+	{
+		return NULL;
+	}
+	ce_space_of_level = 1;
+	return n3ds_ce_space_native;
+}
+
+/* (before a campaign level, whose tags and textures need the memory more, and
+   where a map's tags found none: a campaign level picked after a multiplayer
+   game could not be loaded) */
+void n3ds_engine_ce_space_give_back(void)
+{
+	if (!n3ds_ce_space_native || native_is_ce || ce_space_lent || ce_space_of_level || ce_space_relocation_ready)
+		return;
+	n3ds_log("CE MAP: the space given back");
+	free(n3ds_ce_space_native);
+	n3ds_ce_space_native = NULL;
+	n3ds_ce_space_size = 0;
+}
+
+void n3ds_engine_level_space_return(void)
+{
+	ce_space_of_level = 0;
+}
+
 unsigned char *n3ds_engine_ce_space_borrow(unsigned long bytes)
 {
-	if (!platform_ce_tag_cache_ready || native_is_ce || ce_space_lent || bytes > N3DS_CE_SPACE_SIZE)
-		return NULL;
-	if (!n3ds_ce_space_native)
+	if (!platform_ce_tag_cache_ready || native_is_ce || ce_space_lent || ce_space_of_level || bytes > N3DS_CE_SPACE_SIZE ||
+		!ce_space_allocate())
 	{
-		n3ds_ce_space_native = memalign(4096, N3DS_CE_SPACE_SIZE);
-		if (!n3ds_ce_space_native)
-			return NULL;
-		n3ds_ce_space_size = N3DS_CE_SPACE_SIZE;
-		platform_ce_conversion_room = N3DS_CE_CONVERSION_ROOM;
+		return NULL;
 	}
 	ce_space_lent = 1;
 	return n3ds_ce_space_native;
@@ -102,8 +146,14 @@ int n3ds_ce_space_checker_image(void)
 {
 	/* (lent: the checker has an image of its own, the archive left as it is:
 	   a check can come in a game, map sharing's, where the texture cache is
-	   not to be flushed) */
-	return n3ds_ce_space_native && !native_is_ce && !ce_space_lent;
+	   not to be flushed). In the menus the space is made for it: an image
+	   of 23 MB given back left the heap without a piece large enough for the
+	   space, and the map just checked could not be loaded */
+	if (native_is_ce || ce_space_lent || ce_space_of_level)
+		return 0;
+	if (!n3ds_ce_space_native && platform_ce_tag_cache_ready && (!native_tags.tags || !strcmp(native_name, "ui")))
+		ce_space_allocate();
+	return n3ds_ce_space_native != NULL;
 }
 
 static int ce_space_prepare(void)
@@ -117,18 +167,15 @@ static int ce_space_prepare(void)
 		char text[160];
 
 		snprintf(text, sizeof(text), "CE MAP: heap %u bytes (%lu free), linear heap %u; the space needs %u",
-			__ctru_heap_size, n3ds_cache_heap_headroom(), __ctru_linear_heap_size, (unsigned)N3DS_CE_SPACE_SIZE);
+			__ctru_heap_size, n3ds_cache_heap_headroom(), __ctru_linear_heap_size, (unsigned)N3DS_CE_SPACE_ALLOCATION);
 		n3ds_log(text);
-		n3ds_ce_space_native = memalign(4096, N3DS_CE_SPACE_SIZE);
-		if (!n3ds_ce_space_native)
+		if (!ce_space_allocate())
 		{
 			snprintf(platform_ce_tag_cache_error, sizeof(platform_ce_tag_cache_error),
 				"no memory for a Halo PC map's tags (%u bytes)", (unsigned)N3DS_CE_SPACE_SIZE);
 			n3ds_log("CE MAP: no memory for the tag cache's space");
 			return 0;
 		}
-		n3ds_ce_space_size = N3DS_CE_SPACE_SIZE;
-		platform_ce_conversion_room = N3DS_CE_CONVERSION_ROOM;
 	}
 	if (!n3ds_ce_space_create(&native_ce_relocation, n3ds_ce_space_native, CE_TAG_CACHE_BASE, N3DS_CE_SPACE_SIZE))
 	{

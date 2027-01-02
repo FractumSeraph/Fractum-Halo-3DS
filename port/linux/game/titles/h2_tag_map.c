@@ -1471,14 +1471,14 @@ unsigned long h2_tag_map_digest(void)
 	if (!h2_tag_map.digest)
 		h2_tag_map.digest = 1;
 #ifdef HALO_N3DS
-	/* (the 3DS's level, with no more weapons than it places: what a computer finds for it) */
+	/* (the level's digest as a computer found it in a Slayer game, which its state file says: another is no fault by
+	itself, as a game type may have its own) */
 	{
 		unsigned long n3ds_halo2_play_digest(void), whole = n3ds_halo2_play_digest();
 
 		if (whole)
 		{
-			platform_log("halo2: the whole level's play digest %06lx, this one's %06lx", whole, h2_tag_map.digest);
-			h2_tag_map.digest = whole;
+			platform_log("halo2: the level's play digest as it was made %06lx, now %06lx", whole, h2_tag_map.digest);
 		}
 	}
 #endif

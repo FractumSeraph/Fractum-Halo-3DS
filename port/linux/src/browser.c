@@ -3811,6 +3811,9 @@ static int parse_game(char *line, struct browser_game *game)
 		}
 		title = titles_of_listing(title, game->engine, game->capabilities);
 		game->version = (unsigned short)titles_version_for(game->version, title, TITLE_OWN_FOR(title));
+#ifdef HALO_N3DS
+		n3ds_halo2_listed_map(title, game->map, (int)sizeof(game->map));
+#endif
 	}
 	/* (then an Xbox map pack's map's name and its pack's, printable ASCII:
 	the menus draw them as they are) */
@@ -6232,6 +6235,9 @@ static int add_direct(struct browser_game *games, int count, int maximum_count, 
 		char sealed[BROWSER_INVITE_LENGTH + 1];
 		const char *code = !SDL_strncasecmp(listing->invite, "halo://join/", 12) ? listing->invite + 12 : "";
 		struct browser_game *game = &games[count];
+#ifdef HALO_N3DS
+		int listed_title;
+#endif
 
 		if (listing->locked)
 		{
@@ -6248,6 +6254,9 @@ static int add_direct(struct browser_game *games, int count, int maximum_count, 
 			int title = titles_of_listing(titles_said_title(listing->title), listing->engine_type, 0);
 
 			version = titles_version_for(listing->version, title, TITLE_OWN_FOR(title));
+#ifdef HALO_N3DS
+			listed_title = title;
+#endif
 		}
 		if (strlen(code) != BROWSER_INVITE_LENGTH || !browser_version_shown((int)version) ||
 			!SDL_strncasecmp(code, own, 2 * P2P_KEY_HASH_SIZE) || listing_on_list(listing, code, games, listed))
@@ -6260,6 +6269,9 @@ static int add_direct(struct browser_game *games, int count, int maximum_count, 
 		for (character = 0; character < BROWSER_NAME_LENGTH && listing->name[character]; character++)
 			game->name[character] = (unsigned char)listing->name[character];
 		snprintf(game->map, sizeof(game->map), "%s", listing->map);
+#ifdef HALO_N3DS
+		n3ds_halo2_listed_map(listed_title, game->map, (int)sizeof(game->map));
+#endif
 		game->engine = listing->engine_type;
 		game->players = (short)listing_players(listing);
 		game->bots = listing->bot_count > 0 ? listing->bot_count : 0;

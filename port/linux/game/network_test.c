@@ -4028,7 +4028,7 @@ void network_test_update(
 			{
 				long role = game_mode_infection_report(iterator.datum_index, &phase, &score);
 				struct unit_datum *unit = player->unit_index != NONE ? unit_try_and_get(player->unit_index) : NULL;
-				long ball = get_ball_definition_index();
+				long ball = game_engine_running() ? get_ball_definition_index() : NONE;
 				short slot, weapons = 0, skulls = 0;
 
 				if (role == NONE)

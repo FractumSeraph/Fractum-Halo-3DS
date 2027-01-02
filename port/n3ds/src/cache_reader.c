@@ -79,9 +79,15 @@ outside:
     return NULL;
 }
 
+/* the Halo PC maps' space, which a Halo 2 level's tags go in (engine_ce_cache.inl) */
+enum {TAGS_IN_LEVEL_SPACE=2};
+extern void n3ds_engine_level_space_return(void) __attribute__((weak));
+extern void n3ds_engine_ce_space_give_back(void) __attribute__((weak));
+extern unsigned char *n3ds_engine_level_space_take(const char *map_name,unsigned long bytes) __attribute__((weak));
 void n3ds_cache_close(struct n3ds_cache_view *view)
 {
-    if(view->tags_linear) n3ds_cache_linear_release(view->tags);
+    if(view->tags_linear==TAGS_IN_LEVEL_SPACE) n3ds_engine_level_space_return();
+    else if(view->tags_linear) n3ds_cache_linear_release(view->tags);
     else free(view->tags);
     memset(view, 0, sizeof(*view));
 }
@@ -124,7 +130,17 @@ int n3ds_cache_open(struct n3ds_cache_view *view, const char *path, int allow_re
         snprintf(message,sizeof(message),"STARTUP: tag allocation map=%s bytes=%lu",view->header.name,view->tag_bytes);n3ds_log(message);
         debug_dump_memory();
     }
-    view->tags = n3ds_cache_allocate(view);
+    /* (the header's scenario type, at 0x60: 0, a campaign level) */
+    if(!*(const short *)view->header.reserved60 && n3ds_engine_ce_space_give_back) n3ds_engine_ce_space_give_back();
+    view->tags = n3ds_engine_level_space_take?n3ds_engine_level_space_take(view->header.name,view->tag_bytes):NULL;
+    if(view->tags) view->tags_linear=TAGS_IN_LEVEL_SPACE;
+    else {
+        view->tags = n3ds_cache_allocate(view);
+        if(!view->tags && n3ds_engine_ce_space_give_back) {
+            n3ds_engine_ce_space_give_back();
+            view->tags = n3ds_cache_allocate(view);
+        }
+    }
 #ifdef HALO_N3DS_BOOT_TRACE
     n3ds_log("STARTUP: TRACE tag allocator returned");
 #endif

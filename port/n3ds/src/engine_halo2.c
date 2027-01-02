@@ -66,6 +66,9 @@ extern void h2_tag_map_set_other_set(boolean other_set);
 static int loaded;
 /* (a joiner) the map its host last said */
 static char noted[128];
+/* and that map by the name the host gave, where it is the level's alone: what it is told of the map must say the same
+   (its lobby waits for each machine to say it has the map, by name) */
+static char noted_as[128];
 
 /* a map's name as this console has it, h2_<level>, by any of its names (kept until four more are asked); NULL for a
    map that is not Halo 2's */
@@ -92,6 +95,10 @@ boolean n3ds_halo2_wire_name(char const *map,char *wire,long size)
 {
     char const *name=level_name(map);
     if(!name || !identity_of(name)) return FALSE;
+    if(noted_as[0] && !global_network_game_server_get() && !_stricmp(name,noted)) {
+        snprintf(wire,(size_t)size,"%s",noted_as);
+        return TRUE;
+    }
     snprintf(wire,(size_t)size,"maps_halo2\\%s.halo2",name+3);
     return TRUE;
 }
@@ -104,26 +111,32 @@ boolean n3ds_halo2_from_wire_name(char const *wire,char *map,long size)
 }
 
 /* a level's files' identity by its state file, the last ones asked kept; 0 for a level that is not on the card */
+static volatile int kept_count;
 static unsigned long identity_of(char const *map_name)
 {
     extern boolean n3ds_engine_map_installed(char const *name);
     extern int n3ds_input_platform_original_model(void);
     static struct { char name[LEVEL_NAME]; unsigned long identity; } kept[32];
-    static int count;
+    int const count=kept_count;
+    unsigned long identity;
     char const *name=level_name(map_name);
     char path[96];
     int i;
     if(!name || n3ds_input_platform_original_model()) return 0;
     for(i=0;i<count;++i) if(!_stricmp(kept[i].name,name)) return kept[i].identity;
     snprintf(path,sizeof(path),"sdmc:/halo-source/%s.nst",name);
-    i=count<(int)NUMBEROF(kept)?count++:count-1;
+    identity=n3ds_engine_map_installed(name)?h2_load_state_identity(path):0;
+    i=count<(int)NUMBEROF(kept)?count:count-1;
     snprintf(kept[i].name,sizeof(kept[i].name),"%s",name);
-    kept[i].identity=n3ds_engine_map_installed(name)?h2_load_state_identity(path):0;
-    return kept[i].identity;
+    kept[i].identity=identity;
+    kept_count=i+1;
+    return identity;
 }
 
 /* (ui_map_list.c, and a level just downloaded) whether a level can be played: itself and its state file */
 boolean n3ds_halo2_level_ready(char const *map_name) { return identity_of(map_name)!=0; }
+/* (map_download.c) a level came on the card: every level asked after again */
+void n3ds_halo2_levels_changed(void) { kept_count=0; }
 
 /* the map the game this console hosts or is in is on, in the menus */
 static char const *session_map(void)
@@ -140,8 +153,13 @@ static char const *session_map(void)
 
 int halo2_mode_game(void)
 {
-    if(loaded) return loaded==2?2:0;
-    return identity_of(session_map())?2:0;
+    /* (the lists' and the lobby's threads ask it too: they get what the game's own thread was last told, as the
+       session's maps and the kept identities are that thread's) */
+    extern int n3ds_on_game_thread(void);
+    static volatile int said;
+    if(loaded) return said=loaded==2?2:0;
+    if(!n3ds_on_game_thread()) return said;
+    return said=identity_of(session_map())?2:0;
 }
 boolean halo2_mode_active(void) { return halo2_mode_game()==2; }
 boolean halo3_mode_active(void) { return FALSE; }
@@ -158,26 +176,73 @@ void n3ds_halo2_note_map(char *map_name,long size,unsigned long version)
     char level[LEVEL_NAME];
     unsigned long mine;
     name=name?name+1:map_name;
+    noted_as[0]=0;
     if(!level_name(map_name) && !strpbrk(name,"@/.") && (!strpbrk(map_name,"\\") || !_strnicmp(map_name,"levels\\",7)) &&
        name[0] && strlen(name)<LEVEL_NAME-3) {
         snprintf(level,sizeof(level),"h2_%s",name);
         mine=identity_of(level);
-        if(joining==2 || (mine && mine==(version&0xFFFFFFFFUL))) snprintf(map_name,(size_t)size,"%s",level);
+        if(joining==2 || (mine && mine==(version&0xFFFFFFFFUL))) {
+            snprintf(noted_as,sizeof(noted_as),"%s",map_name);
+            snprintf(map_name,(size_t)size,"%s",level);
+        }
     }
     snprintf(noted,sizeof(noted),"%s",map_name);
 }
 
+/* (browser_screen.c) the level a host's name is of, whether it is on the card or not: one of Halo 2's, or its name
+   alone in a game said to be Halo 2's */
+char const *n3ds_halo2_level_named(char const *map_name)
+{
+    static char level[LEVEL_NAME];
+    char const *name=level_name(map_name);
+    if(!name && joining==2) {
+        name=strrchr(map_name,'\\');
+        name=name?name+1:map_name;
+        if(!name[0] || strpbrk(name,"@/.") || strlen(name)>=LEVEL_NAME-3) return NULL;
+        snprintf(level,sizeof(level),"h2_%s",name);
+        return level;
+    }
+    return name;
+}
+/* (titles.h) */
+void n3ds_halo2_listed_map(int title,char *map,int size)
+{
+    extern unsigned int n3ds_level_download_bytes(char const *name);
+    char const *name=level_name(map);
+    char level[LEVEL_NAME];
+    if(!name && title==2) {
+        name=strrchr(map,'\\');
+        name=name?name+1:map;
+        if(!name[0] || strpbrk(name,"@/.") || strlen(name)>=LEVEL_NAME-3) return;
+        snprintf(level,sizeof(level),"h2_%s",name);
+        name=level;
+    }
+    if(name && n3ds_level_download_bytes(name)) {
+        char own[LEVEL_NAME];
+        snprintf(own,sizeof(own),"%s",name);
+        snprintf(map,(size_t)size,"%s",own);
+    }
+}
+/* (network_client_manager.c) a joined host's level that is not on the card offered to download: the game is left */
+boolean n3ds_halo2_level_offered(char const *map_name)
+{
+    extern int map_download_possible(char const *name);
+    extern void browser_screen_map_missing(char const *file,unsigned long version);
+    char const *name=level_name(map_name);
+    if(!name || identity_of(name) || !map_download_possible(name)) return FALSE;
+    browser_screen_map_missing(name,0);
+    return TRUE;
+}
+
 int halo2_mode_title_of_map(char const *map_name) { return identity_of(map_name)?2:0; }
 
-/* (titles.h) the title this console reads a game of a title as: Halo 2's as its own where a level is on the card */
+/* (titles.h) the title this console reads a game of a title as: Halo 2's as its own too on a New 3DS, which has or can
+   download its levels */
 int n3ds_title_own_for(int title)
 {
-    extern long n3ds_engine_halo2_levels(char (*names)[64],long maximum);
+    extern int n3ds_input_platform_original_model(void);
     extern int title_current(void);
-    static int have=-1;
-    char names[1][64];
-    if(have<0) have=n3ds_engine_halo2_levels(names,1)>0;
-    return title==1 || (title==2 && have)?title:title_current();
+    return title==1 || (title==2 && !n3ds_input_platform_original_model())?title:title_current();
 }
 
 unsigned long halo2_mode_map_identity(char const *map_name) { return identity_of(map_name); }
@@ -370,8 +435,7 @@ unsigned long h2_vehicle_physics_definition_flags(long definition_index)
 }
 boolean h2_model_marker_every_permutation(void) { return h2_rules_level(); }
 
-/* the digest of this level as a computer holds it (h2_tag_map.c compares it with the host's): this one leaves out what
-   the level does not place, which would not fit */
+/* the digest of this level in a computer's Slayer game, as it was made (h2_tag_map.c logs it beside this console's own) */
 static unsigned long h2_play_digest;
 H2_LOAD_STATE(h2_play_digest);
 unsigned long n3ds_halo2_play_digest(void) { return loaded==2?h2_play_digest:0; }

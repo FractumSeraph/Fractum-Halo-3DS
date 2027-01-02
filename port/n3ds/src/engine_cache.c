@@ -316,7 +316,8 @@ boolean n3ds_engine_map_installed(const char *name)
     if(strlen(name)>=sizeof(kept[0].name)) return xbox_map_installed(name);
     for(i=0;i<kept_count;++i) if(!strcmp(kept[i].name,name)) return kept[i].installed;
     installed=xbox_map_installed(name);
-    if(kept_count<KEPT) {snprintf(kept[kept_count].name,sizeof(kept[0].name),"%s",name);kept[kept_count++].installed=installed;}
+    /* (a Halo 2 level that is not here may yet be downloaded: engine_level_download.c) */
+    if(kept_count<KEPT && (installed || strncasecmp(name,"h2_",3))) {snprintf(kept[kept_count].name,sizeof(kept[0].name),"%s",name);kept[kept_count++].installed=installed;}
     return installed;
 }
 /* port: whether the map loaded is a made Halo 2 level (docs/HALO2-LEVELS.md), by its name */

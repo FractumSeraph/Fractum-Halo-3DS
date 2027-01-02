@@ -694,6 +694,20 @@ The first runs on a New 3DS (124 MB for the game; `CE MAPS: playable`):
     its models while the object list's are open).
   - Halo 2's 25 multiplayer levels, made on a computer by the fork's Halo 2
     mode, play on a New 3DS: [Halo 2's levels](HALO2-LEVELS.md).
+- **Halo 2 with computers, and the complete CIA (2027-01-01, release 1.7.0).**
+  - The fork's Halo 2 rules run on the 3DS, and its games are the computers':
+    [Halo 2's levels](HALO2-LEVELS.md).
+  - `Halo3DS-complete.cia` carries the game files (`build.py --data-pack`,
+    `engine_data_pack.c`).
+  - Fixed, and in 1.6.0 as well: a player's machine gone without a word closed
+    the 3DS host's game for everyone (`posix_net.c`: the socket service no
+    longer knows such a connection, which failed the whole poll).
+  - Fixed, and in 1.6.0 as well: a Custom Edition map checked as the game was
+    joined then found no memory to load in (`engine_ce_cache.inl`: the check's
+    23 MB image left the heap in pieces).
+  - Known: the first time a Custom Edition map is met, hashing it holds the game
+    up (11 s for 14 MB in Azahar), and a server may give the console up. Its hash
+    is then kept, and joining again works.
 - **A test of the socket service as the console has it.** With
   `halo-source/soc-serial.txt` present, every socket call is made under one
   lock (`engine_soc_serial.c`, wrapped at link time: `port/n3ds/build.py`).

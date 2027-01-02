@@ -59,6 +59,8 @@ def main():
     parser.add_argument('--version', default=None, help='Override port/n3ds/VERSION (an updater test: an older number)')
     parser.add_argument('--makerom', default=os.environ.get('MAKEROM') or shutil.which('makerom'),
                         help='Project_CTR makerom: also packs Halo3DS.cia, the build the HOME menu installs')
+    parser.add_argument('--data-pack', help="the game's files in one pack (port/n3ds/tools/data_pack.py): also packs "
+                        'Halo3DS-complete.cia, the same title with that pack in it (engine_data_pack.c)')
     args = parser.parse_args()
     if args.test_frames<0 or (args.diagnostics and not args.test_frames):
         parser.error('diagnostics require a positive frame limit')
@@ -218,10 +220,20 @@ def main():
     if cia.exists(): cia.unlink()
     if args.makerom:
         major,minor,micro=(int(''.join(c for c in part if c.isdigit()) or 0) for part in version.split('.')[:3])
-        subprocess.run([args.makerom,'-f','cia','-o',str(cia),'-elf',str(elf),'-rsf',str(PORT/'cia.rsf'),'-icon',str(smdh),
+        packed=[(cia,PORT/'cia.rsf')]
+        if args.data_pack:
+            romfs=out/'romfs'; romfs.mkdir(exist_ok=True)
+            if (romfs/'data.fhp').exists(): (romfs/'data.fhp').unlink()
+            try: os.link(args.data_pack,romfs/'data.fhp')
+            except OSError: shutil.copyfile(args.data_pack,romfs/'data.fhp')
+            rsf=out/'complete.rsf'
+            rsf.write_text((PORT/'cia.rsf').read_text()+f'\nRomFs:\n  RootPath: "{romfs}"\n')
+            packed.append((out/'Halo3DS-complete.cia',rsf))
+        made=[subprocess.Popen([args.makerom,'-f','cia','-o',str(one),'-elf',str(elf),'-rsf',str(rsf),'-icon',str(smdh),
                         '-banner',str(PORT/'art'/'banner.bnr'),'-exefslogo','-target','t',
-                        '-ver',str(major<<10|minor<<4|min(micro,15))],check=True)
-        print(f'Built {cia}\nSHA256 {sha(cia)}')
+                        '-ver',str(major<<10|minor<<4|min(micro,15))]) for one,rsf in packed]
+        if any([one.wait() for one in made]): raise SystemExit('makerom failed')
+        for one,_ in packed: print(f'Built {one}\nSHA256 {sha(one)}')
     verify_linked(shaders,elf,[],out/'shader-verification.json')
     report={'binary':str(binary),'sha256':sha(binary),'test_frames':args.test_frames,'diagnostics':args.diagnostics,
             'checkpoint_identity':build_id,'commands':commands,'source_sha256':{e['source']:sha(ROOT/e['source']) for e in entries},

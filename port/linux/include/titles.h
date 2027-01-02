@@ -230,6 +230,8 @@ its menus stand on, so to it each of both is its own title's
 (port/n3ds/src/engine_halo2.c) */
 #ifdef HALO_N3DS
 int n3ds_title_own_for(int title);
+/* (the lists) a Halo 2 game's map by this console's name for it */
+void n3ds_halo2_listed_map(int title, char *map, int size);
 #define TITLE_OWN_FOR(title) n3ds_title_own_for(title)
 #else
 #define TITLE_OWN_FOR(title) title_current()

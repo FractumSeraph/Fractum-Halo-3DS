@@ -40,6 +40,19 @@ installs Fractum Halo as a title of its own (with FBI, for example). It has no
 game files in it: prepare the SD card as above first. Both use the same
 `halo-source` folder, so you can have either or both.
 
+**Everything in one CIA**: `Halo3DS-complete.cia` (1.4 GB) has the game files
+in it too: Halo's maps and, for a New 3DS, Halo 2's 25 multiplayer levels. No
+setup tool is needed. It is not on GitHub; the release notes link it.
+
+- **Free space**: about 10 GB on a New 3DS for the CIA, the title and its files,
+  about 7 GB on an original 3DS or 2DS. Once it has unpacked, Fractum Halo
+  offers to replace it with the small CIA, which gives 1.4 GB back.
+- **First start**: it copies the files to the SD card, which takes a good while
+  (25 minutes in the emulator). Keep the console charging. **START** stops it,
+  and the next start goes on from there.
+- **Sound** still needs your console's own DSP firmware, dumped as below: it is
+  Nintendo's and cannot be included.
+
 Use the English North American retail Xbox release. If you're using a maps
 folder, keep its matching `default.xbe` in the parent folder. If setup can't
 find it, select it under **Additional options > HUD compatibility file**.
@@ -84,10 +97,11 @@ versions 11 to 46):
   them from a Halo PC install). A few of their shader effects are not
   drawn yet; [the plan](docs/MULTIPLAYER-PLAN.md) says what is left.
 
-- **Halo 2's multiplayer levels** play on a **New 3DS**, with Halo 2's
-  weapons and vehicles by this engine's rules. They are made on a computer
-  from the Master Chief Collection's files and do not come with the game:
-  [Halo 2's levels](docs/HALO2-LEVELS.md) says how, and what is missing.
+- **Halo 2's multiplayer levels** play on a **New 3DS**, by Halo 2's rules,
+  **together with computers in Halo 2 mode** (the fork's 64-bit Windows and
+  Linux games, for example): join their games or host for them. A level you
+  do not have is offered as a download when you join a game on it.
+  [Halo 2's levels](docs/HALO2-LEVELS.md) says what is missing.
 
 The console needs its Wi-Fi on. Settings are in `halo-source/config.toml` on
 the SD card, written with every setting and its description the first time
@@ -122,7 +136,8 @@ buttons: **Update**, **Not now**, or **Never** (no more checks;
 Update downloads the new `Halo3DS.3dsx` and `map_torrents.txt`, checks each
 file's SHA-256 against the one GitHub lists for the release, and only then
 replaces the old files. The title installed from `Halo3DS.cia` installs the
-release's `Halo3DS.cia` in the same way. The bottom screen shows the progress, then "restart
+release's `Halo3DS.cia` in the same way. That also goes for
+`Halo3DS-complete.cia`: its files stay on the SD card. The bottom screen shows the progress, then "restart
 Fractum Halo": the new version runs from the next start. A download that
 fails its check leaves the installed game as it was.
 

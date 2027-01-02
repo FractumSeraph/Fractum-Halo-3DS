@@ -552,6 +552,14 @@ static char const *map_display_name(
 	/* (the Shadowrun mode's arenas: Halo Classic Hub's names) */
 	if (shadowrun_mode_map_name(file))
 		return shadowrun_mode_map_name(file);
+#ifdef HALO_N3DS
+	/* (a Halo 2 level, h2_lockout: "Lockout (Halo 2)") */
+	if (!_strnicmp(file, "h2_", 3))
+	{
+		snprintf(text, (size_t)size, "%s (Halo 2)", halo2_mode_map_title(file));
+		return text;
+	}
+#endif
 #ifdef HALO_HALO2
 	/* (Halo 3 mode's maps, <file>@halo3: the names its menus give them, "The
 	Pit" for cyberdyne, not the file's) */
@@ -1122,6 +1130,33 @@ static void rejoin_given_up(
 	display_error_text_deferred(message, NONE);
 }
 
+#ifdef HALO_N3DS
+/* (port/n3ds) a Halo 2 level's download: its bytes, 0 for any other map; and a game's map as this console names such a
+level, by its name alone where the game is said to be Halo 2's */
+unsigned int n3ds_level_download_bytes(char const *name);
+char const *n3ds_halo2_level_named(char const *map_name);
+boolean n3ds_halo2_level_ready(char const *map_name);
+int n3ds_input_platform_original_model(void);
+#define OFFER_LEVEL (!browser_screen.offer_workshop && n3ds_level_download_bytes(browser_screen.offer_file) != 0)
+#define OFFER_FILE_TYPE (OFFER_LEVEL ? "" : ".map")
+#else
+#define OFFER_LEVEL FALSE
+#define OFFER_FILE_TYPE ".map"
+#endif
+
+/* the offered map's name as the player reads it */
+static void offer_display_name(
+	void)
+{
+	map_archive_display_name(browser_screen.offer_file, browser_screen.offer_display,
+		(int)sizeof(browser_screen.offer_display));
+#ifdef HALO_N3DS
+	if (n3ds_level_download_bytes(browser_screen.offer_file))
+		snprintf(browser_screen.offer_display, sizeof(browser_screen.offer_display), "%s",
+			halo2_mode_map_title(browser_screen.offer_file));
+#endif
+}
+
 static void start_offered_download(
 	void)
 {
@@ -1286,6 +1321,11 @@ static boolean map_unapproved_told(
 	char const *file,
 	unsigned long version)
 {
+#ifdef HALO_N3DS
+	/* (a Halo 2 level: the fork's own) */
+	if (n3ds_level_download_bytes(file))
+		return FALSE;
+#endif
 	static wchar_t message[512];
 	char text[512];
 	long index;
@@ -1311,8 +1351,7 @@ static void offer_map(
 		return;
 	csstrncpy(browser_screen.offer_file, file, sizeof(browser_screen.offer_file) - 1);
 	browser_screen.offer_file[sizeof(browser_screen.offer_file) - 1] = 0;
-	map_archive_display_name(browser_screen.offer_file, browser_screen.offer_display,
-		(int)sizeof(browser_screen.offer_display));
+	offer_display_name();
 	browser_screen.offer_version = version;
 	browser_screen.offer_workshop = FALSE;
 	{
@@ -1553,7 +1592,7 @@ static void follow_download(
 		map_download_reset();
 		/* (the map's folder asked again: it is there now) */
 		ce_map_answers_old();
-		snprintf(text, sizeof(text), "Downloaded %s.map", browser_screen.offer_display);
+		snprintf(text, sizeof(text), "Downloaded %s%s", browser_screen.offer_display, OFFER_FILE_TYPE);
 		set_status(text);
 		if (browser_screen.rejoin_pending)
 			rejoin();
@@ -2299,6 +2338,17 @@ static void wait_for_host(
 			char file[BROWSER_MAP_LENGTH];
 			short family = map_family_parse(advertisement.map_name, file, sizeof(file));
 
+#ifdef HALO_N3DS
+			{
+				char const *level = n3ds_halo2_level_named(advertisement.map_name);
+
+				if (level && !n3ds_halo2_level_ready(level) && map_download_possible(level))
+				{
+					offer_map(level, advertisement.map_version);
+					return;
+				}
+			}
+#endif
 			/* (a map past the Xbox's without Custom Edition's resource
 			maps here: given up now, before it is downloaded or loaded) */
 			if (!map_family_is_xbox_format(family) && !map_family_resources_ready(NULL, 0))
@@ -2745,6 +2795,13 @@ static char const *ce_map_blocker(
 	/* (and in Halo 2 or Halo 3 mode, its own title's game on a map of its
 	own files) */
 #ifdef HALO_N3DS
+	if (!_strnicmp(game->map, "h2_", 3) && halo2_mode_title_of_map(game->map) != TITLE_HALO2)
+	{
+		snprintf(text, (size_t)size, map_download_possible(game->map) ? "Halo 2's %s is not on your SD card. Join to download it." :
+			n3ds_input_platform_original_model() ? "Halo 2's %s needs a New 3DS." : "Halo 2's %s is not on your SD card.",
+			halo2_mode_map_title(game->map));
+		return text;
+	}
 	if (halo2_mode_title_of_map(game->map) == TITLE_HALO2)
 #else
 	if (title_current() != TITLE_HALO1 && halo2_mode_title_of_map(game->map) == title_current())
@@ -2992,8 +3049,7 @@ void browser_screen_map_missing(
 		return;
 	csstrncpy(browser_screen.offer_file, file, sizeof(browser_screen.offer_file) - 1);
 	browser_screen.offer_file[sizeof(browser_screen.offer_file) - 1] = 0;
-	map_archive_display_name(browser_screen.offer_file, browser_screen.offer_display,
-		(int)sizeof(browser_screen.offer_display));
+	offer_display_name();
 	browser_screen.offer_version = version;
 	browser_screen.offer_workshop = FALSE;
 	browser_screen_map_rejoin_set();
@@ -4746,7 +4802,7 @@ static void download_words(
 	else if (progress->source == MAP_DOWNLOAD_SOURCE_HOST)
 		snprintf(text, sizeof(text), "Downloading %s.map from the host", browser_screen.offer_display);
 	else
-		snprintf(text, sizeof(text), "Downloading %s.map", browser_screen.offer_display);
+		snprintf(text, sizeof(text), "Downloading %s%s", browser_screen.offer_display, OFFER_FILE_TYPE);
 	snprintf(title, title_size, "%s", text);
 	/* (port, this fork: over BitTorrent or from the map archives, what the
 	map torrents say: map_download.c) */
@@ -4807,7 +4863,7 @@ static void draw_map_offer(
 	dialog_frame(CONNECT_X, CONNECT_Y, CONNECT_WIDTH, CONNECT_HEIGHT,
 		browser_screen.offer == _offer_stock ? MAP_ARCHIVE_STOCK_TITLE : "MISSING MAP");
 	/* (a Workshop item is no Custom Edition map: no badge) */
-	if (!browser_screen.offer_workshop)
+	if (!browser_screen.offer_workshop && !OFFER_LEVEL)
 	{
 		draw_family_badge(_map_family_custom_edition, NULL, BADGE_SIZE + 1.5f,
 			CONNECT_X + CONNECT_WIDTH - 22 - family_badge_width(_map_family_custom_edition, NULL, BADGE_SIZE + 1.5f),
@@ -4864,6 +4920,20 @@ static void draw_map_offer(
 			dialog_prompts(NUMBEROF(buttons), buttons, words);
 			break;
 		}
+#ifdef HALO_N3DS
+		if (OFFER_LEVEL)
+		{
+			snprintf(text, sizeof(text), "Download Halo 2's %s", browser_screen.offer_display);
+			ui_overlay_text_glow(UI_FONT_MENU, 15.0f, center, CONNECT_Y + 86, UI_ALIGN_CENTER, 0xFFFFFFFF, 0x3D8BFF90,
+				text);
+			snprintf(text, sizeof(text), "(%u MB)?", (n3ds_level_download_bytes(browser_screen.offer_file) + 999999) / 1000000);
+			ui_overlay_text_glow(UI_FONT_MENU, 15.0f, center, CONNECT_Y + 106, UI_ALIGN_CENTER, 0xFFFFFFFF, 0x3D8BFF90,
+				text);
+			draw_dont_ask(y, DONT_ASK_MAPS);
+			dialog_prompts(NUMBEROF(buttons), buttons, words);
+			break;
+		}
+#endif
 		/* (where it comes from: the community repositories first, then
 		Chupathingy maps when its index has it) */
 		snprintf(text, sizeof(text), browser_screen.offer_ours ? "Download %s.map from" : "Download %s.map from the",
@@ -4983,7 +5053,7 @@ static void draw_map_offer(
 			dialog_prompt(UI_BUTTON_B, "=CLOSE");
 			break;
 		}
-		snprintf(text, sizeof(text), "Could not download %s.map", browser_screen.offer_display);
+		snprintf(text, sizeof(text), "Could not download %s%s", browser_screen.offer_display, OFFER_FILE_TYPE);
 		ui_overlay_text_glow(UI_FONT_MENU, 15.0f, center, CONNECT_Y + 92, UI_ALIGN_CENTER, COLOR_WARN, 0xF0A07060, text);
 		/* (what it failed on, in a word or two: why in full is the log's) */
 		ui_overlay_text(UI_FONT_MENU, 10.0f, center, CONNECT_Y + 126, UI_ALIGN_CENTER, COLOR_TEXT,

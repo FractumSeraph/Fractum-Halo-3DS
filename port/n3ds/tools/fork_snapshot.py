@@ -9,9 +9,14 @@ import subprocess, sys
 SCOPES = ['source', 'port/common', 'port/include', 'port/linux/include', 'port/linux/game', 'port/linux/src',
           'port/third_party/jsmn', 'port/third_party/kcp', 'port/third_party/mbedtls', 'port/third_party/monocypher',
           'port/third_party/qrcodegen', 'port/third_party/stb', 'port/third_party/tomlc17', 'port/third_party/zlib']
-# (the 64-bit desktop builds' other games: no 3DS can hold them)
-LEFT_OUT = ('port/linux/game/halo2/', 'port/linux/game/halo3/', 'port/linux/game/reach/')
+# (Halo: Reach's mode: 64-bit desktops alone)
+LEFT_OUT = ('port/linux/game/reach/',)
 BRANCH = 'refs/heads/fork-snapshot'
+
+
+def halo3_source(path):
+    '''Halo 3's mode is not on the 3DS; the engine's files read its headers.'''
+    return path.startswith('port/linux/game/halo3/') and not path.endswith('.h')
 
 
 def git(repo, *a, data=None):
@@ -27,7 +32,7 @@ def main():
         for row in git(repo, 'ls-tree', '-r', '-z', full, '--', *SCOPES).split(b'\0'):
             if not row: continue
             meta, path = row.split(b'\t', 1); mode, kind, blob = meta.split()
-            if kind == b'blob' and not path.decode().startswith(LEFT_OUT): entries.append((mode, blob, path))
+            if kind == b'blob' and not path.decode().startswith(LEFT_OUT) and not halo3_source(path.decode()): entries.append((mode, blob, path))
         blobs = git(repo, 'cat-file', '--batch', data=b'\n'.join(b for _, b, _ in entries) + b'\n')
         out = bytearray(b'commit ' + BRANCH.encode() + b'\ncommitter FractumSeraph <FractumSeraph@users.noreply.github.com> '
                         + git(repo, 'show', '-s', '--format=%ct', full).strip() + b' +0000\n')

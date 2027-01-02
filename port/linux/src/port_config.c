@@ -4312,6 +4312,10 @@ entry, which ChupathingyCE fixed in e3bd5a15) */
 		"screenshots and tests: \"keyboard\", \"xbox\", \"playstation\",\n"
 		"\"nintendo\", \"steam_deck\", \"wiiu\" or \"steam_controller\". Leave it\n"
 		"empty for the device used last." },
+#ifdef HALO_N3DS
+	{ "debug.level_download_address", _config_string, "\"\"", "HALO_LEVEL_DOWNLOAD_ADDRESS", _environment_value,
+		_platform_all, "Another folder than the fork's site's to download Halo 2's levels from, for tests." },
+#endif
 #ifndef HALO_CONSOLE_NO_UPDATER
 	{ "debug.update_answer", _config_string, "\"\"", "HALO_UPDATE_ANSWER", _environment_value, _platform_desktop,
 		"The answer to the update question, for tests: \"yes\", \"no\" or\n"

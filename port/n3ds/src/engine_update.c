@@ -23,6 +23,10 @@
  * puts it in place of the installed title. No signing key: the user chose
  * SHA-256 over HTTPS (2026-10-24).
  *
+ * The complete CIA (Halo3DS-complete.cia) is the same title with the game's files in it (engine_data_pack.c). Once
+ * they are on the card, this release's small CIA is offered in its place the same way, which frees their copy's room;
+ * an update does so too.
+ *
  * The bottom screen's menu lines show the update's state
  * (n3ds_update_help_line: engine_network_help.c). debug.update_answer
  * ("yes", "no", "never"; and "yes-bad-hash", which checks against a wrong
@@ -32,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "data_pack.h"
 #include "psa/crypto.h"
 
 void n3ds_log(const char *message);
@@ -91,6 +96,8 @@ static char update_version[32];
 static char update_message[96];
 static struct update_file update_files[2] = { { "Halo3DS.3dsx" }, { "map_torrents.txt" } };
 static int update_bad_hash;
+/* the release is this version, but small: this title still carries the game's files, which are on the card now */
+static int update_smaller;
 
 /* whether this is the HOME menu's installed title, not the Homebrew Launcher's file */
 static int update_is_title(void)
@@ -272,7 +279,8 @@ static void update_check(void)
 		return;
 	}
 	snprintf(update_version, sizeof(update_version), "%s", tag + strlen(UPDATE_TAG_PREFIX));
-	if (!update_newer(update_version))
+	update_smaller = update_is_title() && n3ds_data_pack_spent() && !strcmp(update_version, HALO_N3DS_VERSION);
+	if (!update_newer(update_version) && !update_smaller)
 	{
 		char message[128];
 
@@ -519,7 +527,10 @@ static void update_download(void)
 			update_version, paths[0]);
 		n3ds_log(message);
 	}
-	snprintf(update_message, sizeof(update_message), "Updated to %s: restart Fractum Halo", update_version);
+	if (update_smaller)
+		snprintf(update_message, sizeof(update_message), "The copy is gone: restart Fractum Halo");
+	else
+		snprintf(update_message, sizeof(update_message), "Updated to %s: restart Fractum Halo", update_version);
 	update_state = _update_done;
 }
 
@@ -593,12 +604,15 @@ void n3ds_update_poll(int in_menus)
 		}
 		return;
 	}
-	snprintf(hint, sizeof(hint), "Fractum Halo %s is out. You have %s.", update_version, HALO_N3DS_VERSION);
+	if (update_smaller)
+		snprintf(hint, sizeof(hint), "Files are on the SD card. Free the copy?");
+	else
+		snprintf(hint, sizeof(hint), "Fractum Halo %s is out. You have %s.", update_version, HALO_N3DS_VERSION);
 	swkbdInit(&keyboard, SWKBD_TYPE_NORMAL, 3, 1);
 	swkbdSetHintText(&keyboard, hint);
 	swkbdSetButton(&keyboard, SWKBD_BUTTON_LEFT, "Not now", false);
 	swkbdSetButton(&keyboard, SWKBD_BUTTON_MIDDLE, "Never", false);
-	swkbdSetButton(&keyboard, SWKBD_BUTTON_RIGHT, "Update", false);
+	swkbdSetButton(&keyboard, SWKBD_BUTTON_RIGHT, update_smaller ? "Free it" : "Update", false);
 	swkbdSetValidation(&keyboard, SWKBD_ANYTHING, 0, 0);
 	text[0] = 0;
 	button = swkbdInputText(&keyboard, text, sizeof(text));

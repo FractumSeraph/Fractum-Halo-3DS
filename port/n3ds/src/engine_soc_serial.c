@@ -24,6 +24,12 @@ static int serial_ready;
 void n3ds_log(const char *message);
 
 static u32 soc_game_thread,soc_main_thread;
+int n3ds_on_game_thread(void)
+{
+    u32 thread=0;
+    svcGetThreadId(&thread,CUR_THREAD_HANDLE);
+    return !soc_main_thread || thread==soc_main_thread;
+}
 void n3ds_soc_serial_start(void)
 {
     /* (the main thread's, which is the game's: the counts' split, soc_count) */

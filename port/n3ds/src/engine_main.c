@@ -135,6 +135,15 @@ int main(void)
 #endif
     bool new_model=false;APT_CheckNew3DS(&new_model);
     n3ds_log(new_model?"MODEL: New 3DS family; high-speed CPU and L2 cache requested":"MODEL: original 3DS/2DS family; standard CPU speed");
+    /* the complete CIA's first start: the game's files put on the card (engine_data_pack.c) */
+    {
+        extern int n3ds_data_pack_start(int new_model);
+        if(!n3ds_data_pack_start(new_model)) {
+            n3ds_log("RESULT: closed before the game");
+            if(log_file) {fclose(log_file);log_file=NULL;}
+            gfxExit();return 0;
+        }
+    }
     /* Retain capacity for two A10 corridor views and their effects, while
      * keeping every draw and the live command-capacity checks. */
     n3ds_parallel_initialize();
